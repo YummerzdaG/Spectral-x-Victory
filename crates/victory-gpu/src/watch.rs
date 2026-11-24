@@ -39,13 +39,206 @@ struct Journal {
     written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
+    /// Page ranges the submission being prepared asked about at its start
+    /// ([`ask_once`]), and that asking: `writes` answers for a range inside
+    /// one from the journal, until [`ask_once_end`].
+    ahead: Vec<(usize, usize)>,
+    ahead_asked: u64,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
+    ahead: Vec::new(),
+    ahead_asked: 0,
 });
+
+/// Ranges of one submission closer than this are asked about together:
+/// walking the pages between them costs less than another kernel call.
+const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
+const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// Whether a submission's one asking stands ([`ask_once`]): read by
+/// [`writing`], which the runtime calls from the title's threads too,
+/// without taking the journal (held through each kernel asking).
+static AHEAD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Kernel askings since [`kernel_askings`] was last read (diagnostics).
+#[cfg(feature = "diagnostics")]
+static ASKINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`ASKINGS`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn kernel_askings() -> u64 {
+    ASKINGS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a submission asks the kernel once, when it starts, about every
+/// range its lists refresh (on; `VICTORY_ASK_ONCE=0` asks per flush, as
+/// before). Ported from fxceless/victory-port (GPL-3.0).
+///
+/// A submission's refreshes are done in groups, between the title's own
+/// buffer copies and work that writes title memory (each flushes the
+/// refreshes recorded before it), and every group asked the kernel again:
+/// thousands of askings a world frame, each ~1 ms in title memory. With
+/// this the journal answers them from one asking made at the start.
+///
+/// What changes: memory the title's other threads write while the
+/// submission is being prepared is seen by the next submission's asking,
+/// not by this one's later groups. What this submission's lists read was
+/// written before they were submitted, so before the asking. Our own
+/// writes into title memory while preparing go through [`writing`], which
+/// tells the journal; work that may write title memory anywhere ends the
+/// asking ([`ask_once_end`]).
+///
+/// Diagnostics: `VICTORY_ASK_ONCE_ALTERNATE=<seconds>` turns it on and off
+/// by turns, logging each turn with the askings and submissions since the
+/// last, for an A/B within one run.
+pub(crate) fn once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = alternate() {
+        return on;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn alternate() -> Option<bool> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static EVERY: std::sync::OnceLock<Option<(std::time::Instant, u64)>> = std::sync::OnceLock::new();
+    static TURN: AtomicU64 = AtomicU64::new(u64::MAX);
+    static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+    let (since, every) = (*EVERY.get_or_init(|| {
+        let s: u64 = std::env::var("VICTORY_ASK_ONCE_ALTERNATE").ok()?.parse().ok()?;
+        (s > 0).then(|| (std::time::Instant::now(), s))
+    }))?;
+    let turn = since.elapsed().as_secs() / every;
+    let was = TURN.swap(turn, Relaxed);
+    if was != turn {
+        tracing::info!(
+            "VICTORY_ASK_ONCE_ALTERNATE: asking once {} (the last turn: {} kernel askings, {} submissions)",
+            if turn % 2 == 0 { "on" } else { "off" },
+            kernel_askings(),
+            SUBMISSIONS.swap(0, Relaxed)
+        );
+    }
+    SUBMISSIONS.fetch_add(1, Relaxed);
+    Some(turn % 2 == 0)
+}
+
+/// With [`once`]: asks about `ranges` (per buffer copy, the span of what a
+/// submission's lists refresh) before its first refresh, ranges close
+/// together in one kernel call, and lets that asking stand until
+/// [`ask_once_end`]. View memory (not write-watched) is left to `writes`.
+pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = {
+        let g = guards();
+        ranges
+            .iter()
+            .filter(|r| r.0 < r.1)
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+            .filter(|&(first, _)| !g.views.contains(&first) && !g.protected.contains(&first))
+            .collect()
+    };
+    pieces.sort_unstable();
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = &mut *j;
+    j.ahead.clear();
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        ask_run(j, &pieces[i..k]);
+        i = k;
+    }
+    AHEAD_ON.store(!j.ahead.is_empty(), std::sync::atomic::Ordering::Release);
+}
+
+/// The submission's one asking stands no longer: its refreshes are done,
+/// or title memory was written where the journal was not told.
+pub(crate) fn ask_once_end() {
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    j.ahead.clear();
+    AHEAD_ON.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// One kernel asking for `pieces` (page ranges in order); by halves if it
+/// fails, as a run across two reservations or into memory that is not
+/// write-watched does. A piece that fails alone is left to [`writes`].
+fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
+    let Some(&(first, _)) = pieces.first() else {
+        return;
+    };
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if ask_kernel(j, first, last) {
+        j.ahead.push((first, last));
+        return;
+    }
+    if pieces.len() > 1 {
+        let (a, b) = pieces.split_at(pieces.len() / 2);
+        ask_run(j, a);
+        ask_run(j, b);
+    }
+}
+
+/// Asks the kernel for the written pages of pages `[first, last)` and notes
+/// them in the journal under the submission's asking; false (and nothing
+/// changed) if the range is not write-watched memory of one reservation.
+fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let mut count = (last - first) * PAGE / KERNEL_PAGE;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    ASKINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    tests::KERNEL_ASKED.with(|n| n.set(n.get() + 1));
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    if failed {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::Watches, 1);
+        add(C::WatchUs, started.elapsed().as_micros() as u64);
+    }
+    let now = j.ahead_asked;
+    let Journal { found, written, .. } = j;
+    let mut previous = None;
+    for page in found[..count].iter().map(|&at| at / PAGE) {
+        if previous.replace(page) != Some(page) {
+            written.insert(page, now);
+        }
+    }
+    true
+}
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
@@ -58,6 +251,16 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
+    // Asked when the submission started ([`ask_once`]): the journal has it.
+    if first < last && j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+        return Some((
+            j.ahead_asked,
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        ));
+    }
     // Guarded blocks all still clean: nothing was written there, and the
     // answer is the journal's. Asking the kernel would fail (views are not
     // write-watched) and `guard`'s query walks the view's pages; for a big
@@ -84,6 +287,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    ASKINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(test)]
     tests::KERNEL_ASKED.with(|n| n.set(n.get() + 1));
     // SAFETY: the answer buffer holds `count` entries.
@@ -283,6 +488,19 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     open(&mut guards(), at, at + len);
+    // While a submission's one asking stands ([`ask_once`]): its pages count
+    // as written after that asking, so the refreshes that follow copy them.
+    if len == 0 || !AHEAD_ON.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !j.ahead.is_empty() {
+        j.asked += 1;
+        let now = j.asked;
+        for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+            j.written.insert(page, now);
+        }
+    }
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -551,6 +769,87 @@ mod tests {
         assert!(writes(v, v + 2 * BLOCK, false).is_none());
         assert_eq!(kernel_asked(), asked + 3);
         unmap(v, 2);
+    }
+
+    /// The submission's asking is one for the process: tests that make one
+    /// take turns.
+    static ONE_ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A submission's one asking answers every range inside it without the
+    /// kernel; our own writes announced meanwhile count as written after
+    /// it; once it ends, the kernel is asked again and sees the rest.
+    #[test]
+    fn one_asking_answers_a_submissions_ranges() {
+        let _one = ONE_ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                8 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        let page = |n: usize| p / PAGE + n;
+        // SAFETY: committed pages of ours.
+        unsafe {
+            ((p + PAGE + 8) as *mut u8).write(1);
+            ((p + 6 * PAGE) as *mut u8).write(2);
+        }
+        let asked = kernel_asked();
+        // Two ranges a few pages apart: one kernel asking.
+        ask_once(&[(p + 5 * PAGE, p + 7 * PAGE), (p + PAGE, p + 2 * PAGE)]);
+        assert_eq!(kernel_asked(), asked + 1);
+        let (now, a) = writes(p + PAGE, p + 2 * PAGE, true).expect("watched");
+        assert_eq!(a, [(page(1), now)]);
+        let (same, b) = writes(p + 5 * PAGE, p + 7 * PAGE, true).expect("watched");
+        assert_eq!((same, b), (now, vec![(page(6), now)]));
+        // Pages between the two lie in the asking too.
+        let (_, c) = writes(p + 3 * PAGE, p + 4 * PAGE, true).expect("watched");
+        assert!(c.is_empty());
+        assert_eq!(kernel_asked(), asked + 1);
+        // The title writes page 3 now: this submission does not see it. Our
+        // own write into page 4, announced, it does.
+        // SAFETY: as above.
+        unsafe { ((p + 3 * PAGE) as *mut u8).write(3) };
+        writing(p + 4 * PAGE + 16, 4);
+        let (_, d) = writes(p + 3 * PAGE, p + 5 * PAGE, true).expect("watched");
+        assert_eq!(d.iter().map(|w| w.0).collect::<Vec<_>>(), [page(4)]);
+        assert!(d[0].1 > now);
+        assert_eq!(kernel_asked(), asked + 1);
+        // Outside the asking: the kernel, as before.
+        let _ = writes(p, p + PAGE, true).expect("watched");
+        assert_eq!(kernel_asked(), asked + 2);
+        ask_once_end();
+        let (later, e) = writes(p + 3 * PAGE, p + 5 * PAGE, true).expect("watched");
+        assert_eq!(kernel_asked(), asked + 3);
+        assert_eq!(e.iter().map(|w| w.0).collect::<Vec<_>>(), [page(3), page(4)]);
+        assert_eq!(e[0].1, later);
+        // The journal forgets the pages first: the next allocation there is
+        // not written.
+        JOURNAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .written
+            .retain(|n, _| !(page(0)..page(8)).contains(n));
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Memory that is not write-watched is left out of the asking: its
+    /// ranges ask as before.
+    #[test]
+    fn a_submissions_asking_leaves_unwatched_memory_to_writes() {
+        let _one = ONE_ASKING.lock().unwrap_or_else(|e| e.into_inner());
+        let plain = vec![0u8; 2 * PAGE];
+        let at = plain.as_ptr() as usize;
+        let asked = kernel_asked();
+        ask_once(&[(at, at + PAGE)]);
+        assert_eq!(kernel_asked(), asked + 1);
+        assert!(writes(at, at + PAGE, false).is_none());
+        assert_eq!(kernel_asked(), asked + 2);
+        ask_once_end();
     }
 
     #[test]

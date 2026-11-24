@@ -323,6 +323,11 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// Whether the memory is known not to be write-watched (nor view memory).
+    pub(crate) fn unwatched(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    }
+
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {

@@ -675,6 +675,29 @@ impl Host {
         let mut firsts = Vec::with_capacity(runs.len());
         let back = {
             let mut batch = Batch::default();
+            // One write-watch asking for everything the submission refreshes
+            // (`crate::watch::once`): per buffer copy, the span of its ranges.
+            if crate::watch::once() {
+                let asking = std::time::Instant::now();
+                let mut spans: std::collections::HashMap<usize, (usize, usize)> = std::collections::HashMap::new();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && !shadow.unwatched()
+                            && *len != 0
+                        {
+                            let end = address.saturating_add(*len);
+                            let span = spans
+                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address, end));
+                            *span = (span.0.min(*address), span.1.max(end));
+                        }
+                    }
+                }
+                let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+                crate::watch::ask_once(&ranges);
+                PREPARING[0].fetch_add(asking.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             for list in runs {
                 list.run_deferred(&mut batch);
                 firsts.push(lists.len());
@@ -685,6 +708,7 @@ impl Host {
             }
             batch.fill_now();
             batch.flush();
+            crate::watch::ask_once_end();
             batch.copy_back
         };
         let prepared = std::time::Instant::now();
@@ -1562,6 +1586,11 @@ impl HostList {
                         batch.fill_now();
                     }
                     work();
+                    // It may have written title memory anywhere: the
+                    // submission's one asking ends, later refreshes ask anew.
+                    if matches!(step, Step::Run(_)) {
+                        crate::watch::ask_once_end();
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
