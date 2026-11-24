@@ -353,78 +353,102 @@ pub fn emit(
         }
         _ => 0,
     };
-    let mut parts = lower::Parts {
-        native,
-        p,
-        st,
-        io,
-        res,
-        inputs,
-        outputs,
-        prims,
-        mesh_stride,
-        target,
-        console_cf: false,
-        per_lane_only: false,
-    };
-    let l = match lower::lower(&parts) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSOLE_FLOW => {
-            let console = structure::structure_console(p);
-            let lowered = match &console {
-                Ok(console) => {
-                    parts.st = console;
-                    parts.console_cf = true;
-                    lower::lower(&parts)
-                }
-                Err(e) => Err(ShaderError::Unsupported {
-                    offset: 0,
-                    what: match e {
-                        ShaderError::Unsupported { what, .. } => what,
-                        _ => "a program the console structure cannot hold",
-                    },
-                }),
-            };
-            match lowered {
-                Ok(l) => l,
-                // What the console flow cannot lower keeps the per-lane form
-                // where that translates; else the console flow's reason.
-                Err(e) => {
-                    parts.st = st;
-                    parts.console_cf = false;
-                    parts.per_lane_only = true;
-                    lower::lower(&parts).map_err(|_| e)?
+    // Lowering with `st` (and, where the per-lane form cannot, the console
+    // flow); `spills` gives both structures the masks the compiler spilled
+    // to VGPR lanes.
+    let lower_with = |st: &structure::Structured, spills: bool| -> Result<lower::Lowered, ShaderError> {
+        let console_of = |p: &ir::Program| {
+            if spills {
+                structure::structure_console_spills(p)
+            } else {
+                structure::structure_console(p)
+            }
+        };
+        let mut parts = lower::Parts {
+            native,
+            p,
+            st,
+            io,
+            res,
+            inputs: inputs.clone(),
+            outputs: outputs.clone(),
+            prims: prims.clone(),
+            mesh_stride,
+            target,
+            console_cf: false,
+            per_lane_only: false,
+        };
+        let l = match lower::lower(&parts) {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::CONSOLE_FLOW => {
+                let console = console_of(p);
+                let lowered = match &console {
+                    Ok(console) => {
+                        parts.st = console;
+                        parts.console_cf = true;
+                        lower::lower(&parts)
+                    }
+                    Err(e) => Err(ShaderError::Unsupported {
+                        offset: 0,
+                        what: match e {
+                            ShaderError::Unsupported { what, .. } => what,
+                            _ => "a program the console structure cannot hold",
+                        },
+                    }),
+                };
+                match lowered {
+                    Ok(l) => l,
+                    // What the console flow cannot lower keeps the per-lane form
+                    // where that translates; else the console flow's reason.
+                    Err(e) => {
+                        parts.st = st;
+                        parts.console_cf = false;
+                        parts.per_lane_only = true;
+                        lower::lower(&parts).map_err(|_| e)?
+                    }
                 }
             }
-        }
-        // A lane-mask pattern the per-lane form cannot hold (a join, select,
-        // branch or read of a mask built from scalars or constants) is the
-        // console's own model: the console flow runs every lane through every
-        // path with its mask, as the hardware does, and takes such masks.
-        // Slower than the per-lane form, so only where that one fails.
-        // (Compute programs: the console flow sets their wave size.)
-        Err(ShaderError::Unsupported { what, offset })
-            if what.contains("mask")
-                && !parts.console_cf
-                && matches!(native.io, crate::native::StageIo::Cs(_)) =>
-        {
-            let first = ShaderError::Unsupported { what, offset };
-            match structure::structure_console(p) {
-                Ok(console) => {
-                    parts.st = &console;
-                    parts.console_cf = true;
-                    lower::lower(&parts).map_err(|e| {
-                        if std::env::var_os("VICTORY_CF_WHY").is_some() {
-                            eprintln!("console flow retry: {e}");
-                        }
-                        first
-                    })?
-                }
-                Err(e) => {
-                    if std::env::var_os("VICTORY_CF_WHY").is_some() {
-                        eprintln!("console structure: {e}");
+            // A lane-mask pattern the per-lane form cannot hold (a join, select,
+            // branch or read of a mask built from scalars or constants) is the
+            // console's own model: the console flow runs every lane through every
+            // path with its mask, as the hardware does, and takes such masks.
+            // Slower than the per-lane form, so only where that one fails.
+            // (Compute programs: the console flow sets their wave size.)
+            Err(ShaderError::Unsupported { what, offset })
+                if what.contains("mask")
+                    && !parts.console_cf
+                    && matches!(native.io, crate::native::StageIo::Cs(_)) =>
+            {
+                let first = ShaderError::Unsupported { what, offset };
+                match console_of(p) {
+                    Ok(console) => {
+                        parts.st = &console;
+                        parts.console_cf = true;
+                        lower::lower(&parts).map_err(|e| {
+                            if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                                eprintln!("console flow retry: {e}");
+                            }
+                            first
+                        })?
                     }
-                    return Err(first);
+                    Err(e) => {
+                        if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                            eprintln!("console structure: {e}");
+                        }
+                        return Err(first);
+                    }
                 }
+            }
+            l => l?,
+        };
+        Ok(l)
+    };
+    // A mask the structure lost through a spill slot: a last retry with
+    // spill slots followed, so programs that lower without it keep their form.
+    let l = match lower_with(st, false) {
+        Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
+            match structure::structure_spills(p) {
+                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first)?,
+                Err(_) => return Err(first),
             }
         }
         l => l?,

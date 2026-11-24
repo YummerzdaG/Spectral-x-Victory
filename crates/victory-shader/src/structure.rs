@@ -476,6 +476,23 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     run(Lanes::new(program, false)?)
 }
 
+/// As [`structure`], also taking a lane mask the compiler spilled to a VGPR
+/// lane (`v_writelane_b32`) and read back (`v_readlane_b32`) as the mask it
+/// saved: a retry for programs whose masks [`structure`] cannot follow, so
+/// those it can keep their form.
+pub fn structure_spills(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.spills = true;
+    run(l)
+}
+
+/// [`structure_console`] with [`structure_spills`]' spill slots.
+pub fn structure_console_spills(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, true)?;
+    l.spills = true;
+    run(l)
+}
+
 /// The same for a program run as the console runs it: every lane of the
 /// console wave through every block, the branches taken wave-wide. Masks
 /// joined at a block are never resolved from what the lanes arriving there
@@ -507,6 +524,8 @@ struct Lanes<'a> {
     p: &'a Program,
     /// See [`structure_console`].
     console: bool,
+    /// Masks read back from VGPR spill slots are the masks saved there.
+    spills: bool,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
     index: Vec<usize>,
@@ -584,6 +603,7 @@ impl<'a> Lanes<'a> {
         Ok(Lanes {
             p,
             console,
+            spills: false,
             order,
             index,
             incoming,
@@ -801,7 +821,8 @@ impl<'a> Lanes<'a> {
         let p = self.p;
         // A mask the compiler spilled to a VGPR lane and read back: the mask
         // it saved there.
-        if let (Some(lo), Some(hi)) = (self.spilled(k.0), self.spilled(k.1))
+        if self.spills
+            && let (Some(lo), Some(hi)) = (self.spilled(k.0), self.spilled(k.1))
             && (lo, hi) != k
         {
             let r = self.mask((lo, hi));
@@ -1371,7 +1392,7 @@ mod tests {
             ],
             false,
         );
-        let s = structure(&p).unwrap();
+        let s = structure_spills(&p).unwrap();
         let insts = &p.blocks[0].insts;
         let cmp = insts[0].write(Reg::S(VCC)).unwrap();
         let read = insts[3].write(Reg::S(6)).unwrap();
