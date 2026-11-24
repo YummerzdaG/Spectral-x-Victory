@@ -221,11 +221,17 @@ impl HostHeap {
             // SAFETY: a live mapped upload buffer of `t.len` dwords.
             unsafe { *(t.ptr as *mut u32) = count + extra };
         }
+        // A first row for the slot count (shaders check slots against it),
+        // then one row per slot.
         let words = if sampler {
             None
         } else {
-            StrideTable::new(&host.device, SLOT_WORDS * (count + extra))
+            StrideTable::new(&host.device, SLOT_WORDS * (count + extra + 1))
         };
+        if let Some(t) = &words {
+            // SAFETY: a live mapped upload buffer of `t.len` dwords.
+            unsafe { *(t.ptr as *mut u32) = count + extra };
+        }
         // The heap's last slot views the BVH window's arena: not a dynamic one.
         let dynamic = extra.saturating_sub(u32::from(!sampler));
         let h = HostHeap {
@@ -458,12 +464,12 @@ impl HostHeap {
     /// Slot `index`'s console words ([`view_words`]).
     fn set_words(&self, index: u32, words: [u32; SLOT_WORDS as usize]) {
         if let Some(t) = &self.words
-            && let Some(end) = index.checked_add(1).and_then(|n| n.checked_mul(SLOT_WORDS))
+            && let Some(end) = index.checked_add(2).and_then(|n| n.checked_mul(SLOT_WORDS))
             && end <= t.len
         {
-            // SAFETY: as in `set_stride`; dwords `SLOT_WORDS * index` on.
+            // SAFETY: as in `set_stride`; row `index + 1` (after the count's).
             unsafe {
-                let p = (t.ptr as *mut u32).add((SLOT_WORDS * index) as usize);
+                let p = (t.ptr as *mut u32).add((SLOT_WORDS * (index + 1)) as usize);
                 std::ptr::copy_nonoverlapping(words.as_ptr(), p, words.len());
             }
         }

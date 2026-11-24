@@ -890,6 +890,7 @@ impl State {
                     once!("a draw dropped: it reads the slot-words table without a host view heap");
                     return false;
                 };
+                once!("first draw or dispatch reading the slot-words table");
                 // SAFETY: an open list; the table lives with the host heap.
                 unsafe {
                     if compute {

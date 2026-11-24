@@ -22,9 +22,10 @@ pub const STRIDE_SPACE: u32 = 2;
 /// (two dwords per slot).
 pub const BVH_WINDOW_SPACE: u32 = 3;
 /// Where the host's slot-words table is bound: `t0` in this space, a raw
-/// buffer of eight dwords per view-heap slot, the console words (T# or V#)
-/// synthesized from the view the slot holds (sizes, levels, type, stride,
-/// record count; zero where the host has nothing).
+/// buffer of eight-dword rows: first the slot count (dword 0), then one row
+/// per view-heap slot, the console words (T# or V#) synthesized from the
+/// view the slot holds (sizes, levels, type, stride, record count; zero
+/// where the host has nothing).
 pub const SLOT_WORDS_SPACE: u32 = 4;
 /// Binary-search steps of the BVH window lookup: the range table holds at
 /// most `2^BVH_WINDOW_STEPS` entries, the sentinel included.

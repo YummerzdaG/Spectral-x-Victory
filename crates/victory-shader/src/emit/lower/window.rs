@@ -137,7 +137,7 @@ impl Lower<'_> {
     }
 
     /// The dword at byte `at` of raw view `h`.
-    fn raw_dword(&mut self, h: V, at: V) -> V {
+    pub(super) fn raw_dword(&mut self, h: V, at: V) -> V {
         let c = self.cur;
         let (u, mask, align) = (
             self.s.m.undef(self.s.t.i32),

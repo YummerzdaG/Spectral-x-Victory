@@ -4817,8 +4817,17 @@ impl<'a> Lower<'a> {
         let slot = self.heap_index(site, 0, false)?;
         let c = self.cur;
         let table = self.s.slot_words_handle();
+        // Root views have no bounds: the slot (from title data, maybe stale)
+        // is checked against the table's count (its first row, dword 0); a
+        // slot past it reads the first row's place and gives 0.
+        let zero = self.s.m.i32(0);
+        let slots = self.raw_dword(table, zero);
+        let ok = self.s.m.cmp(c, pred::IULT, slot, slots);
+        let one = self.s.m.i32(1);
+        let row = self.s.m.bin(c, Bin::Add, slot, one);
+        let row = self.s.m.select(c, ok, row, zero);
         let bytes = self.s.m.i32(4 * SLOT_WORDS);
-        let base = self.s.m.bin(c, Bin::Mul, slot, bytes);
+        let base = self.s.m.bin(c, Bin::Mul, row, bytes);
         for k in 0..count {
             let Some(v) = inst.write(Reg::S(code + k as u8)) else {
                 continue;
@@ -4829,19 +4838,8 @@ impl<'a> Lower<'a> {
             }
             let off = self.s.m.i32(4 * k);
             let at = self.s.m.bin(c, Bin::Add, base, off);
-            let iu = self.s.m.undef(self.s.t.i32);
-            let mask = self.s.m.i8(1);
-            let align = self.s.m.i32(4);
-            let res = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                self.s.t.res_ret,
-                139,
-                &[table, at, iu, mask, align],
-            );
-            let x = self.s.m.extract(c, res, 0);
-            let x = self.as_int(x);
+            let x = self.raw_dword(table, at);
+            let x = self.s.m.select(c, ok, x, zero);
             self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())

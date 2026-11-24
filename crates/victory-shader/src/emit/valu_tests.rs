@@ -702,13 +702,19 @@ fn bindless_descriptors_read_as_data_take_the_slot_words() {
         retry(&program(0x02, &[12])).is_err(),
         "a descriptor's address word is not in the table"
     );
-    let mut table = vec![0u32; 8 * 2];
-    table[..8].copy_from_slice(&[0xDEAD_0000; 8]);
-    table[8 + 2] = (7 >> 2) | 3 << 14;
-    table[8 + 3] = 0x9000_0FAC;
-    let mut records = vec![0u32; 8 * 2];
-    records[..8].copy_from_slice(&[0xDEAD_0000; 8]);
-    records[8 + 2] = 123;
+    // Row 0: the slot count; then slot 0 (decoys) and slot 1.
+    let mut table = vec![0u32; 8 * 3];
+    table[0] = 2;
+    table[8..16].copy_from_slice(&[0xDEAD_0000; 8]);
+    table[16 + 2] = (7 >> 2) | 3 << 14;
+    table[16 + 3] = 0x9000_0FAC;
+    let mut records = vec![0u32; 8 * 3];
+    records[0] = 2;
+    records[8..16].copy_from_slice(&[0xDEAD_0000; 8]);
+    records[16 + 2] = 123;
+    // A table of one slot: slot 1 is past it and reads 0.
+    let mut short = table.clone();
+    short[0] = 1;
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -719,6 +725,7 @@ fn bindless_descriptors_read_as_data_take_the_slot_words() {
         for (shader, words, expect) in [
             (&image, &table, vec![0x9000_0FAC, (7 >> 2) | 3 << 14]),
             (&buffer, &records, vec![123]),
+            (&image, &short, vec![0, 0]),
         ] {
             let (root, pso) = host
                 .compute_pipeline(shader)
