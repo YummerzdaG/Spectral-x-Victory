@@ -47,6 +47,43 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     found: Vec::new(),
 });
 
+thread_local! {
+    /// Page spans `[first, last)` asked of the kernel in this thread's
+    /// current flush ([`ask_span`]); askings inside one are answered from
+    /// the journal until [`end_spans`].
+    static FRESH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether `[first, last)` (pages) lies in a span asked in this flush.
+fn fresh(first: usize, last: usize) -> bool {
+    FRESH.with(|f| f.borrow().iter().any(|&(a, b)| a <= first && last <= b))
+}
+
+/// Asks the kernel once for all of `[start, end)` (write-watched memory
+/// only), so that the askings of ranges inside it until [`end_spans`] are
+/// answered from the journal. In the world one asking costs about 1 ms
+/// whatever its size (thousands per frame, most a few pages), so a buffer's
+/// ranges of one submission are asked together. Answering from the journal
+/// is what overlapping copies get already; a title write after the span's
+/// asking stays marked in the kernel for the next one. False if the memory
+/// is not write-watched (nothing is noted).
+pub(crate) fn ask_span(start: usize, end: usize) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last || fresh(first, last) {
+        return first < last;
+    }
+    if writes(start, end, false).is_none() {
+        return false;
+    }
+    FRESH.with(|f| f.borrow_mut().push((first, last)));
+    true
+}
+
+/// Ends the spans of [`ask_span`]: later askings go to the kernel again.
+pub(crate) fn end_spans() {
+    FRESH.with(|f| f.borrow_mut().clear());
+}
+
 /// The pages of `[start, end)` (whole pages) as last written, for pages
 /// written since tracking began: `(page number, asking)` in page order, and
 /// this asking's number, which is higher than any in the list but those the
@@ -62,6 +99,17 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         JOURNAL.lock().unwrap_or_else(|e| e.into_inner())
     };
     let j = &mut *j;
+    if first < last && fresh(first, last) {
+        victory_profile::count!("gpu", "watch from span", 1);
+        j.asked += 1;
+        return Some((
+            j.asked,
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        ));
+    }
     // Guarded blocks all still clean: nothing was written there, and the
     // answer is the journal's. Asking the kernel would fail (views are not
     // write-watched) and `guard`'s query walks the view's pages; for a big
@@ -562,6 +610,50 @@ mod tests {
         assert!(writes(v, v + 2 * BLOCK, false).is_none());
         assert_eq!(kernel_asked(), asked + 3);
         unmap(v, 2);
+    }
+
+    /// Ranges inside a span asked once are answered from the journal (no
+    /// kernel asking, the span's writes reported); a write after the span's
+    /// asking is found by the first asking after the spans end.
+    #[test]
+    fn a_span_asked_once_answers_its_ranges_until_it_ends() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: committed pages of ours.
+        unsafe { ((p + 2 * PAGE + 8) as *mut u8).write(1) };
+        let asked = kernel_asked();
+        assert!(ask_span(p, p + 4 * PAGE));
+        assert_eq!(kernel_asked(), asked + 1);
+        let (now, first) = writes(p + 2 * PAGE, p + 3 * PAGE, true).expect("watched");
+        let (_, other) = writes(p, p + PAGE, true).expect("watched");
+        assert_eq!(kernel_asked(), asked + 1);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].0 == p / PAGE + 2 && first[0].1 < now);
+        assert!(other.is_empty());
+        // Asked again inside the span: still no kernel asking.
+        assert!(ask_span(p + PAGE, p + 3 * PAGE));
+        assert_eq!(kernel_asked(), asked + 1);
+        // SAFETY: as above.
+        unsafe { ((p + 8) as *mut u8).write(2) };
+        end_spans();
+        let (later, after) = writes(p, p + PAGE, true).expect("watched");
+        assert_eq!(kernel_asked(), asked + 2);
+        assert_eq!(after, [(p / PAGE, later)]);
+        // Memory that is not write-watched notes no span.
+        let mut plain = vec![0u8; 2 * PAGE];
+        let at = plain.as_mut_ptr() as usize;
+        assert!(!ask_span(at.next_multiple_of(PAGE), at.next_multiple_of(PAGE) + PAGE));
+        assert!(FRESH.with(|f| f.borrow().is_empty()));
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

@@ -286,6 +286,17 @@ impl Shadow {
         written
     }
 
+    /// Before [`Shadow::update`]s of ranges spanning `[from, to)`: asks
+    /// for the span's writes once ([`crate::watch::ask_span`]) when the
+    /// memory is write-watched.
+    pub(crate) fn ask_span(&self, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from < to && self.watched.load(Ordering::Relaxed) == 1 {
+            crate::watch::ask_span(from, to);
+        }
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.

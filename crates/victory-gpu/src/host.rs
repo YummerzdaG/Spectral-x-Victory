@@ -1872,8 +1872,14 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        let spans = watch_spans();
         for (shadow, mut ranges) in self.refreshes.drain(..) {
             coalesce_ranges(&mut ranges, crate::watch::PAGE);
+            if spans && let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) {
+                let started = std::time::Instant::now();
+                shadow.ask_span(from, to);
+                PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
             for (from, to) in ranges {
                 let started = std::time::Instant::now();
                 let copied = shadow.update(from, to - from);
@@ -1885,7 +1891,40 @@ impl Batch {
                 PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
             }
         }
+        crate::watch::end_spans();
     }
+}
+
+/// Whether a flush asks each buffer's write-watch span once
+/// ([`crate::watch::ask_span`]). Diagnostics: `VICTORY_WATCH_SPANS=0` asks
+/// range by range (the old way), `VICTORY_WATCH_SPANS_ALTERNATE=<s>` does so
+/// in every other `<s>`-second window (an A/B within one run).
+fn watch_spans() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static MODE: OnceLock<(bool, u64, std::time::Instant)> = OnceLock::new();
+        let &(off, every, ref since) = MODE.get_or_init(|| {
+            let off = std::env::var("VICTORY_WATCH_SPANS").is_ok_and(|v| v == "0");
+            let every = std::env::var("VICTORY_WATCH_SPANS_ALTERNATE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            (off, every, std::time::Instant::now())
+        });
+        if off {
+            return false;
+        }
+        if every > 0 {
+            let spans = (since.elapsed().as_secs() / every) % 2 == 0;
+            if spans {
+                victory_profile::count!("gpu", "flushes with spans", 1);
+            } else {
+                victory_profile::count!("gpu", "flushes range by range", 1);
+            }
+            return spans;
+        }
+    }
+    true
 }
 
 /// Diagnostics: whether fills are read one by one (the old way):
