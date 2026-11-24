@@ -1181,3 +1181,33 @@ fn lane_mask_phi_joins_execute_correctly() {
         )],
     );
 }
+
+/// A wave32 min reduction over the lanes of a mask, as the title's lighting
+/// pixel shaders compile it (s_or_saveexec -1, dpp8 butterflies, row_mirror,
+/// permlanex16, readlane 0): its words verbatim. Lane value v55 = lane + s1,
+/// the lanes taking part = s0; every lane stores the minimum.
+#[test]
+fn wave32_masked_min_reduction_matches_rdna2() {
+    let shader = build_wave32_cs(&[
+        0xBED0_0300,                            // s_mov_b32 s80, s0
+        (0x25 << 25) | (55 << 17) | 1,          // v_add_nc_u32 v55, s1, v0
+        0xBE82_3DC1,                            // s_or_saveexec_b32 s2, -1
+        0x8703_0250,                            // s_and_b32 s3, s80, s2
+        0xD501_0006, 0x000E_6EC1,               // v_cndmask_b32 v6, -1, v55, s3
+        0x260C_0CE9, 0xDE54_C106,               // v_min_u32 v6, v6, v6 dpp8:[1,0,3,2,5,4,7,6]
+        0x260C_0CE9, 0x9360_1206,               // v_min_u32 v6, v6, v6 dpp8:[2,2,0,0,6,6,4,4]
+        0x260C_0CE9, 0x0009_2406,               // v_min_u32 v6, v6, v6 dpp8:[4,4,4,4,0,0,0,0]
+        0x260C_0CFA, 0xFF09_4006,               // v_min_u32 v6, v6, v6 row_mirror bound_ctrl:1
+        0xD778_0007, 0x0201_0106,               // v_permlanex16_b32 v7, v6, 0, 0
+        0x260C_0D07,                            // v_min_u32 v6, v7, v6
+        0xD760_0036, 0x0001_0106,               // v_readlane_b32 s54, v6, 0
+        0xBEFE_0302,                            // s_mov_b32 exec_lo, s2
+        0x7E02_0236,                            // v_mov_b32 v1, s54
+    ]);
+    let min_of = |mask: u32, base: u32| (0..32u32).filter(|l| mask >> l & 1 == 1).map(|l| l + base).min().unwrap_or(u32::MAX);
+    let cases: Vec<([u32; 4], Vec<u32>)> = [(u32::MAX, 5), (0xFFFF_0000, 5), (0x0000_00F0, 7), (0x8000_0001, 100), (0x0002_0000, 3)]
+        .iter()
+        .map(|&(mask, base)| ([mask, base, 0, 0], vec![min_of(mask, base); 32]))
+        .collect();
+    dispatch_wave32("wave32_masked_min_reduction", &shader, true, &cases);
+}
