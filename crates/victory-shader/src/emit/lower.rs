@@ -2574,11 +2574,32 @@ impl<'a> Lower<'a> {
         match op {
             Some(&Operand::Const(128)) => Ok(self.s.m.bool(false)),
             Some(&Operand::Const(193)) => Ok(self.s.m.bool(true)),
+            // #1221: other constant masks test this lane's bit (sign-extended
+            // to the high half), where lanes are the console's.
+            Some(&Operand::Const(k)) => {
+                let x = crate::resource::inline(k).ok_or(err)?;
+                if x == 0 {
+                    Ok(self.s.m.bool(false))
+                } else if x == u32::MAX {
+                    Ok(self.s.m.bool(true))
+                } else if self.console_lanes {
+                    let lo = self.s.m.i32(x);
+                    let hi = self.s.m.i32(if (x as i32) < 0 { u32::MAX } else { 0 });
+                    Ok(self.lane_bit(at, lo, Some(hi)))
+                } else {
+                    Err(err)
+                }
+            }
             Some(&Operand::Scalar { code, .. }) => {
-                if let Some(m) = inst
-                    .read(Reg::S(code))
-                    .and_then(|v| self.x.st.masks.get(&v).copied())
-                {
+                // #1221: a mask the structure tracks among its other masks too.
+                if let Some(m) = inst.read(Reg::S(code)).and_then(|v| {
+                    self.x
+                        .st
+                        .masks
+                        .get(&v)
+                        .or_else(|| self.x.st.other.get(&v))
+                        .copied()
+                }) {
                     return self.boolean(m, at);
                 }
                 if !self.console_lanes {
@@ -11133,6 +11154,24 @@ mod tests {
             let words: Vec<u32> = head.iter().chain(&tail).copied().collect();
             lowers(&words).unwrap();
         }
+    }
+
+    #[test]
+    fn v_cndmask_accepts_uniform_and_constant_masks() {
+        // Uniform select (`s_cselect_b32`) and inline constant masks in `v_cndmask_b32`
+        // (resolved in `Structured::other` or directly as constants).
+        let words = [
+            0xBF06_8000u32, // s_cmp_eq_u32 s0, 0
+            0x8500_80C1,    // s_cselect_b32 s0, -1, 0
+            0xD501_0001,
+            0x0001_0080,    // v_cndmask_b32 v1, 0, 1, s0
+            0xD501_0002,
+            0x0201_02C1,    // v_cndmask_b32 v2, 1, v1, -1
+            0xD834_0000,
+            0x0000_0200,    // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        lowers_with(&words, 0x8001).unwrap();
     }
 
     fn perm_features(selector: u32) -> u64 {
