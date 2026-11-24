@@ -8,5 +8,6 @@
 
 pub mod bcpack;
 pub mod geometry;
+pub mod xdxr;
 pub mod texture;
 pub mod xma;
