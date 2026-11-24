@@ -60,11 +60,12 @@ pub fn window() -> Window {
 mod tests {
     use super::*;
 
+    // The settings are process-wide and other tests (the DXGI mode list)
+    // read them, so this one does not change them.
     #[test]
-    fn output_round_trips() {
+    fn output_packs_both_sizes() {
+        let v = pack((2560, 1440));
+        assert_eq!(((v >> 32) as u32, v as u32), (2560, 1440));
         assert_eq!(output(), CONSOLE_OUTPUT);
-        set_output((2560, 1440));
-        assert_eq!(output(), (2560, 1440));
-        set_output(CONSOLE_OUTPUT);
     }
 }
