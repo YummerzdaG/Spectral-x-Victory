@@ -38,8 +38,105 @@ const CPU_REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureX@XboxBvhB
 
 static CPU: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
-/// CPU rehydrations: succeeded, failed, header not dehydrated before.
-static CPU_RESULTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// CPU rehydrations: succeeded, failed, header not dehydrated before,
+/// skipped (a buffer not readable yet).
+static CPU_RESULTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether `len` bytes at `at` are committed and readable now: title memory
+/// can be reserved (placeholders) and mapped later, and the DLL's CPU path
+/// faults on a page that is not.
+fn readable(at: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if at == 0 || len == 0 {
+        return at != 0 || len == 0;
+    }
+    let end = at.saturating_add(len);
+    let mut p = at;
+    while p < end {
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space into a local.
+        let n = unsafe {
+            VirtualQuery(
+                p as *const _,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if n == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
+            || info.Protect == 0
+        {
+            return false;
+        }
+        let next = info.BaseAddress as u64 + info.RegionSize as u64;
+        if next <= p {
+            return false;
+        }
+        p = next;
+    }
+    true
+}
+
+/// What the CPU rehydration of the description at `d` reads, all readable:
+/// None, or the name of the first buffer that is not.
+///
+/// # Safety
+/// `d` is the title's 0x30-byte build description.
+unsafe fn rehydrate_inputs_unreadable(d: *const u8) -> Option<&'static str> {
+    // SAFETY: the caller's.
+    let (dst, n, layout, descs) =
+        unsafe { (u64_at(d, 0), u32_at(d, 16), u32_at(d, 20), u64_at(d, 24)) };
+    // The 0x100 bytes in front of the header (the stream's descriptor and
+    // the parent table run back from it), then the header.
+    if !readable(dst.saturating_sub(0x100), 0x140) {
+        return Some("structure header");
+    }
+    // SAFETY: just checked.
+    let units = u64::from(unsafe { u32_at(dst as *const u8, 4) });
+    if !readable(dst, 64 * (units + 1)) {
+        return Some("structure");
+    }
+    if layout != 0 || !readable(descs, 56 * u64::from(n)) {
+        return Some("geometry descriptions");
+    }
+    for g in 0..u64::from(n) {
+        let at = (descs + 56 * g) as *const u8;
+        // SAFETY: readable, checked above.
+        let (ty, xf, ixf, ic, vc, ib, vb, vs) = unsafe {
+            (
+                u32_at(at, 0),
+                u64_at(at, 8),
+                u32_at(at, 16),
+                u32_at(at, 24),
+                u32_at(at, 28),
+                u64_at(at, 32),
+                u64_at(at, 40),
+                u64_at(at, 48),
+            )
+        };
+        if ty != 0 {
+            continue;
+        }
+        if xf != 0 && !readable(xf, 48) {
+            return Some("transform");
+        }
+        let index = match ixf {
+            0 => 0,
+            42 => 4,
+            _ => 2,
+        };
+        if index != 0 && !readable(ib, index * u64::from(ic)) {
+            return Some("index buffer");
+        }
+        if !readable(vb, vs.max(12) * u64::from(vc)) {
+            return Some("vertex buffer");
+        }
+    }
+    None
+}
 
 fn cpu_rehydrate() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -400,6 +497,17 @@ extern "system-unwind" fn rehydrate(
             // SAFETY: the title's description; its destination is title
             // memory holding the dehydrated structure (in place).
             let dst = unsafe { u64_at(d, 0) } as *const u8;
+            // SAFETY: the title's description.
+            if let Some(what) = unsafe { rehydrate_inputs_unreadable(d) } {
+                let total = CPU_RESULTS[3].fetch_add(1, Ordering::Relaxed) + 1;
+                if total <= 16 || total.is_power_of_two() {
+                    tracing::info!(
+                        target: "bvh",
+                        "bvh cpu rehydrate dest {dst:?} skipped: {what} not readable yet ({total} skipped)"
+                    );
+                }
+                continue;
+            }
             let before = unsafe { u32_at(dst, 0) };
             let r = g(this, device, d);
             let after = unsafe { u32_at(dst, 0) };
@@ -414,10 +522,11 @@ extern "system-unwind" fn rehydrate(
             if total <= 16 || total.is_power_of_two() {
                 tracing::info!(
                     target: "bvh",
-                    "bvh cpu rehydrate dest {dst:?} -> {r:#x}: flags {before:#x} -> {after:#x};                      totals ok {} failed {} not dehydrated {}",
+                    "bvh cpu rehydrate dest {dst:?} -> {r:#x}: flags {before:#x} -> {after:#x};                      totals ok {} failed {} not dehydrated {} skipped {}",
                     CPU_RESULTS[0].load(Ordering::Relaxed),
                     CPU_RESULTS[1].load(Ordering::Relaxed),
-                    CPU_RESULTS[2].load(Ordering::Relaxed)
+                    CPU_RESULTS[2].load(Ordering::Relaxed),
+                    CPU_RESULTS[3].load(Ordering::Relaxed)
                 );
             }
         }
