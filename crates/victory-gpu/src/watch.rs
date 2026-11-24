@@ -65,14 +65,15 @@ fn fresh(first: usize, last: usize) -> bool {
 /// whatever its size (thousands per frame, most a few pages), so a buffer's
 /// ranges of one submission are asked together. Answering from the journal
 /// is what overlapping copies get already; a title write after the span's
-/// asking stays marked in the kernel for the next one. False if the memory
-/// is not write-watched (nothing is noted).
+/// asking stays marked in the kernel for the next one. View memory is asked
+/// as [`writes`] with `guarded` asks it (the journal's word while clean).
+/// False if the memory is neither (nothing is noted).
 pub(crate) fn ask_span(start: usize, end: usize) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     if first >= last || fresh(first, last) {
         return first < last;
     }
-    if writes(start, end, false).is_none() {
+    if writes(start, end, true).is_none() {
         return false;
     }
     FRESH.with(|f| f.borrow_mut().push((first, last)));
@@ -151,6 +152,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         )
     } != 0;
     let guarded = if failed {
+        victory_profile::count!("gpu", "watch kernel failed", 1);
         count = 0;
         if !guarded {
             return None;
