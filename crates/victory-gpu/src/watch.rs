@@ -468,6 +468,41 @@ mod probe {
         u64::from(c.PageFaultCount)
     }
 
+    fn working_set() -> usize {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a plain query into a local struct of the size passed.
+        let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        c.WorkingSetSize
+    }
+
+    /// Of up to 256 pages spread over `[at, at + len)`, how many are in the
+    /// working set (valid), and how many were asked.
+    fn resident(at: usize, len: usize) -> (usize, usize) {
+        use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let pages = (len / 4096).max(1);
+        let n = pages.min(256);
+        // SAFETY: plain-data entries, zeroed then given their addresses.
+        let mut info: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (0..n)
+            .map(|i| {
+                let mut e: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+                e.VirtualAddress = (at + i * pages / n * 4096) as *mut _;
+                e
+            })
+            .collect();
+        let bytes = (n * std::mem::size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32;
+        // SAFETY: `info` holds `n` entries of the size passed.
+        if unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), info.as_mut_ptr().cast(), bytes) } == 0 {
+            return (0, 0);
+        }
+        // SAFETY: reading the union's flags word.
+        let valid = info.iter().filter(|e| unsafe { e.VirtualAttributes.Flags } & 1 != 0).count();
+        (valid, n)
+    }
+
     fn timed(f: impl FnOnce()) -> f64 {
         let at = Instant::now();
         f();
@@ -502,6 +537,9 @@ mod probe {
             unsafe { GetWriteWatch(flags, at.cast(), len, found.as_mut_ptr(), &mut count, &mut gran) }
         };
         let mut v: [Vec<f64>; 5] = Default::default();
+        let mut ns_page: [Vec<f64>; 2] = Default::default();
+        let mut sizes = Vec::new();
+        let (mut resident_sum, mut resident_n) = (0usize, 0usize);
         let (mut since, mut f0, mut n) = (Instant::now(), faults(), 0u32);
         loop {
             std::thread::sleep(Duration::from_millis(50));
@@ -523,9 +561,19 @@ mod probe {
             }));
             let (at, len) = (LAST[0].load(Ordering::Relaxed), LAST[1].load(Ordering::Relaxed));
             if len != 0 {
-                v[3].push(timed(|| {
+                let pages = (len / 4096).max(1) as f64;
+                let first = timed(|| {
                     ask(0, at as *const u8, len);
-                }));
+                });
+                v[3].push(first);
+                ns_page[0].push(first * 1e3 / pages);
+                ns_page[1].push(timed(|| {
+                    ask(0, at as *const u8, len);
+                }) * 1e3 / pages);
+                let (valid, n) = resident(at, len);
+                resident_sum += valid;
+                resident_n += n;
+                sizes.push(len as f64 / 1048576.0);
             }
             v[4].push(timed(|| {
                 faults();
@@ -543,6 +591,25 @@ mod probe {
                     line(&mut v[4]),
                     (f - f0) as f64 / s
                 );
+                let ns = |v: &mut Vec<f64>| {
+                    if v.is_empty() {
+                        return "-".to_string();
+                    }
+                    v.sort_by(f64::total_cmp);
+                    format!("p50 {:.0} p90 {:.0}", v[v.len() / 2], v[(v.len() - 1) * 9 / 10])
+                };
+                tracing::info!(
+                    "ww probe title: ns per 4 KiB page asked {} | again at once {} | range MB {} | resident {}/{} sampled pages | working set {:.1} GB",
+                    ns(&mut ns_page[0]),
+                    ns(&mut ns_page[1]),
+                    ns(&mut sizes),
+                    resident_sum,
+                    resident_n,
+                    working_set() as f64 / 1073741824.0
+                );
+                ns_page.iter_mut().for_each(Vec::clear);
+                sizes.clear();
+                (resident_sum, resident_n) = (0, 0);
                 v.iter_mut().for_each(Vec::clear);
                 (since, f0) = (Instant::now(), f);
             }
