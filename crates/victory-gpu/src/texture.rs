@@ -243,11 +243,18 @@ impl Staging {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
                 return 0;
             }
-            last.asked = now;
-            last.unwatched = Unwatched::default();
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             let mut read = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+            let more = size.saturating_sub(read.len());
+            if read.try_reserve_exact(more).is_err() {
+                // The texture stays as it was (and still asks to be
+                // detiled): a failed allocation must not end the process.
+                once!(size, "no room to read a texture's memory; not uploaded");
+                return 0;
+            }
+            last.asked = now;
+            last.unwatched = Unwatched::default();
             read.resize(size, 0);
             crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
             self.detile(&read);
