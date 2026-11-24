@@ -657,6 +657,13 @@ fn buffer_srv(
     if buffer.FirstElement + u64::from(buffer.NumElements) > capacity {
         buffer.NumElements = (capacity - buffer.FirstElement) as u32;
     }
+    // A view of no elements is an invalid call too (the title's own record
+    // count can be 0): null, which reads 0 and drops writes.
+    if buffer.NumElements == 0 {
+        let first = buffer.FirstElement;
+        once!(first, "buffer view of no elements");
+        return None;
+    }
     if buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 && !raw_start_fits(buffer.FirstElement) {
         let first = buffer.FirstElement;
         once!(first, "raw buffer view not on 16 bytes of its host copy");
@@ -720,6 +727,13 @@ fn buffer_uav(
     }
     if buffer.FirstElement + u64::from(buffer.NumElements) > capacity {
         buffer.NumElements = (capacity - buffer.FirstElement) as u32;
+    }
+    // A view of no elements is an invalid call too (the title's own record
+    // count can be 0): null, which reads 0 and drops writes.
+    if buffer.NumElements == 0 {
+        let first = buffer.FirstElement;
+        once!(first, "buffer view of no elements");
+        return None;
     }
     if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 && !raw_start_fits(buffer.FirstElement) {
         let first = buffer.FirstElement;
