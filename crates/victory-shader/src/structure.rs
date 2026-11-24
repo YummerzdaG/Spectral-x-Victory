@@ -138,6 +138,8 @@ const MAX_NODES: usize = 1 << 21;
 /// Cap the `ite` memo table so complex shaders cannot trigger multi-tens-of-MB
 /// HashMap resizes (e.g. 35 MB at 2^21 buckets) under concurrent compilation.
 const MAX_MEMO: usize = 1 << 18;
+/// Case splits [`Bools::meet`] makes before it gives up.
+const MAX_MEET: usize = 1 << 16;
 
 impl Bools {
     fn new() -> Self {
@@ -271,6 +273,63 @@ impl Bools {
         self.ite(a, nb, b)
     }
 
+    /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
+    /// `b` where `holds`, its negation where not. Yes when the search grows
+    /// too large to finish.
+    pub fn meet(&self, all: &[(Bool, bool)]) -> bool {
+        let mut budget = MAX_MEET;
+        let mut dead = std::collections::HashSet::new();
+        self.meet_in(all.to_vec(), &mut budget, &mut dead)
+    }
+
+    /// [`Self::meet`] by case splits on the lowest variable. Sets of
+    /// conditions already found unsatisfiable are remembered (sorted, without
+    /// duplicates), so each distinct set is split once.
+    fn meet_in(
+        &self,
+        mut all: Vec<(Bool, bool)>,
+        budget: &mut usize,
+        dead: &mut std::collections::HashSet<Vec<(Bool, bool)>>,
+    ) -> bool {
+        let fails = |&(b, holds): &(Bool, bool)| b == if holds { Bool::FALSE } else { Bool::TRUE };
+        if all.iter().any(fails) {
+            return false;
+        }
+        all.retain(|&(b, _)| b != Bool::FALSE && b != Bool::TRUE);
+        all.sort_unstable_by_key(|&(b, holds)| (b.0, holds));
+        all.dedup();
+        // The same condition required to hold and to fail.
+        if all.windows(2).any(|w| w[0].0 == w[1].0) {
+            return false;
+        }
+        if all.is_empty() {
+            return true;
+        }
+        if dead.contains(&all) {
+            return false;
+        }
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        let top = |b: Bool| self.nodes[b.0 as usize].0;
+        let v = all.iter().map(|&(b, _)| top(b)).min().expect("not empty");
+        let sat = [false, true].into_iter().any(|value| {
+            let next = all
+                .iter()
+                .map(|&(b, holds)| {
+                    let (lo, hi) = self.split(b, v);
+                    (if value { hi } else { lo }, holds)
+                })
+                .collect();
+            self.meet_in(next, budget, dead)
+        });
+        if !sat {
+            dead.insert(all);
+        }
+        sat
+    }
+
     fn implies(&mut self, a: Bool, b: Bool) -> bool {
         let nb = self.not(b);
         self.and(a, nb) == Bool::FALSE
@@ -377,8 +436,13 @@ pub struct Structured {
     /// enough (lanes outside EXEC then never get there, so a VGPR write
     /// needs no old value). Always `None` for scalar instructions.
     pub guards: Vec<Vec<Option<Bool>>>,
+    /// Per block: what holds in every lane that enters it (over forward
+    /// edges; a loop header forgets what its loop redefines).
+    pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
+    /// Exact Wave64 pairs for checking masks at their uses.
+    paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
     pub highs: HashMap<Value, Value>,
     /// Masks (low dwords) set only in lanes whose EXEC bit is set where
@@ -395,6 +459,16 @@ pub struct Structured {
     /// low dword. What a mask join takes on an edge such a value arrives by:
     /// a loop's exit mask starts as a constant 0 before lanes are added.
     pub others: HashMap<Value, Bool>,
+}
+
+impl Structured {
+    pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
+        match high {
+            Some(high) => self.paired_masks.get(&(low, high)),
+            None => self.masks.get(&low),
+        }
+        .copied()
+    }
 }
 
 /// Builds the per-lane form of `program`.
@@ -680,12 +754,14 @@ impl<'a> Lanes<'a> {
                 .filter(|(lo, hi)| lo != hi)
                 .map(|&(lo, hi)| (hi, lo))
                 .collect(),
+            paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             bools: self.b,
             exits,
             guards,
             execs: execs.to_vec(),
             others: self.other.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
+            reach: cond.to_vec(),
         })
     }
 
@@ -1210,6 +1286,32 @@ mod tests {
     fn build(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         ir::build(&code, wave64, 256).unwrap()
+    }
+
+    /// A parity over 24 variables and its negation, as two separate
+    /// conditions: unsatisfiable, but a plain case split meets 2^24 paths and
+    /// once ran out of splits and answered "satisfiable" (a per-lane
+    /// descriptor join then took an edge no accessing lane takes).
+    #[test]
+    fn meet_sees_a_contradiction_deep_in_the_variables() {
+        let mut b = Bools::new();
+        let x: Vec<Bool> = (0..24)
+            .map(|i| b.atom(Atom::Uniform(ir::Value(i)), 0))
+            .collect();
+        let mut parity = Bool::FALSE;
+        for &v in &x {
+            parity = b.xor(parity, v);
+        }
+        let not_parity = b.not(parity);
+        assert!(!b.meet(&[(parity, true), (not_parity, true)]));
+        assert!(b.meet(&[(parity, true), (x[0], true), (x[23], false)]));
+        let one = b.and(x[0], x[23]);
+        assert!(!b.meet(&[
+            (parity, true),
+            (not_parity, false),
+            (one, true),
+            (x[0], false)
+        ]));
     }
 
     fn guarded(s: &Structured) -> usize {
