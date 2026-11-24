@@ -31,13 +31,33 @@ pub struct Config {
 }
 
 /// Graphics pacing and presentation settings (`[graphics]` in `victory.toml`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GraphicsConfig {
     /// Target frame-rate cap in FPS (`None` = title default, `Some(0)` =
     /// uncapped, `Some(n)` = cap at `n` FPS).
     pub fps_limit: Option<u32>,
     /// Allow DXGI flip-model tearing when supported by the display and adapter.
     pub allow_tearing: bool,
+    /// The console model the title sees; `None` leaves it to the command line
+    /// (Series X unless told).
+    pub console: Option<ConsoleModel>,
+    /// How the title's window is shown.
+    pub display_mode: DisplayMode,
+    /// The display mode the title is told about (width, height); `None` is
+    /// the console's 3840x2160.
+    pub output: Option<(u32, u32)>,
+    /// The share of the output size the title renders at, when it asks its
+    /// upscaler for a render size; `None` keeps the title's choice.
+    pub render_scale: Option<f32>,
+    /// Who upscales the title's rendered image.
+    pub upscaler: Upscaler,
+    /// Wait for the display's vertical blank on present (no tearing).
+    pub vsync: bool,
+    /// High dynamic range output.
+    pub hdr: Hdr,
+    /// NVIDIA's DLSS runtime (`nvngx_dlss.dll`), supplied by the user; never
+    /// shipped with Victory.
+    pub dlss_dll: Option<PathBuf>,
 }
 
 impl Default for GraphicsConfig {
@@ -45,7 +65,122 @@ impl Default for GraphicsConfig {
         Self {
             fps_limit: None,
             allow_tearing: true,
+            console: None,
+            display_mode: DisplayMode::Windowed,
+            output: None,
+            render_scale: None,
+            upscaler: Upscaler::Game,
+            vsync: false,
+            hdr: Hdr::Off,
+            dlss_dll: None,
         }
+    }
+}
+
+/// A console model, as `[graphics].console` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConsoleModel {
+    SeriesX,
+    SeriesS,
+}
+
+/// How the title's window is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    /// A framed window, shrunk to fit the screen's work area.
+    Windowed,
+    /// A frameless window covering the whole monitor.
+    Borderless,
+    /// Full screen, shown as a borderless window on the monitor: a flip-model
+    /// swap chain covering the monitor gets the display to itself (independent
+    /// flip) without exclusive mode's mode switches and alt-tab problems.
+    Fullscreen,
+}
+
+/// Who upscales the title's rendered image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upscaler {
+    /// The title's own AMD FidelityFX upscaler, run as title GPU work.
+    Game,
+    /// No upscaling: the title is asked to render at the output size.
+    Native,
+    /// NVIDIA DLSS on the host GPU, fed the inputs the title gives FidelityFX.
+    Dlss,
+}
+
+/// High dynamic range output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hdr {
+    /// The title renders SDR.
+    Off,
+    /// HDR when the host display is in HDR mode.
+    Auto,
+}
+
+fn parse_choice<T: Copy>(key: &str, raw: &str, choices: &[(&str, T)]) -> Result<T> {
+    let wanted = raw.trim().to_ascii_lowercase().replace('_', "-");
+    choices
+        .iter()
+        .find(|(name, _)| *name == wanted)
+        .map(|&(_, v)| v)
+        .with_context(|| {
+            let names: Vec<_> = choices.iter().map(|(n, _)| *n).collect();
+            format!("{key} = {raw:?}: expected one of {}", names.join(", "))
+        })
+}
+
+const CONSOLES: &[(&str, ConsoleModel)] = &[
+    ("series-x", ConsoleModel::SeriesX),
+    ("series-s", ConsoleModel::SeriesS),
+];
+const DISPLAY_MODES: &[(&str, DisplayMode)] = &[
+    ("windowed", DisplayMode::Windowed),
+    ("borderless", DisplayMode::Borderless),
+    ("fullscreen", DisplayMode::Fullscreen),
+];
+const UPSCALERS: &[(&str, Upscaler)] = &[
+    ("game", Upscaler::Game),
+    ("fsr", Upscaler::Game),
+    ("native", Upscaler::Native),
+    ("dlss", Upscaler::Dlss),
+];
+const HDR_MODES: &[(&str, Hdr)] = &[("off", Hdr::Off), ("auto", Hdr::Auto)];
+
+/// `WxH` (also `W*H`, `W,H`); `auto` is `None`.
+fn parse_output(key: &str, raw: &str) -> Result<Option<(u32, u32)>> {
+    let text = raw.trim().to_ascii_lowercase();
+    if text == "auto" {
+        return Ok(None);
+    }
+    let size = text
+        .split_once(['x', '*', ','])
+        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+        .filter(|&(w, h): &(u32, u32)| (320..=16_384).contains(&w) && (200..=16_384).contains(&h));
+    size.map(Some).with_context(|| {
+        format!("{key} = {raw:?}: expected WIDTHxHEIGHT (e.g. 2560x1440) or auto")
+    })
+}
+
+/// A share of the output size, 0.25 to 1.0 (`auto` is `None`).
+fn parse_scale(key: &str, raw: &str) -> Result<Option<f32>> {
+    let text = raw.trim().to_ascii_lowercase();
+    if text == "auto" {
+        return Ok(None);
+    }
+    let percent = text.ends_with('%');
+    let value = text.trim_end_matches('%').trim().parse::<f32>().ok();
+    let value = value.map(|v| if percent { v / 100.0 } else { v });
+    value
+        .filter(|v| (0.25..=1.0).contains(v))
+        .map(Some)
+        .with_context(|| format!("{key} = {raw:?}: expected 0.25 to 1.0 (or 25% to 100%) or auto"))
+}
+
+fn parse_bool(key: &str, raw: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => anyhow::bail!("{key} = {raw:?}: expected true/false or 1/0"),
     }
 }
 
@@ -74,6 +209,14 @@ struct FilePaths {
 struct FileGraphics {
     fps_limit: Option<u32>,
     allow_tearing: Option<bool>,
+    console: Option<String>,
+    display_mode: Option<String>,
+    output: Option<String>,
+    render_scale: Option<toml::Value>,
+    upscaler: Option<String>,
+    vsync: Option<bool>,
+    hdr: Option<String>,
+    dlss_dll: Option<PathBuf>,
 }
 
 impl Config {
@@ -154,15 +297,13 @@ impl Config {
             },
             None => file.graphics.allow_tearing.unwrap_or(true),
         };
+        let graphics = resolve_graphics(fps_limit, allow_tearing, file.graphics, &env)?;
         Ok(Config {
             game_dir: env_path("VICTORY_GAME_DIR").or(file.paths.game_dir),
             cache_dir,
             data_dir,
             test_titles,
-            graphics: GraphicsConfig {
-                fps_limit,
-                allow_tearing,
-            },
+            graphics,
             source,
             controls: None,
         })
@@ -185,6 +326,73 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+}
+
+/// The `[graphics]` keys past `fps_limit` and `allow_tearing`: environment
+/// first (empty values ignored), then the file, then the default.
+fn resolve_graphics(
+    fps_limit: Option<u32>,
+    allow_tearing: bool,
+    file: FileGraphics,
+    env: &impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<GraphicsConfig> {
+    let env_text = |k: &str| {
+        env(k)
+            .map(|v| v.to_string_lossy().trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    // (where the value came from, its text), for error messages.
+    let pick = |env_key: &str, file_key: &str, from_file: Option<String>| {
+        env_text(env_key)
+            .map(|v| (env_key.to_owned(), v))
+            .or(from_file.map(|v| (format!("[graphics].{file_key}"), v)))
+    };
+    let console = pick("VICTORY_CONSOLE", "console", file.console)
+        .map(|(k, v)| parse_choice(&k, &v, CONSOLES))
+        .transpose()?;
+    let display_mode = pick("VICTORY_DISPLAY_MODE", "display_mode", file.display_mode)
+        .map(|(k, v)| parse_choice(&k, &v, DISPLAY_MODES))
+        .transpose()?
+        .unwrap_or(DisplayMode::Windowed);
+    let output = match pick("VICTORY_OUTPUT", "output", file.output) {
+        Some((k, v)) => parse_output(&k, &v)?,
+        None => None,
+    };
+    let scale_text = file.render_scale.map(|v| match v {
+        toml::Value::String(s) => s,
+        other => other.to_string(),
+    });
+    let render_scale = match pick("VICTORY_RENDER_SCALE", "render_scale", scale_text) {
+        Some((k, v)) => parse_scale(&k, &v)?,
+        None => None,
+    };
+    let upscaler = pick("VICTORY_UPSCALER", "upscaler", file.upscaler)
+        .map(|(k, v)| parse_choice(&k, &v, UPSCALERS))
+        .transpose()?
+        .unwrap_or(Upscaler::Game);
+    let vsync = match env_text("VICTORY_VSYNC") {
+        Some(v) => parse_bool("VICTORY_VSYNC", &v)?,
+        None => file.vsync.unwrap_or(false),
+    };
+    let hdr = pick("VICTORY_HDR", "hdr", file.hdr)
+        .map(|(k, v)| parse_choice(&k, &v, HDR_MODES))
+        .transpose()?
+        .unwrap_or(Hdr::Off);
+    let dlss_dll = env_text("VICTORY_DLSS_DLL")
+        .map(PathBuf::from)
+        .or(file.dlss_dll);
+    Ok(GraphicsConfig {
+        fps_limit,
+        allow_tearing,
+        console,
+        display_mode,
+        output,
+        render_scale,
+        upscaler,
+        vsync,
+        hdr,
+        dlss_dll,
+    })
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -235,6 +443,7 @@ mod tests {
             graphics: FileGraphics {
                 fps_limit: Some(120),
                 allow_tearing: Some(false),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -286,6 +495,7 @@ allow_tearing = false
             graphics: FileGraphics {
                 fps_limit: Some(60),
                 allow_tearing: Some(false),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -307,6 +517,102 @@ allow_tearing = false
             (k == "VICTORY_ALLOW_TEARING").then(|| OsString::from("maybe"))
         });
         assert!(bad_tearing.is_err());
+    }
+
+    fn graphics_from(text: &str, env: &[(&str, &str)]) -> Result<GraphicsConfig> {
+        let parsed: FileConfig = toml::from_str(text)?;
+        let env: Vec<(String, OsString)> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+            .collect();
+        Config::resolve(parsed, None, |k| {
+            env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone())
+        })
+        .map(|c| c.graphics)
+    }
+
+    #[test]
+    fn pc_graphics_defaults_change_nothing() {
+        let g = graphics_from("", &[]).unwrap();
+        assert_eq!(g, GraphicsConfig::default());
+        assert_eq!(g.console, None);
+        assert_eq!(g.display_mode, DisplayMode::Windowed);
+        assert_eq!(g.upscaler, Upscaler::Game);
+        assert_eq!(
+            (g.output, g.render_scale, g.vsync, g.hdr),
+            (None, None, false, Hdr::Off)
+        );
+    }
+
+    #[test]
+    fn pc_graphics_from_file() {
+        let g = graphics_from(
+            r#"
+[graphics]
+console = "series-s"
+display_mode = "Borderless"
+output = "2560x1440"
+render_scale = 0.5
+upscaler = "dlss"
+vsync = true
+hdr = "auto"
+dlss_dll = 'C:\nvidia\nvngx_dlss.dll'
+"#,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(g.console, Some(ConsoleModel::SeriesS));
+        assert_eq!(g.display_mode, DisplayMode::Borderless);
+        assert_eq!(g.output, Some((2560, 1440)));
+        assert_eq!(g.render_scale, Some(0.5));
+        assert_eq!(g.upscaler, Upscaler::Dlss);
+        assert!(g.vsync);
+        assert_eq!(g.hdr, Hdr::Auto);
+        assert!(g.dlss_dll.is_some());
+        // The scale also as a string or a percentage.
+        let g = graphics_from("[graphics]\nrender_scale = \"67%\"\n", &[]).unwrap();
+        assert_eq!(g.render_scale, Some(0.67));
+    }
+
+    #[test]
+    fn pc_graphics_environment_wins() {
+        let file = "[graphics]\nconsole = \"series-x\"\noutput = \"1920x1080\"\nvsync = true\n";
+        let g = graphics_from(
+            file,
+            &[
+                ("VICTORY_CONSOLE", "series_s"),
+                ("VICTORY_OUTPUT", "auto"),
+                ("VICTORY_VSYNC", "0"),
+                ("VICTORY_RENDER_SCALE", "0.75"),
+                ("VICTORY_DISPLAY_MODE", "fullscreen"),
+                ("VICTORY_UPSCALER", "native"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(g.console, Some(ConsoleModel::SeriesS));
+        assert_eq!(g.output, None);
+        assert!(!g.vsync);
+        assert_eq!(g.render_scale, Some(0.75));
+        assert_eq!(g.display_mode, DisplayMode::Fullscreen);
+        assert_eq!(g.upscaler, Upscaler::Native);
+    }
+
+    #[test]
+    fn pc_graphics_bad_values_are_refused() {
+        for (k, v) in [
+            ("VICTORY_CONSOLE", "ps5"),
+            ("VICTORY_OUTPUT", "big"),
+            ("VICTORY_OUTPUT", "10x10"),
+            ("VICTORY_RENDER_SCALE", "2"),
+            ("VICTORY_UPSCALER", "xess"),
+            ("VICTORY_DISPLAY_MODE", "maximised"),
+            ("VICTORY_HDR", "on"),
+            ("VICTORY_VSYNC", "sometimes"),
+        ] {
+            let err = graphics_from("", &[(k, v)]).unwrap_err().to_string();
+            assert!(err.contains(k), "{k}={v}: {err}");
+        }
+        assert!(graphics_from("[graphics]\nmsaa = 4\n", &[]).is_err());
     }
 
     #[test]
