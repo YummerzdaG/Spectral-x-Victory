@@ -260,6 +260,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, u32::from(s.stride_table));
     word(&mut out, u32::from(s.bvh_window));
+    word(&mut out, u32::from(s.slot_words));
     out
 }
 
@@ -318,6 +319,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_srvs = r.list()?;
     let stride_table = r.word()? != 0;
     let bvh_window = r.word()? != 0;
+    let slot_words = r.word()? != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -328,6 +330,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         stride_table,
         bvh_window,
+        slot_words,
     })
 }
 
@@ -356,6 +359,7 @@ mod tests {
             root_srvs: vec![0, 3],
             stride_table: true,
             bvh_window: true,
+            slot_words: true,
         }
     }
 

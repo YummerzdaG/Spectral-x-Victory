@@ -27,6 +27,9 @@ type Why = &'static str;
 
 /// A [`RAW`] access the BVH window does not serve (a store, say).
 const NO_WINDOW: Why = "a BVH access by address that is no load";
+/// Dwords per view-heap slot of the host's slot-words table
+/// ([`super::SLOT_WORDS_SPACE`]).
+const SLOT_WORDS: u32 = 8;
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +62,9 @@ pub(crate) struct Lowered {
     /// The program reads the host's BVH window table (`t0` in
     /// [`super::BVH_WINDOW_SPACE`]).
     pub bvh_window: bool,
+    /// The program reads the host's slot-words table (`t0` in
+    /// [`super::SLOT_WORDS_SPACE`]).
+    pub slot_words: bool,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Test builds: the property words of each handle annotation, in order.
@@ -220,6 +226,21 @@ pub fn with_mesh_pos_guard<T>(f: impl FnOnce() -> T) -> T {
 thread_local! {
     /// Set during [`with_exec_joins`] only.
     static EXEC_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    static SLOT_WORDS_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with heap descriptors read only as data taking their words from
+/// the host's slot-words table ([`Lower::slot_words`]). A last retry only,
+/// for programs that stop on such a descriptor, so programs that lower
+/// without it keep their form (their unused words stay `Missing`).
+pub(super) fn with_slot_words<T>(f: impl FnOnce() -> T) -> T {
+    SLOT_WORDS_ON.with(|j| j.set(true));
+    let r = f();
+    SLOT_WORDS_ON.with(|j| j.set(false));
+    r
 }
 
 /// Runs `f` with console-flow joins that take EXEC joined at another block's
@@ -1419,6 +1440,7 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
         let bvh_window = self.s.bvh_window.is_some() || self.s.bvh_as.is_some();
+        let slot_words = self.s.slot_words.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(cols) = &self.x.linked_cols {
             let elements = if self.s.pixel {
@@ -1443,6 +1465,7 @@ impl<'a> Lower<'a> {
             root_srvs,
             stride_table,
             bvh_window,
+            slot_words,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -4570,18 +4593,7 @@ impl<'a> Lower<'a> {
         if use_at.is_none() && self.reads_window() {
             return self.as_words(inst, site, code, count);
         }
-        let read_only = || {
-            crate::why::with("a descriptor read only as data", || {
-                let words: Vec<String> = (0..count)
-                    .filter(|&k| {
-                        inst.write(Reg::S(code + k as u8))
-                            .is_some_and(|v| self.read_as_data(v))
-                    })
-                    .map(|k| k.to_string())
-                    .collect();
-                format!("{} words {}", inst.name(), words.join(","))
-            })
-        };
+        let read_only = || self.read_only_why(inst, code, count);
         let first = use_at.map_or(0, |(_, first)| first);
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
@@ -4645,8 +4657,10 @@ impl<'a> Lower<'a> {
                         self.x.psv.and_then(|part| {
                             super::declared_texture_kind(part, b.lower_bound, uav)
                         })
-                    })
-                    .ok_or_else(read_only)?;
+                    });
+                let Some(kind) = kind else {
+                    return self.slot_words_or(inst, site, code, count);
+                };
                 ((kind | u, 0x409), Some(kind))
             }
             None => {
@@ -4663,7 +4677,7 @@ impl<'a> Lower<'a> {
                             super::declares_structured_buffer(part, b.lower_bound, uav)
                         })
                 }) else {
-                    return Err(read_only());
+                    return self.slot_words_or(inst, site, code, count);
                 };
                 ((12 | u, binding.stride), None)
             }
@@ -4747,6 +4761,88 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Why a descriptor no access uses cannot be lowered: the words the
+    /// program reads as data.
+    fn read_only_why(&self, inst: &Inst, code: u8, count: u32) -> Why {
+        crate::why::with("a descriptor read only as data", || {
+            let words: Vec<String> = (0..count)
+                .filter(|&k| {
+                    inst.write(Reg::S(code + k as u8))
+                        .is_some_and(|v| self.read_as_data(v))
+                })
+                .map(|k| k.to_string())
+                .collect();
+            format!("{} words {}", inst.name(), words.join(","))
+        })
+    }
+
+    /// [`Self::slot_words`], or else the descriptor stays refused for the
+    /// reason it was before.
+    fn slot_words_or(&mut self, inst: &Inst, site: Site, code: u8, count: u32) -> Result<(), Why> {
+        if !SLOT_WORDS_ON.with(std::cell::Cell::get) {
+            return Err(self.read_only_why(inst, code, count));
+        }
+        match self.slot_words(inst, site, code, count) {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.read_only_why(inst, code, count)),
+        }
+    }
+
+    /// A heap descriptor no access uses, read only as data, that no static
+    /// binding explains (a bindless one, at a computed offset): each word
+    /// the program reads comes from the host's slot-words table, the
+    /// console words of the view its heap slot holds now. Only words the
+    /// host can know are read: a T#'s sizes, levels and type (dwords 1-4),
+    /// a V#'s stride and record count (dwords 1-2); a program reading
+    /// another (an address, a format) stays refused.
+    fn slot_words(&mut self, inst: &Inst, site: Site, code: u8, count: u32) -> Result<(), Why> {
+        let known: &[u32] = match count {
+            8 => &[1, 2, 3, 4],
+            4 => &[1, 2],
+            _ => return Err("a descriptor read as data of no slot-words size"),
+        };
+        let read: Vec<u32> = (0..count)
+            .filter(|&k| {
+                inst.write(Reg::S(code + k as u8))
+                    .is_some_and(|v| self.read_as_data(v))
+            })
+            .collect();
+        if read.is_empty() || read.iter().any(|k| !known.contains(k)) {
+            return Err("a descriptor word the slot-words table does not hold");
+        }
+        let slot = self.heap_index(site, 0, false)?;
+        let c = self.cur;
+        let table = self.s.slot_words_handle();
+        let bytes = self.s.m.i32(4 * SLOT_WORDS);
+        let base = self.s.m.bin(c, Bin::Mul, slot, bytes);
+        for k in 0..count {
+            let Some(v) = inst.write(Reg::S(code + k as u8)) else {
+                continue;
+            };
+            if !read.contains(&k) {
+                self.vals.insert(v, Val::Missing("a descriptor word no instruction reads"));
+                continue;
+            }
+            let off = self.s.m.i32(4 * k);
+            let at = self.s.m.bin(c, Bin::Add, base, off);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let res = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[table, at, iu, mask, align],
+            );
+            let x = self.s.m.extract(c, res, 0);
+            let x = self.as_int(x);
+            self.write(inst, Reg::S(code + k as u8), x, None);
         }
         Ok(())
     }

@@ -277,6 +277,8 @@ pub(crate) struct Stage {
     /// next one `t1`, the acceleration-structure address table, in
     /// `BVH_WINDOW_SPACE`).
     pub(crate) bvh_window: Option<u32>,
+    /// Root parameter of the slot-words table (`t0`, `SLOT_WORDS_SPACE`).
+    pub(crate) slot_words: Option<u32>,
 }
 
 impl Stage {
@@ -386,6 +388,7 @@ impl HostPipeline {
                 root_srvs: Vec::new(),
                 stride_table: None,
                 bvh_window: None,
+                slot_words: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -461,6 +464,20 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            if t.slot_words {
+                stage.slot_words = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 0,
+                            RegisterSpace: victory_shader::emit::SLOT_WORDS_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -738,6 +755,7 @@ fn linked(
             && a.root_cbvs == b.root_cbvs
             && a.root_srvs == b.root_srvs
             && a.stride_table == b.stride_table
+            && a.slot_words == b.slot_words
     };
     match victory_shader::emit::translate_linked(&ms.container, &ps.container, target, &p.dxil) {
         Ok(None) => None,
@@ -1092,6 +1110,7 @@ mod tests_pr644 {
         Stage {
             stride_table: None,
             bvh_window: None,
+            slot_words: None,
             shader: dummy_shader(name),
             user_data,
             root_cbvs,

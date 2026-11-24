@@ -881,6 +881,24 @@ impl State {
                     }
                 }
             }
+            if let Some(param) = stage.slot_words {
+                let gpu = (self.heaps[0] != 0)
+                    .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                    .flatten()
+                    .and_then(|h| h.slot_words_gpu());
+                let Some(gpu) = gpu else {
+                    once!("a draw dropped: it reads the slot-words table without a host view heap");
+                    return false;
+                };
+                // SAFETY: an open list; the table lives with the host heap.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, gpu);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, gpu);
+                    }
+                }
+            }
         }
         true
     }
@@ -2629,6 +2647,7 @@ mod tests_pr644 {
         let host_shader = HostShader {
             stride_table: false,
             bvh_window: false,
+            slot_words: false,
             stage: victory_shader::HwStage::Cs,
             dxil: dxil.clone(),
             user_data: vec![
@@ -2685,6 +2704,7 @@ mod tests_pr644 {
         let mut stages = vec![Stage {
             stride_table: None,
             bvh_window: None,
+            slot_words: None,
             shader: test_shader("compute", host_shader),
             user_data: Some(UserDataBind::Constants {
                 param: 0,

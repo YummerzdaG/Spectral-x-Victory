@@ -132,6 +132,7 @@ fn build(wide: bool) -> HostShader {
         root_srvs: lowered.root_srvs,
         stride_table: lowered.stride_table,
         bvh_window: lowered.bvh_window,
+        slot_words: lowered.slot_words,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -703,6 +704,7 @@ fn build_window() -> HostShader {
         root_srvs: lowered.root_srvs,
         stride_table: lowered.stride_table,
         bvh_window: lowered.bvh_window,
+        slot_words: lowered.slot_words,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();

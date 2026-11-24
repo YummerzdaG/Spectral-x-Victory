@@ -107,7 +107,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use shader::{
-    BVH_WINDOW_SPACE, BVH_WINDOW_STEPS, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE,
+    BVH_WINDOW_SPACE, BVH_WINDOW_STEPS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_WORDS_SPACE, STRIDE_SPACE,
+    USER_DATA_SPACE,
 };
 
 /// The loop limit without an override: 2^20.
@@ -171,6 +172,10 @@ pub struct HostShader {
     /// address table): the title's ray-tracing programs reading BVHs at
     /// addresses they compute.
     pub bvh_window: bool,
+    /// True when the shader reads the host's slot-words table (`t0` in
+    /// [`SLOT_WORDS_SPACE`]): the console words of a heap descriptor the
+    /// program reads only as data (sizes, levels, type, stride, records).
+    pub slot_words: bool,
 }
 
 impl HostShader {
@@ -626,9 +631,20 @@ fn emit_linked(
     // A loop latch's unrecorded EXEC join (the title's culling producers): a
     // last retry where everything else failed on a mask, so programs that
     // lower without it keep their form.
-    let l = match attempt() {
+    let full = || match attempt() {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
-            lower::with_exec_joins(attempt).map_err(|_| first)?
+            lower::with_exec_joins(attempt).map_err(|_| first)
+        }
+        l => l,
+    };
+    // A heap descriptor read only as data that no static binding explains
+    // (a bindless one): a last retry where its words come from the host's
+    // slot-words table, so programs that lower without it keep their form.
+    let l = match full() {
+        Err(first @ ShaderError::Unsupported { what, .. })
+            if what.starts_with("a descriptor read only as data") =>
+        {
+            lower::with_slot_words(full).map_err(|_| first)?
         }
         l => l?,
     };
@@ -653,6 +669,7 @@ fn emit_linked(
         root_srvs: l.root_srvs,
         stride_table: l.stride_table,
         bvh_window: l.bvh_window,
+        slot_words: l.slot_words,
     })
 }
 
@@ -1324,6 +1341,7 @@ mod tests {
             root_srvs: Vec::new(),
             stride_table: false,
             bvh_window: false,
+            slot_words: false,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -1336,6 +1354,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 stride_table: false,
                 bvh_window: false,
+                slot_words: false,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -1771,6 +1790,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 stride_table: l.stride_table,
                 bvh_window: l.bvh_window,
+                slot_words: l.slot_words,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let srv_data: Vec<u32> = (100..112).collect();

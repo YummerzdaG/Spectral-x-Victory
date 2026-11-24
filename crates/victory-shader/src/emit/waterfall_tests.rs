@@ -82,6 +82,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let shader = HostShader {
         stride_table: false,
         bvh_window: false,
+        slot_words: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

@@ -40,6 +40,9 @@ pub(crate) struct HostHeap {
     /// BVH window (`crate::bvh_window`): dword 0 the slot count, then two
     /// dwords per slot (0 for other views).
     bvh_as: Option<StrideTable>,
+    /// The console words of each slot's view (`SLOT_WORDS` dwords per slot,
+    /// [`view_words`]), for programs reading a heap descriptor only as data.
+    words: Option<StrideTable>,
     /// Whether the heap's last slot (past the dynamic ones) views the BVH
     /// window's arena.
     bvh_arena: std::sync::atomic::AtomicBool,
@@ -218,6 +221,11 @@ impl HostHeap {
             // SAFETY: a live mapped upload buffer of `t.len` dwords.
             unsafe { *(t.ptr as *mut u32) = count + extra };
         }
+        let words = if sampler {
+            None
+        } else {
+            StrideTable::new(&host.device, SLOT_WORDS * (count + extra))
+        };
         // The heap's last slot views the BVH window's arena: not a dynamic one.
         let dynamic = extra.saturating_sub(u32::from(!sampler));
         let h = HostHeap {
@@ -232,6 +240,7 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; dynamic as usize])),
             strides,
             bvh_as,
+            words,
             bvh_arena: std::sync::atomic::AtomicBool::new(false),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -395,6 +404,7 @@ impl HostHeap {
         self.keep(index, kept.flatten());
         self.set_stride(index, if ok { view_stride(view) } else { 0 });
         self.set_as(index, as_address(view));
+        self.set_words(index, view_words(view));
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -406,6 +416,7 @@ impl HostHeap {
         }
         self.keep(index, None);
         self.set_stride(index, 0);
+        self.set_words(index, [0; SLOT_WORDS as usize]);
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -444,6 +455,25 @@ impl HostHeap {
         }
     }
 
+    /// Slot `index`'s console words ([`view_words`]).
+    fn set_words(&self, index: u32, words: [u32; SLOT_WORDS as usize]) {
+        if let Some(t) = &self.words
+            && let Some(end) = index.checked_add(1).and_then(|n| n.checked_mul(SLOT_WORDS))
+            && end <= t.len
+        {
+            // SAFETY: as in `set_stride`; dwords `SLOT_WORDS * index` on.
+            unsafe {
+                let p = (t.ptr as *mut u32).add((SLOT_WORDS * index) as usize);
+                std::ptr::copy_nonoverlapping(words.as_ptr(), p, words.len());
+            }
+        }
+    }
+
+    /// GPU virtual address of the per-slot console words table.
+    pub(crate) fn slot_words_gpu(&self) -> Option<u64> {
+        self.words.as_ref().map(|t| t.gpu)
+    }
+
     /// GPU virtual address of the per-slot acceleration-structure address
     /// table.
     pub(crate) fn bvh_as_table_gpu(&self) -> Option<u64> {
@@ -476,6 +506,7 @@ impl HostHeap {
     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
         self.keep(index, None);
         self.set_stride(index, 0);
+        self.set_words(index, buffer_words(0, size));
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -543,6 +574,7 @@ impl HostHeap {
             self.keep(index, kept.flatten());
             self.set_stride(index, if ok { view_stride(&view) } else { 0 });
             self.set_as(index, as_address(&view));
+            self.set_words(index, view_words(&view));
         }
         Some(view)
     }
@@ -673,6 +705,238 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
         Some(4)
     } else {
         crate::resource::element(desc.Format.0 as u32).map(|(bytes, _)| bytes)
+    }
+}
+
+/// Dwords per slot of the slot-words table (`SLOT_WORDS_SPACE`).
+const SLOT_WORDS: u32 = 8;
+
+/// GFX10 image types of the T# (dword 3 bits 28-31).
+const IMAGE_1D: u32 = 8;
+const IMAGE_2D: u32 = 9;
+const IMAGE_3D: u32 = 10;
+const IMAGE_CUBE: u32 = 11;
+const IMAGE_1D_ARRAY: u32 = 12;
+const IMAGE_2D_ARRAY: u32 = 13;
+
+/// The words of a console image descriptor (T#) the host can know: width,
+/// height, depth or layers, level count and type (`IMAGE_*`), as the
+/// translator's static path builds them from a size query (dword 1 bits 30-31
+/// and dword 2 bits 0-13 the width minus one, dword 2 bits 14-27 the height
+/// minus one, dword 3 the swizzle XYZW, the last level and the type, dword 4
+/// the depth or last layer). Address and format words stay zero.
+pub(crate) fn image_words(
+    ty: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    levels: u32,
+) -> [u32; SLOT_WORDS as usize] {
+    let less = |x: u32| x.max(1) - 1;
+    let (w, h) = (less(width), less(height));
+    let mut words = [0; SLOT_WORDS as usize];
+    words[1] = w << 30;
+    words[2] = (w >> 2 & 0x3FFF) | (h & 0x3FFF) << 14;
+    words[3] = 0xFAC | (less(levels) & 0xF) << 16 | ty << 28;
+    words[4] = less(depth) & 0x1FFF;
+    words
+}
+
+/// The words of a console buffer descriptor (V#) the host can know: the
+/// stride (dword 1 bits 16-29) and the record count (dword 2: elements of a
+/// structured or typed buffer, bytes of a raw one, as a size query gives).
+pub(crate) fn buffer_words(stride: u32, records: u32) -> [u32; SLOT_WORDS as usize] {
+    let mut words = [0; SLOT_WORDS as usize];
+    words[1] = (stride & 0x3FFF) << 16;
+    words[2] = records;
+    words
+}
+
+/// The console words of the view a slot holds (zeros for samplers and
+/// views the host cannot size): for programs that read a heap descriptor
+/// only as data, which the host's descriptors cannot answer.
+fn view_words(view: &View) -> [u32; SLOT_WORDS as usize] {
+    let none = [0; SLOT_WORDS as usize];
+    let buffer = |srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+                  uav: Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>| {
+        let (elements, stride, raw) = match (srv, uav) {
+            (Some(d), _) => {
+                // SAFETY: a buffer view's union member.
+                let b = unsafe { d.Anonymous.Buffer };
+                (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+            }
+            (_, Some(d)) => {
+                // SAFETY: a buffer view's union member.
+                let b = unsafe { d.Anonymous.Buffer };
+                (b.NumElements, b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+            }
+            _ => return none,
+        };
+        let records = if stride == 0 && raw {
+            elements.saturating_mul(4)
+        } else {
+            elements
+        };
+        buffer_words(stride, records)
+    };
+    match view {
+        &View::Constant(_, size) => buffer_words(0, size),
+        View::Shader(resource, desc) => {
+            let resource = *resource as crate::object::This;
+            if let Some(texture) = crate::resource::host_resource(resource) {
+                // SAFETY: a live host texture.
+                let info = unsafe { texture.GetDesc() };
+                let srv = desc.as_ref().map(|words| texture_srv_desc(&info, words));
+                texture_words(&info, srv.as_ref(), None)
+            } else if crate::resource::buffer_bytes(resource).is_some() {
+                buffer(desc.as_ref().map(srv_desc), None)
+            } else {
+                none
+            }
+        }
+        View::Unordered(resource, _, desc) => {
+            let resource = *resource as crate::object::This;
+            if let Some(texture) = crate::resource::host_resource(resource) {
+                // SAFETY: a live host texture.
+                let info = unsafe { texture.GetDesc() };
+                let uav = desc.as_ref().map(uav_desc);
+                texture_words(&info, None, Some(uav.as_ref()))
+            } else if crate::resource::buffer_bytes(resource).is_some() {
+                buffer(None, desc.as_ref().map(uav_desc))
+            } else {
+                none
+            }
+        }
+        View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            if *unordered {
+                buffer(None, Some(uav_desc(words)))
+            } else {
+                buffer(Some(srv_desc(words)), None)
+            }
+        }
+        View::Placed(false, ..) => placed_texture(view).map_or(none, |v| view_words(&v)),
+        _ => none,
+    }
+}
+
+/// [`image_words`] of a texture view: a shader view (`srv`, none: the
+/// resource's own), or with `uav` (`Some(None)`: the resource's own) an
+/// unordered one, which views one level.
+fn texture_words(
+    info: &D3D12_RESOURCE_DESC,
+    srv: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    uav: Option<Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>>,
+) -> [u32; SLOT_WORDS as usize] {
+    let total = u32::from(info.MipLevels).max(1);
+    let layers = u32::from(info.DepthOrArraySize).max(1);
+    let size = |mip: u32| {
+        let at = |x: u64| u32::try_from((x >> mip.min(63)).max(1)).unwrap_or(u32::MAX);
+        (at(info.Width), (info.Height >> mip.min(31)).max(1), (layers >> mip.min(31)).max(1))
+    };
+    let three_d = info.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let one_d = info.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+    // The resource's own view: every layer, from level 0.
+    let whole = |levels: u32| {
+        let (w, h, depth) = size(0);
+        if three_d {
+            image_words(IMAGE_3D, w, h, depth, levels)
+        } else if one_d && layers > 1 {
+            image_words(IMAGE_1D_ARRAY, w, 1, layers, levels)
+        } else if one_d {
+            image_words(IMAGE_1D, w, 1, 1, levels)
+        } else if layers > 1 {
+            image_words(IMAGE_2D_ARRAY, w, h, layers, levels)
+        } else {
+            image_words(IMAGE_2D, w, h, 1, levels)
+        }
+    };
+    let levels = |most: u32, count: u32| {
+        if count == u32::MAX {
+            total.saturating_sub(most).max(1)
+        } else {
+            count
+        }
+    };
+    if let Some(uav) = uav {
+        let Some(d) = uav else {
+            return whole(1);
+        };
+        // SAFETY: the view dimension selects each union member.
+        return unsafe {
+            match d.ViewDimension {
+                D3D12_UAV_DIMENSION_TEXTURE1D => {
+                    let (w, ..) = size(d.Anonymous.Texture1D.MipSlice);
+                    image_words(IMAGE_1D, w, 1, 1, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                    let v = d.Anonymous.Texture1DArray;
+                    let (w, ..) = size(v.MipSlice);
+                    image_words(IMAGE_1D_ARRAY, w, 1, v.ArraySize, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2D => {
+                    let (w, h, _) = size(d.Anonymous.Texture2D.MipSlice);
+                    image_words(IMAGE_2D, w, h, 1, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                    let v = d.Anonymous.Texture2DArray;
+                    let (w, h, _) = size(v.MipSlice);
+                    image_words(IMAGE_2D_ARRAY, w, h, v.ArraySize, 1)
+                }
+                D3D12_UAV_DIMENSION_TEXTURE3D => {
+                    let v = d.Anonymous.Texture3D;
+                    let (w, h, depth) = size(v.MipSlice);
+                    let depth = if v.WSize == u32::MAX {
+                        depth.saturating_sub(v.FirstWSlice)
+                    } else {
+                        v.WSize
+                    };
+                    image_words(IMAGE_3D, w, h, depth, 1)
+                }
+                _ => [0; SLOT_WORDS as usize],
+            }
+        };
+    }
+    let Some(d) = srv else {
+        return whole(total);
+    };
+    // SAFETY: the view dimension selects each union member.
+    unsafe {
+        match d.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let v = d.Anonymous.Texture1D;
+                let (w, ..) = size(v.MostDetailedMip);
+                image_words(IMAGE_1D, w, 1, 1, levels(v.MostDetailedMip, v.MipLevels))
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let v = d.Anonymous.Texture1DArray;
+                let (w, ..) = size(v.MostDetailedMip);
+                let n = levels(v.MostDetailedMip, v.MipLevels);
+                image_words(IMAGE_1D_ARRAY, w, 1, v.ArraySize, n)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let v = d.Anonymous.Texture2D;
+                let (w, h, _) = size(v.MostDetailedMip);
+                image_words(IMAGE_2D, w, h, 1, levels(v.MostDetailedMip, v.MipLevels))
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let v = d.Anonymous.Texture2DArray;
+                let (w, h, _) = size(v.MostDetailedMip);
+                let n = levels(v.MostDetailedMip, v.MipLevels);
+                image_words(IMAGE_2D_ARRAY, w, h, v.ArraySize, n)
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let v = d.Anonymous.Texture3D;
+                let (w, h, depth) = size(v.MostDetailedMip);
+                image_words(IMAGE_3D, w, h, depth, levels(v.MostDetailedMip, v.MipLevels))
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let v = d.Anonymous.TextureCube;
+                let (w, h, _) = size(v.MostDetailedMip);
+                image_words(IMAGE_CUBE, w, h, 1, levels(v.MostDetailedMip, v.MipLevels))
+            }
+            _ => [0; SLOT_WORDS as usize],
+        }
     }
 }
 
@@ -1394,5 +1658,27 @@ mod tests {
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+    }
+
+    /// The slot-words table's T# holds what the translator's static path
+    /// builds from a size query (`data_only_image_descriptor_reads_its_
+    /// declared_kind`: an 8x4 one-level 2D image).
+    #[test]
+    fn slot_words_match_the_console_descriptors() {
+        let w = super::image_words(super::IMAGE_2D, 8, 4, 1, 1);
+        assert_eq!(w[3], 0x9000_0FAC, "type 9, one level, identity swizzle");
+        assert_eq!(w[2], (7 >> 2) | 3 << 14, "width - 1 above bit 2, height - 1 at 14");
+        assert_eq!(w[1], 3 << 30, "the low two bits of width - 1");
+        assert_eq!((w[0], w[4], w[5], w[6], w[7]), (0, 0, 0, 0, 0));
+        // A 3D image of 5 levels and depth 16; a 2D array of 6 layers.
+        let w = super::image_words(super::IMAGE_3D, 1024, 512, 16, 5);
+        assert_eq!(w[3], 0xA004_0FAC);
+        assert_eq!(w[2], (1023 >> 2) | 511 << 14);
+        assert_eq!(w[4], 15);
+        assert_eq!(super::image_words(super::IMAGE_2D_ARRAY, 2, 2, 6, 1)[4], 5);
+        // A structured buffer of 100 records of 48 bytes; a raw one of 64 bytes.
+        let b = super::buffer_words(48, 100);
+        assert_eq!((b[1], b[2], b[3]), (48 << 16, 100, 0));
+        assert_eq!(super::buffer_words(0, 64)[2], 64);
     }
 }

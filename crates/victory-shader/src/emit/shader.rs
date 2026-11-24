@@ -21,6 +21,11 @@ pub const STRIDE_SPACE: u32 = 2;
 /// start), `t1` the acceleration-structure address of each view-heap slot
 /// (two dwords per slot).
 pub const BVH_WINDOW_SPACE: u32 = 3;
+/// Where the host's slot-words table is bound: `t0` in this space, a raw
+/// buffer of eight dwords per view-heap slot, the console words (T# or V#)
+/// synthesized from the view the slot holds (sizes, levels, type, stride,
+/// record count; zero where the host has nothing).
+pub const SLOT_WORDS_SPACE: u32 = 4;
 /// Binary-search steps of the BVH window lookup: the range table holds at
 /// most `2^BVH_WINDOW_STEPS` entries, the sentinel included.
 pub const BVH_WINDOW_STEPS: u32 = 14;
@@ -93,6 +98,8 @@ pub(crate) struct Shader {
     /// Handle of the acceleration-structure address table (`t1`,
     /// [`BVH_WINDOW_SPACE`]), if read.
     pub bvh_as: Option<V>,
+    /// Handle of the slot-words table (`t0`, [`SLOT_WORDS_SPACE`]), if read.
+    pub slot_words: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -169,6 +176,7 @@ impl Shader {
             stride_table: None,
             bvh_window: None,
             bvh_as: None,
+            slot_words: None,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -330,6 +338,31 @@ impl Shader {
         h
     }
 
+    /// The handle of the host's slot-words table (`t0` in
+    /// [`SLOT_WORDS_SPACE`], eight dwords per view-heap slot).
+    pub fn slot_words_handle(&mut self) -> V {
+        if let Some(h) = self.slot_words {
+            return h;
+        }
+        let z = self.m.i32(0);
+        let bind = [z, z, self.m.i32(SLOT_WORDS_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, z, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.slot_words = Some(h);
+        h
+    }
+
     /// The handle of the host's runtime stride table (`t0` in
     /// [`STRIDE_SPACE`], a raw buffer of `u32` byte strides indexed by
     /// view-heap slot).
@@ -460,6 +493,7 @@ impl Shader {
             || self.stride_table.is_some()
             || self.bvh_window.is_some()
             || self.bvh_as.is_some()
+            || self.slot_words.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -518,6 +552,7 @@ impl Shader {
                 || self.stride_table.is_some()
                 || self.bvh_window.is_some()
                 || self.bvh_as.is_some()
+                || self.slot_words.is_some()
             {
                 let mut specs: Vec<(u32, u32)> = self
                     .root_srvs
@@ -532,6 +567,9 @@ impl Shader {
                 }
                 if self.bvh_as.is_some() {
                     specs.push((BVH_WINDOW_SPACE, 1));
+                }
+                if self.slot_words.is_some() {
+                    specs.push((SLOT_WORDS_SPACE, 0));
                 }
                 let ty = self
                     .m

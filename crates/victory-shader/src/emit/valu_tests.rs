@@ -275,6 +275,7 @@ fn try_lower_compute_with(native: &NativeProgram, psv: Option<&[u8]>) -> Result<
         root_srvs: lowered.root_srvs,
         stride_table: lowered.stride_table,
         bvh_window: lowered.bvh_window,
+        slot_words: lowered.slot_words,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -444,7 +445,13 @@ fn data_only_structured_srv_reads_its_bound_record_count() {
     assert!(!super::declares_structured_buffer(&typed_alias, 109, false));
     assert!(!super::declares_structured_buffer(&psv, 108, false));
     assert!(try_lower_compute(&native).is_err(), "no declarations: refused");
+    // ... except on the last retry, where the words come from the
+    // slot-words table.
+    let fallback = super::lower::with_slot_words(|| try_lower_compute(&native))
+        .expect("no declarations: the slot-words table");
+    assert!(fallback.slot_words, "no declarations: the slot-words table");
     let shader = try_lower_compute_with(&native, Some(&psv)).expect("lower");
+    assert!(!shader.slot_words, "a declared binding needs no table");
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -577,7 +584,13 @@ fn data_only_image_descriptor_reads_its_declared_kind() {
     ]);
     assert_eq!(super::declared_texture_kind(&mixed, 3, false), None);
     assert!(try_lower_compute(&native).is_err(), "no declarations: refused");
+    // ... except on the last retry, where the words come from the
+    // slot-words table.
+    let fallback = super::lower::with_slot_words(|| try_lower_compute(&native))
+        .expect("no declarations: the slot-words table");
+    assert!(fallback.slot_words, "no declarations: the slot-words table");
     let shader = try_lower_compute_with(&native, Some(&psv)).expect("lower");
+    assert!(!shader.slot_words, "a declared binding needs no table");
     let texels = vec![[0.0f32; 4]; 8 * 4];
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;
@@ -606,6 +619,136 @@ fn data_only_image_descriptor_reads_its_declared_kind() {
         assert_eq!(out[0][0], 0x9000_0FAC, "{label}: image dword 3");
         // Dword 2: width - 1 above bit 2 (bits 0-13), height - 1 at 14.
         assert_eq!(out[0][1], (7 >> 2) | 3 << 14, "{label}: image dword 2");
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+/// Stage 2 slot words: a bindless descriptor (loaded at an offset the root
+/// constants give, so no static binding explains it) that no access uses and
+/// the program reads only as data takes the words it reads from the host's
+/// slot-words table, at its heap slot: an image's dwords 2 and 3 (sizes,
+/// then levels and type), a buffer's dword 2 (its record count). The table
+/// here holds made-up words; slot 0 holds others, so a wrong slot shows.
+#[test]
+fn bindless_descriptors_read_as_data_take_the_slot_words() {
+    // s_load_dwordx<n> s[12:..], s[4:5], s6: an offset in an SGPR (32: the
+    // table's second descriptor, heap slot 1), not in the instruction.
+    let load = |op: u32| [0x3D << 26 | op << 18 | 12 << 6 | 2, 6 << 25];
+    let program = |op: u32, reads: &[u8]| {
+        // s6 = 32 (inline constant 0xA0 = 128 + 32).
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(6, 0xA0)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&load(op));
+        for (n, &s) in reads.iter().enumerate() {
+            words.push(vop1(0x001, n as u8, sgpr(s))); // v_mov_b32 vn, s
+        }
+        for n in 0..reads.len() as u8 {
+            words.extend_from_slice(&buffer_store_dword(n, 8, 4 * u16::from(n)));
+        }
+        words.push(S_ENDPGM);
+        let table = |kind, table_offset_dwords, lower_bound, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound,
+            stride: 0,
+            dwords,
+            user_data: 4,
+            slot: 1,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(ResourceType::Uav, 0, 0, 4)],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    };
+    // Image: dword 3 (s15) and dword 2 (s14) of slot 1.
+    let retry = |n: &NativeProgram| super::lower::with_slot_words(|| try_lower_compute(n));
+    assert!(
+        try_lower_compute(&program(0x03, &[15, 14])).is_err(),
+        "only the last retry reads the table"
+    );
+    let image = retry(&program(0x03, &[15, 14])).expect("lower the image program");
+    assert!(image.slot_words, "the image program reads the slot-words table");
+    // Buffer: dword 2 (s14) of slot 1; dword 0 (an address) stays refused.
+    let buffer = retry(&program(0x02, &[14])).expect("lower the buffer program");
+    assert!(buffer.slot_words);
+    assert!(
+        retry(&program(0x02, &[12])).is_err(),
+        "a descriptor's address word is not in the table"
+    );
+    let mut table = vec![0u32; 8 * 2];
+    table[..8].copy_from_slice(&[0xDEAD_0000; 8]);
+    table[8 + 2] = (7 >> 2) | 3 << 14;
+    table[8 + 3] = 0x9000_0FAC;
+    let mut records = vec![0u32; 8 * 2];
+    records[..8].copy_from_slice(&[0xDEAD_0000; 8]);
+    records[8 + 2] = 123;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        for (shader, words, expect) in [
+            (&image, &table, vec![0x9000_0FAC, (7 >> 2) | 3 << 14]),
+            (&buffer, &records, vec![123]),
+        ] {
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            // The slot-words table: the root parameter after
+                            // the user data (the heaps are indexed directly).
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: words.clone(),
+                                },
+                            ),
+                        ],
+                        views: &[View::RawUav(2), View::RawUav(2)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(out[0][..expect.len()], expect[..], "{label}: words read");
+        }
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available");
@@ -1830,6 +1973,7 @@ fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) 
     let shader = HostShader {
         stride_table: false,
         bvh_window: false,
+        slot_words: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2906,6 +3050,7 @@ fn root_view_reads_stop_at_the_bound_size() {
     let shader = HostShader {
         stride_table: false,
         bvh_window: false,
+        slot_words: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
