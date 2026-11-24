@@ -141,7 +141,8 @@ impl Tally {
 }
 
 /// Emitted shaders by label, shared between threads.
-type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader)>>>;
+/// Label, host shader and the console container it came from.
+type Kept = std::sync::Arc<Mutex<Vec<(String, emit::HostShader, Vec<u8>)>>>;
 
 /// The optional checks after emission, one set per thread.
 struct Checks {
@@ -290,16 +291,50 @@ pub fn run(
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
-        let find = |name: &str| kept.iter().find(|(l, _)| l.contains(name));
+        let find = |name: &str| kept.iter().find(|(l, _, _)| l.contains(name));
+        let mut validator = dll
+            .as_deref()
+            .and_then(|d| Validator::load(Some(d)).ok())
+            .filter(|_| validate);
         for (v, p) in &pairs {
             let made = match (find(v), find(p)) {
-                (Some((_, vs)), Some((_, ps))) => if vs.stage == HwStage::Ms {
-                    host.mesh_pipeline(vs, ps)
-                } else {
-                    host.pipeline(vs, ps)
+                (Some((_, vs, bytes)), Some((_, ps, ps_bytes))) => {
+                    // A mesh program past 32 KiB: both programs linked, if
+                    // that fits.
+                    let linked = (vs.stage == HwStage::Ms)
+                        .then(|| emit::translate_linked(bytes, ps_bytes, target, &ps.dxil))
+                        .and_then(|r| {
+                            r.map_err(|e| println!("pair {v} + {p}: not linked: {e}")).ok()
+                        })
+                        .flatten();
+                    let (vs, ps) = match linked {
+                        Some((mut lm, mut lp)) => {
+                            for (what, s) in [("mesh", &mut lm), ("pixel", &mut lp)] {
+                                let verdict =
+                                    validator.as_mut().map_or("not validated".into(), |v| {
+                                        v.validate(&mut s.dxil).map_or_else(
+                                            |e| e.replace('\n', " "),
+                                            |()| "validated".into(),
+                                        )
+                                    });
+                                println!("pair {v} + {p}: linked {what} program {verdict}");
+                            }
+                            (lm, lp)
+                        }
+                        None => (vs.clone(), ps.clone()),
+                    };
+                    if vs.stage == HwStage::Ms {
+                        host.mesh_pipeline(&vs, &ps)
+                    } else {
+                        host.pipeline(&vs, &ps)
+                    }
+                    .map(|_| "pipeline created".to_owned())
+                    .unwrap_or_else(|e| {
+                        // With `VICTORY_D3D12_DEBUG=1`: why, from the debug layer.
+                        let why = host.messages().join(" | ");
+                        if why.is_empty() { e } else { format!("{e} ({why})") }
+                    })
                 }
-                .map(|_| "pipeline created".to_owned())
-                .unwrap_or_else(|e| e),
                 _ => "not emitted".to_owned(),
             };
             println!("pair {v} + {p}: {made}");
@@ -325,11 +360,33 @@ fn translate(
     t: &mut Tally,
     checks: &mut Checks,
 ) {
-    let example = || format!("{}{}", path.display(), source.label());
     let Some(bytes) = source.bytes() else {
+        let example = || format!("{}{}", path.display(), source.label());
         return t.fail("corrupt record".into(), example);
     };
+    // `VICTORY_LABEL_HASH=1`: labels carry the container's hash as the GPU
+    // logs it (the first 16 hex digits of its BLAKE3).
+    let hash = std::env::var_os("VICTORY_LABEL_HASH")
+        .map(|_| format!(" [{}]", &blake3::hash(&bytes).to_hex()[..16]))
+        .unwrap_or_default();
+    let example = || format!("{}{}{hash}", path.display(), source.label());
     t.containers += 1;
+    // `VICTORY_DUMP_SRC=<dir>` with `VICTORY_DUMP_SRC_MATCH=<text>`: the
+    // containers whose label holds the text, as files (for offline study).
+    if let (Ok(dir), Ok(want)) = (
+        std::env::var("VICTORY_DUMP_SRC"),
+        std::env::var("VICTORY_DUMP_SRC_MATCH"),
+    ) && example().contains(&want)
+    {
+        let name: String = example()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let _ = std::fs::write(
+            format!("{dir}/{}.dxbc", &name[name.len().saturating_sub(100)..]),
+            &bytes[..],
+        );
+    }
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
@@ -410,7 +467,7 @@ fn translate(
                     match emit::emit(&container, &p, &program, &s, &i, &r, checks.target) {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
-                            check(shader, t, checks, label);
+                            check(shader, &bytes, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t
                             .fail(format!("emit: {what}"), || {
@@ -434,16 +491,25 @@ fn translate(
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    bytes: &[u8],
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
 ) {
     if let Some(keep) = &checks.keep {
-        lock(keep).push((label(), shader.clone()));
+        lock(keep).push((label(), shader.clone(), bytes.to_vec()));
     }
     // `VICTORY_EMIT_DUMP` with `--list`: every emitted shader as a file.
+    // `VICTORY_EMIT_MATCH=<a,b,...>`: only labels holding one of these.
+    let wanted = || {
+        std::env::var("VICTORY_EMIT_MATCH").map_or(true, |m| {
+            let l = label();
+            m.split(',').any(|k| l.contains(k))
+        })
+    };
     if t.list
         && let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP")
+        && wanted()
     {
         let name: String = label()
             .chars()

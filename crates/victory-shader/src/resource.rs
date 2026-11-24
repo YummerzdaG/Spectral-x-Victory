@@ -432,6 +432,22 @@ impl<'a> Tracer<'a> {
         self.defs[v.0 as usize].map(|s| self.inst(s))
     }
 
+    /// Diagnostics: what defines each dword (`const`, `input`, `phi` or the
+    /// instruction's name), for [`crate::why`].
+    fn word_defs(&self, words: &[Term]) -> String {
+        words
+            .iter()
+            .map(|w| match *w {
+                Term::Const(c) => format!("{c:#x}"),
+                Term::Value(v) if self.inputs[v.0 as usize].is_some() => "input".into(),
+                Term::Value(v) => self
+                    .def(v)
+                    .map_or("phi".into(), |i| format!("{}@{:#x}", i.name(), i.machine.offset)),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     fn origin(&self, v: Value) -> Term {
         self.origin[v.0 as usize]
     }
@@ -739,7 +755,7 @@ impl<'a> Tracer<'a> {
         match self.def(v).map(|i| i.name()) {
             Some(n) if n.starts_with("s_load_") => "an address loaded from memory",
             None => "an address from a phi",
-            _ => "an address not from a root parameter",
+            Some(n) => crate::why::with("an address not from a root parameter", || n.to_string()),
         }
     }
 
@@ -862,7 +878,7 @@ impl<'a> Tracer<'a> {
         Err(if words.iter().any(loaded) {
             "a descriptor changed after loading"
         } else {
-            "a descriptor neither loaded nor built"
+            crate::why::with("a descriptor neither loaded nor built", || self.word_defs(words))
         })
     }
 
@@ -1194,7 +1210,10 @@ impl<'a> Tracer<'a> {
             Some(n) if n.starts_with("global_load") || n.starts_with("flat_load") => {
                 "a descriptor read from the first lane of a partial or mixed load"
             }
-            Some(_) => "a descriptor read from the first lane of computed VGPRs",
+            Some(_) => crate::why::with(
+                "a descriptor read from the first lane of computed VGPRs",
+                || self.word_defs(words),
+            ),
         })
     }
 
@@ -1407,7 +1426,8 @@ impl<'a> Tracer<'a> {
             {
                 known.push((when, taken == block));
             }
-            let arg = if lanes.bools.meet(known) {
+            let feasible = lanes.bools.meet(known);
+            let arg = if feasible {
                 let edge: Vec<Term> = words
                     .iter()
                     .map(|w| match phi_of(w) {
