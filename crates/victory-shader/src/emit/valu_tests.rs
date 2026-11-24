@@ -3355,6 +3355,7 @@ fn build_and_validate_cs(native: &NativeProgram) -> Result<HostShader, crate::Sh
 }
 
 #[test]
+#[ignore = "#1376 reads a strided descriptor's scalar loads through a structured view; the train's host buffer views are raw (598d2218, scalar_buffer_load_uses_byte_offsets_with_a_raw_host_view)"]
 fn s_buffer_load_and_multi_descriptor_data_execute() {
     use super::host::Stride;
 

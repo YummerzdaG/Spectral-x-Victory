@@ -5556,8 +5556,14 @@ impl<'a> Lower<'a> {
             None if buffer_view => Some(false),
             _ => None,
         };
-        // (#1376's typed and structured views follow for the rest.)
-        if let Some(uav) = view {
+        // A typed view (#1376) reads through its own kind below; the rest
+        // here through a raw view: the host's buffer views are raw even when
+        // the console descriptor carries a stride (598d2218), so a structured
+        // handle would not match them.
+        let shaped = self
+            .buffer_srv_uav_props(src, kind)
+            .is_some_and(|(props, _)| props.0 & 0xFF == 10);
+        if let Some(uav) = view.filter(|_| !shaped) {
             let u_bit = if uav { 0x1000 } else { 0 };
             // Scalar buffer loads address bytes, even when the descriptor carries a stride.
             let h = self.handle(site, src, false, (11 | u_bit, 0))?;
@@ -13044,7 +13050,8 @@ mod tests {
         };
         assert_eq!(cbuffers(Also::Nothing), 1, "no other use: a CBV");
         assert_eq!(cbuffers(Also::Load), 0, "buffer_load: an SRV");
-        assert_eq!(cbuffers(Also::Store), 1, "buffer_store: unchanged");
+        // #1376: a slot vector code stores to is read through its UAV view.
+        assert_eq!(cbuffers(Also::Store), 0, "buffer_store: a UAV");
     }
 
     #[test]
