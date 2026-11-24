@@ -116,12 +116,21 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                        // Diagnostics: `VICTORY_DUMP_FAILED=<dir>` keeps the
+                        // container, for `victory shader-info --disasm`.
+                        if let Some(dir) = std::env::var_os("VICTORY_DUMP_FAILED") {
+                            let path = std::path::Path::new(&dir)
+                                .join(format!("{}-{}.dxbc", self.stage, self.hash));
+                            let _ = std::fs::write(path, &self.container);
+                        }
+                    }
                 }
                 done.ok()
             })
