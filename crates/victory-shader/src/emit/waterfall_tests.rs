@@ -61,6 +61,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
         per_lane_only: false,
+        psv: None,
         console_cf: false,
         target: crate::emit::Target::ANY,
         native: &native,

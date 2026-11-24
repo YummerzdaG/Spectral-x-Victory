@@ -237,6 +237,11 @@ fn lower_synthetic_compute(native: &NativeProgram) -> HostShader {
 
 /// [`lower_compute`], with the lowering's refusal as an error (#707).
 fn try_lower_compute(native: &NativeProgram) -> Result<HostShader, String> {
+    try_lower_compute_with(native, None)
+}
+
+/// [`try_lower_compute`] with the container's `PSV0` part.
+fn try_lower_compute_with(native: &NativeProgram, psv: Option<&[u8]>) -> Result<HostShader, String> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =
@@ -255,6 +260,7 @@ fn try_lower_compute(native: &NativeProgram) -> Result<HostShader, String> {
         target: super::Target::ANY,
         console_cf: false,
         per_lane_only: false,
+        psv,
         linked_cols: None,
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -340,6 +346,141 @@ fn run_cases_on(
         ran += 1;
     }
     assert!(ran > 0, "no SM 6.6 device available ({devices:?})");
+}
+
+/// From #329, on this harness: the second heap slot holds a structured
+/// SRV whose only use is a read of its dword 2 (the record count), which
+/// the program stores. Its `PSV0` declaration (t109, structured) lets the
+/// lowering query the bound view's element count.
+#[test]
+fn data_only_structured_srv_reads_its_bound_record_count() {
+    use super::container::{Binding, Psv};
+    let mut load = s_load_dwordx4(12, 4);
+    load[1] |= 32; // second heap slot
+    let mut words = vec![s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&load);
+    words.push(vop1(0x001, 0, sgpr(14))); // v_mov_b32 v0, s14
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+    let table = |kind, table_offset_dwords, lower_bound, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound,
+        stride,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            table(ResourceType::Uav, 0, 0, 0),
+            table(ResourceType::Srv, 8, 109, 16),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let declarations = |bindings: &[Binding]| {
+        super::container::psv(&Psv {
+            stage: 5,
+            flag: false,
+            inputs: &[],
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            bindings,
+            threads: [1, 1, 1],
+            wave_size: None,
+        })
+    };
+    let binding = Binding {
+        kind: 5,
+        space: 1,
+        register: 109,
+        dxil_kind: 12,
+    };
+    let alias = Binding {
+        kind: 3,
+        space: 2,
+        register: 109,
+        dxil_kind: 10,
+    };
+    let psv = declarations(&[binding]);
+    let typed_alias = declarations(&[
+        Binding {
+            kind: 5,
+            space: 1,
+            register: 109,
+            dxil_kind: 12,
+        },
+        alias,
+    ]);
+    assert!(super::declares_structured_buffer(&psv, 109, false));
+    assert!(!super::declares_structured_buffer(&typed_alias, 109, false));
+    assert!(!super::declares_structured_buffer(&psv, 108, false));
+    assert!(try_lower_compute(&native).is_err(), "no declarations: refused");
+    let shader = try_lower_compute_with(&native, Some(&psv)).expect("lower");
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        for n in [3usize, 11] {
+            let data = vec![0u32; n * 4];
+            let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[
+                            View::RawUav(1),
+                            View::Buffer {
+                                data: &data,
+                                stride: Stride::Structured(16),
+                            },
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(out[0][0], n as u32, "{label}: structured buffer record count");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
 }
 
 #[test]
@@ -1543,6 +1684,7 @@ fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) 
     let lowered = lower::lower(&lower::Parts {
         linked_cols: None,
         per_lane_only: false,
+        psv: None,
         console_cf: false,
         target: super::Target::ANY,
         native: &native,
@@ -2619,6 +2761,7 @@ fn root_view_reads_stop_at_the_bound_size() {
     let lowered = lower::lower(&lower::Parts {
         linked_cols: None,
         per_lane_only: false,
+        psv: None,
         console_cf: false,
         target: super::Target::ANY,
         native: &native,

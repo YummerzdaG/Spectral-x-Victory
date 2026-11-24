@@ -91,6 +91,8 @@ pub(crate) struct Parts<'a> {
     /// Never ask for the console flow: the per-lane form or nothing (what
     /// a program falls back to when the console flow cannot lower it).
     pub per_lane_only: bool,
+    /// The container's `PSV0` part (resource declarations), if any.
+    pub psv: Option<&'a [u8]>,
     /// Linked mesh and pixel programs: the columns each mesh output or
     /// pixel input declares in the signature (0: left out; those come last).
     /// All of them stay while the program is lowered (16-bit halves are
@@ -4544,8 +4546,8 @@ impl<'a> Lower<'a> {
                 break;
             }
         }
-        let Some((at, first)) = use_at else {
-            return Err(crate::why::with("a descriptor read only as data", || {
+        let read_only = || {
+            crate::why::with("a descriptor read only as data", || {
                 let words: Vec<String> = (0..count)
                     .filter(|&k| {
                         inst.write(Reg::S(code + k as u8))
@@ -4554,18 +4556,19 @@ impl<'a> Lower<'a> {
                     .map(|k| k.to_string())
                     .collect();
                 format!("{} words {}", inst.name(), words.join(","))
-            }));
+            })
         };
+        let first = use_at.map_or(0, |(_, first)| first);
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
-        let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
-        let un = ui.name();
+        let ui = use_at.map(|(at, _)| &self.x.p.blocks[at.0].insts[at.1]);
+        let un = ui.map_or("", Inst::name);
         let uav = un.contains("store")
             || un.contains("atomic")
             || used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
-        let (props, image) = match &ui.fields {
-            Fields::Image { dim, .. } => {
+        let (props, image) = match ui.map(|i| &i.fields) {
+            Some(Fields::Image { dim, .. }) => {
                 let kind = match dim {
                     0 => 1,
                     1 => 2,
@@ -4576,7 +4579,7 @@ impl<'a> Lower<'a> {
                 };
                 ((kind | u, 0x409), Some(kind))
             }
-            Fields::Buffer { idxen, format, .. } => {
+            Some(Fields::Buffer { idxen, format, .. }) => {
                 let stride = used.map_or(0, |u| u.stride);
                 let props = if un.starts_with("buffer_load_format")
                     || un.starts_with("buffer_store_format")
@@ -4592,11 +4595,33 @@ impl<'a> Lower<'a> {
                 }
                 (props, None)
             }
-            Fields::Smem { .. } if un.starts_with("s_buffer_") => {
+            Some(Fields::Smem { .. }) if un.starts_with("s_buffer_") => {
                 if used.is_some_and(|u| u.kind == ResourceType::Cbv) {
                     return Err("a constant buffer's descriptor read as data");
                 }
                 ((11 | u, 0), None)
+            }
+            // No access uses the descriptor: the program may only read its
+            // record count. From #329: an exact, statically addressed
+            // four-dword binding of a structured buffer (as its PSV0
+            // declarations confirm) is queried as one; nothing else is.
+            None => {
+                let address = self.scalar.get(&site).ok_or_else(read_only)?;
+                let Some(binding) = used.filter(|b| {
+                    count == 4
+                        && address.dynamic.is_none()
+                        && b.table_offset_dwords.checked_mul(4) == Some(address.offset)
+                        && b.dwords == 4
+                        && matches!(b.kind, ResourceType::Srv | ResourceType::Uav)
+                        && (4..=2048).contains(&b.stride)
+                        && b.stride.is_multiple_of(4)
+                        && self.x.psv.is_some_and(|part| {
+                            super::declares_structured_buffer(part, b.lower_bound, uav)
+                        })
+                }) else {
+                    return Err(read_only());
+                };
+                ((12 | u, binding.stride), None)
             }
             _ => return Err("a scalar memory read as data"),
         };
@@ -10354,6 +10379,7 @@ mod tests {
             target: super::super::Target::ANY,
             console_cf: false,
             per_lane_only: false,
+            psv: None,
             linked_cols: None,
         })
         .map(|_| ())
@@ -10382,6 +10408,7 @@ mod tests {
         lower(&Parts {
             linked_cols: None,
             per_lane_only: false,
+            psv: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -10523,6 +10550,7 @@ mod tests {
         lower(&Parts {
             linked_cols: None,
             per_lane_only: false,
+            psv: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -10608,6 +10636,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         lower(&Parts {
             per_lane_only: false,
+            psv: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -10724,6 +10753,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
             per_lane_only: false,
+            psv: None,
             linked_cols: None,
             console_cf: false,
             target: super::super::Target::ANY,
@@ -10804,6 +10834,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
             per_lane_only: false,
+            psv: None,
             linked_cols: None,
             console_cf: false,
             target: super::super::Target::ANY,
@@ -10897,6 +10928,7 @@ mod tests {
         let emitted = lower(&Parts {
             linked_cols: None,
             per_lane_only: false,
+            psv: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -11168,6 +11200,7 @@ mod tests {
             let mut lowered = lower(&Parts {
                 linked_cols: None,
                 per_lane_only: false,
+                psv: None,
                 console_cf: false,
                 target: super::super::Target::ANY,
                 native: &native,
@@ -11279,6 +11312,7 @@ mod tests {
             let st = structure::structure(&p).unwrap();
             lower(&Parts {
                 per_lane_only: false,
+                psv: None,
                 linked_cols: None,
                 console_cf: false,
                 target: super::super::Target::ANY,
@@ -11379,6 +11413,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let lowered = lower(&Parts {
             per_lane_only: false,
+            psv: None,
             linked_cols: None,
             console_cf: false,
             target: super::super::Target::ANY,
@@ -11534,6 +11569,7 @@ mod tests {
             let l = lower(&Parts {
                 linked_cols: None,
                 per_lane_only: false,
+                psv: None,
                 console_cf: false,
                 target: super::super::Target::ANY,
                 native: &native,
@@ -11582,6 +11618,7 @@ mod tests {
         let err = lower(&Parts {
             linked_cols: None,
             per_lane_only: false,
+            psv: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -11651,6 +11688,7 @@ mod tests {
         let l = lower(&Parts {
             linked_cols: None,
             per_lane_only: false,
+            psv: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,

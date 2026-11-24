@@ -542,6 +542,7 @@ fn emit_linked(
             target,
             console_cf: false,
             per_lane_only: false,
+            psv: c.part(FourCC::PSV0).map(|p| p.data),
             linked_cols: linked_cols.clone(),
         };
         let l = match lower::lower(&parts) {
@@ -650,6 +651,43 @@ fn emit_linked(
         stride_table: l.stride_table,
         bvh_window: l.bvh_window,
     })
+}
+
+/// From #329: the native binding map gives a register but no space, so
+/// every `PSV0` declaration of that register class covering `register` must
+/// describe a structured buffer (`uav`: the UAV classes).
+fn declares_structured_buffer(part: &[u8], register: u32, uav: bool) -> bool {
+    use crate::dxbc::u32_at;
+    let table = || {
+        let info = u32_at(part, 0).ok()? as usize;
+        let header = part.get(4..)?.get(info..)?;
+        let count = u32_at(header, 0).ok()? as usize;
+        let stride = u32_at(header, 4).ok()? as usize;
+        if stride < 16 {
+            return None;
+        }
+        Some(
+            header
+                .get(8..)?
+                .get(..count.checked_mul(stride)?)?
+                .chunks_exact(stride),
+        )
+    };
+    let Some(entries) = table() else { return false };
+    let mut found = false;
+    for entry in entries {
+        let (Ok(kind), Ok(lo), Ok(hi)) = (u32_at(entry, 0), u32_at(entry, 8), u32_at(entry, 12)) else {
+            return false;
+        };
+        let class = if uav { 6..=9 } else { 3..=5 };
+        if class.contains(&kind) && (lo..=hi).contains(&register) {
+            if kind != if uav { 8 } else { 5 } {
+                return false;
+            }
+            found = true;
+        }
+    }
+    found
 }
 
 /// Interpolation modes of the input (for pixel) or output (for vertex/mesh)
@@ -1662,6 +1700,7 @@ mod tests {
         let st = crate::structure::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
             per_lane_only: false,
+            psv: None,
             linked_cols: None,
             console_cf: false,
             target: super::Target::ANY,

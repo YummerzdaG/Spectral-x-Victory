@@ -118,6 +118,7 @@ fn build(wide: bool) -> HostShader {
         target: super::Target::ANY,
         console_cf: false,
         per_lane_only: false,
+        psv: None,
         linked_cols: None,
     })
     .expect("lower");
@@ -682,6 +683,7 @@ fn build_window() -> HostShader {
         target: super::Target::ANY,
         console_cf: false,
         per_lane_only: false,
+        psv: None,
         linked_cols: None,
     })
     .expect("lower");
