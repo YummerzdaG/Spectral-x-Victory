@@ -2065,6 +2065,11 @@ impl HostList {
 struct Batch {
     /// Per copy, `[from, to)` ranges in the order they came.
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, Ranges)>,
+    /// Where each shadow sits in `refreshes`, by `Arc::as_ptr`. A world
+    /// submission records tens of thousands of refreshes over a few hundred
+    /// buffers; looking a buffer up by scanning the vector made that
+    /// quadratic, and this is the hot path of a frame's preparation.
+    refresh_index: std::collections::HashMap<usize, usize>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
     /// Write ranges already declared in this submission (shadow identity, address, bytes).
@@ -2097,14 +2102,18 @@ impl Batch {
             return;
         }
         let range = (address, address.saturating_add(len));
-        match self
-            .refreshes
-            .iter_mut()
-            .find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
-        {
-            Some((_, ranges)) => ranges.push(range),
-            None => self.refreshes.push((shadow.clone(), vec![range])),
+        // By pointer, not a scan over every buffer the submission touched
+        // (#1556): 33-35 k refreshes a world frame.
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if let Some(&at) = self.refresh_index.get(&key) {
+            self.refreshes[at].1.push(range);
+            return;
         }
+        // The vector holds a clone of the shadow, so the allocation this key
+        // names stays alive until the entry is drained; addresses are not
+        // reused under it.
+        self.refresh_index.insert(key, self.refreshes.len());
+        self.refreshes.push((shadow.clone(), vec![range]));
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -2159,6 +2168,13 @@ impl Batch {
             }
         }
         self.refreshes.retain(|(_, ranges)| !ranges.is_empty());
+        // Positions moved: index them again.
+        self.refresh_index = self
+            .refreshes
+            .iter()
+            .enumerate()
+            .map(|(at, (queued, _))| (std::sync::Arc::as_ptr(queued) as usize, at))
+            .collect();
     }
 
     fn flush_one(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
@@ -2172,6 +2188,7 @@ impl Batch {
     }
 
     fn flush(&mut self) {
+        self.refresh_index.clear();
         for (shadow, mut ranges) in self.refreshes.drain(..) {
             coalesce_ranges(&mut ranges, crate::watch::PAGE);
             for (from, to) in ranges {
@@ -3518,6 +3535,61 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let top = usize::MAX;
         assert_eq!(coalesced(vec![(top - 8, top), (top - 100, top - 50)]), [(top - 100, top)]);
     }
+    /// Merging a submission's refreshes per buffer: the vector scan this
+    /// replaced against the index that does it now. Stand-in buffers of one
+    /// word each - the comparison is a pointer either way, so the shape is
+    /// the real one. Run with
+    /// `cargo test --release -p victory-gpu -- --ignored --nocapture refresh_merge`.
+    #[test]
+    #[ignore = "timing; run with --ignored --nocapture"]
+    fn refresh_merge_scan_vs_index() {
+        const REFRESHES: usize = 33_000;
+        println!();
+        for buffers_count in [50usize, 250, 1000] {
+        let buffers: Vec<Arc<u32>> = (0..buffers_count as u32).map(Arc::new).collect();
+        let plan: Vec<(usize, usize, usize)> = (0..REFRESHES)
+            .map(|i| (i % buffers_count, (i * 64) % (1 << 20), 4096))
+            .collect();
+        let mut best_scan = u128::MAX;
+        let mut best_index = u128::MAX;
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            let mut v: Vec<(Arc<u32>, usize, usize)> = Vec::new();
+            for &(b, a, l) in &plan {
+                match v.iter_mut().find(|(s, ..)| Arc::ptr_eq(s, &buffers[b])) {
+                    Some((_, from, to)) => (*from, *to) = ((*from).min(a), (*to).max(a + l)),
+                    None => v.push((buffers[b].clone(), a, a + l)),
+                }
+            }
+            best_scan = best_scan.min(t.elapsed().as_nanos());
+            std::hint::black_box(&v);
+
+            let t = std::time::Instant::now();
+            let mut w: Vec<(Arc<u32>, usize, usize)> = Vec::new();
+            let mut ix: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for &(b, a, l) in &plan {
+                let key = Arc::as_ptr(&buffers[b]) as usize;
+                if let Some(&at) = ix.get(&key) {
+                    let (_, from, to) = &mut w[at];
+                    (*from, *to) = ((*from).min(a), (*to).max(a + l));
+                    continue;
+                }
+                ix.insert(key, w.len());
+                w.push((buffers[b].clone(), a, a + l));
+            }
+            best_index = best_index.min(t.elapsed().as_nanos());
+            std::hint::black_box(&w);
+        }
+        println!(
+            "{REFRESHES} refreshes over {buffers_count} buffers (best of 7): scan {:.2} ms, index {:.2} ms, {:.1}x",
+            best_scan as f64 / 1e6,
+            best_index as f64 / 1e6,
+            best_scan as f64 / best_index as f64
+        );
+        }
+        println!();
+    }
+
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {
