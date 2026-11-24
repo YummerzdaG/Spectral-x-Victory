@@ -88,6 +88,7 @@ pub mod host;
 #[cfg(all(test, windows))]
 mod lane_read_loop_tests;
 mod lower;
+pub use lower::with_mesh_pos_guard;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
@@ -105,7 +106,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use shader::{BVH_WINDOW_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE};
+pub use shader::{
+    BVH_WINDOW_SPACE, BVH_WINDOW_STEPS, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE,
+};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -163,8 +166,9 @@ pub struct HostShader {
     /// True when the shader reads the runtime stride table (`t0` in
     /// [`STRIDE_SPACE`]).
     pub stride_table: bool,
-    /// True when the shader reads the host's BVH window table (`t0` in
-    /// [`BVH_WINDOW_SPACE`]): the title's ray-tracing programs reading BVHs at
+    /// True when the shader reads the host's BVH window (`t0` and `t1` in
+    /// [`BVH_WINDOW_SPACE`]: the range table and the acceleration-structure
+    /// address table): the title's ray-tracing programs reading BVHs at
     /// addresses they compute.
     pub bvh_window: bool,
 }
@@ -609,12 +613,21 @@ fn emit_linked(
     };
     // A mask the structure lost through a spill slot: a last retry with
     // spill slots followed, so programs that lower without it keep their form.
-    let l = match lower_with(st, false) {
+    let attempt = || match lower_with(st, false) {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
             match structure::structure_spills(p) {
-                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first)?,
-                Err(_) => return Err(first),
+                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first),
+                Err(_) => Err(first),
             }
+        }
+        l => l,
+    };
+    // A loop latch's unrecorded EXEC join (the title's culling producers): a
+    // last retry where everything else failed on a mask, so programs that
+    // lower without it keep their form.
+    let l = match attempt() {
+        Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
+            lower::with_exec_joins(attempt).map_err(|_| first)?
         }
         l => l?,
     };

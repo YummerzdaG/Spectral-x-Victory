@@ -199,6 +199,38 @@ fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
     None
 }
 
+thread_local! {
+    /// Set during [`with_mesh_pos_guard`] only.
+    static MESH_POS_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh vertex positions guarded: a vertex whose clip position
+/// has a component that is not finite or past +-1e6 goes to (0, 0, 0, 1).
+/// For mesh programs that write garbage positions on the host (the title's
+/// 37f363f0, c962201c, 857b2e13: a GPU hang otherwise); not their fix.
+pub fn with_mesh_pos_guard<T>(f: impl FnOnce() -> T) -> T {
+    MESH_POS_GUARD.with(|j| j.set(true));
+    let r = f();
+    MESH_POS_GUARD.with(|j| j.set(false));
+    r
+}
+
+thread_local! {
+    /// Set during [`with_exec_joins`] only.
+    static EXEC_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with console-flow joins that take EXEC joined at another block's
+/// entry which the structure left unrecorded (a loop latch reading no EXEC)
+/// as that block's own mask phi. A last retry only, so programs that lower
+/// without it keep their form.
+pub(super) fn with_exec_joins<T>(f: impl FnOnce() -> T) -> T {
+    EXEC_JOINS.with(|j| j.set(true));
+    let r = f();
+    EXEC_JOINS.with(|j| j.set(false));
+    r
+}
+
 /// How far a float channel of `width` bits (16, or the unsigned 11- and
 /// 10-bit floats of the packed formats) shifts up to be a half:
 /// the small floats are a half's exponent (5 bits, biased 15) and the top
@@ -1384,7 +1416,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
-        let bvh_window = self.s.bvh_window.is_some();
+        let bvh_window = self.s.bvh_window.is_some() || self.s.bvh_as.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(cols) = &self.x.linked_cols {
             let elements = if self.s.pixel {
@@ -4532,6 +4564,11 @@ impl<'a> Lower<'a> {
             }
         }
         let Some((at, first)) = use_at else {
+            if self.reads_window() {
+                // An acceleration-structure SRV: its words give a BVH's
+                // address.
+                return self.as_words(inst, site, code, count);
+            }
             return Err("a descriptor read only as data");
         };
         let src = Source::Loaded { load: site, first };
@@ -9308,6 +9345,36 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // Under [`with_mesh_pos_guard`]: a mesh vertex whose position has a
+        // component that is not finite or past +-1e6 is put at (0, 0, 0, 1).
+        let pos_guard = mesh
+            && matches!(e.target, Target::Position(0))
+            && MESH_POS_GUARD.with(std::cell::Cell::get);
+        let bad_pos = if pos_guard {
+            let c = self.cur;
+            let (hi, lo) = (self.s.m.f32(1.0e6f32.to_bits()), self.s.m.f32((-1.0e6f32).to_bits()));
+            let mut ok = self.s.m.bool(true);
+            for &(_, _, value, half) in &stores {
+                if half.is_some() {
+                    continue;
+                }
+                let f = match self.floats.get(&value) {
+                    Some(&f) => f,
+                    None => {
+                        let x = self.i32_of(value)?;
+                        self.as_float(x)
+                    }
+                };
+                let below = self.s.m.cmp(c, pred::OLT, f, hi);
+                let above = self.s.m.cmp(c, pred::OGT, f, lo);
+                let fine = self.s.m.bin(c, Bin::And, below, above);
+                ok = self.s.m.bin(c, Bin::And, ok, fine);
+            }
+            let t = self.s.m.bool(true);
+            Some(self.s.m.bin(c, Bin::Xor, ok, t))
+        } else {
+            None
+        };
         for (id, col, value, half) in stores {
             // Linked to a pixel program that reads no more of the element.
             if mesh
@@ -9336,10 +9403,14 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
-                    let f = match self.floats.get(&value) {
+                    let mut f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    if let Some(bad) = bad_pos {
+                        let k = self.s.m.f32(if col == 3 { 1.0f32.to_bits() } else { 0 });
+                        f = self.s.m.select(self.cur, bad, k, f);
+                    }
                     (".f32", f)
                 }
                 _ => (".i32", x),
@@ -10012,8 +10083,21 @@ impl<'a> Lower<'a> {
                 // also takes masks that are constants or built from scalars.
                 let arg = &phi.args[n];
                 let others = self.console_cf.then(|| self.x.st.others.get(arg)).flatten();
+                // Console flow: EXEC joined at another block's entry that the
+                // structure left unrecorded (nothing there reads EXEC, e.g. a
+                // loop latch) is that block's own join of the lanes' EXEC
+                // bits, lowered as a mask phi like the structure's joins.
+                let exec_join = self.console_cf
+                    && EXEC_JOINS.with(std::cell::Cell::get)
+                    && self
+                        .phi_at
+                        .get(arg)
+                        .is_some_and(|&(ab, ai)| p.blocks[ab].phis[ai].reg == Reg::S(EXEC));
                 let x = match self.x.st.masks.get(arg).or(others) {
                     Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                    None if exec_join => self
+                        .atom(Atom::Phi(*arg), qb)
+                        .map_err(|w| unsupported(offset, w))?,
                     // A value the structure did not follow as a mask (the
                     // compiler reuses a saved-EXEC pair as scalar scratch in a
                     // loop, so data comes back by the back edge): a mask
@@ -10024,7 +10108,20 @@ impl<'a> Lower<'a> {
                         let untracked = || unsupported(offset, "a lane-mask join of an untracked mask");
                         let Some(&Val::I32(lo)) = self.vals.get(arg) else {
                             if std::env::var_os("VICTORY_CF_WHY").is_some() {
-                                eprintln!("join at {offset:#x}: value {}", match self.vals.get(arg) { Some(Val::Missing(w)) => w, Some(Val::Bit(_)) => "a bit", None => "none", _ => "?" });
+                                let what = match self.phi_at.get(arg) {
+                                    Some(&(ab, ai)) => format!(
+                                        "phi {:?} at block@{:#x}",
+                                        p.blocks[ab].phis[ai].reg,
+                                        p.blocks[ab].offset
+                                    ),
+                                    None => "no phi".to_string(),
+                                };
+                                eprintln!(
+                                    "join at {offset:#x} (phi {:?}) edge from block@{:#x}: value {} ({what})",
+                                    phi.reg,
+                                    p.blocks[q].offset,
+                                    match self.vals.get(arg) { Some(Val::Missing(w)) => w, Some(Val::Bit(_)) => "a bit", None => "none", _ => "?" }
+                                );
                             }
                             return Err(untracked());
                         };

@@ -23,7 +23,7 @@ fn repeated_gpu_writes_keep_their_first_copy_back_order() {
 
     let second = host.new_list().unwrap();
     second.defer_gpu_write(&b, start, 2);
-    second.defer(move || {
+    second.defer(start + 2, 1, move || {
         // SAFETY: the title array lives through both synchronous submissions.
         unsafe { (start as *mut u8).add(2).write(33) };
     });
