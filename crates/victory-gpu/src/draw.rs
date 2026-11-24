@@ -2552,7 +2552,8 @@ mod tests_pr688 {
         assert!(!running.lease().is_lost());
         // It ran: now it can, whole.
         running.lease().finish();
-        assert_eq!(other.take_dynamic(&heap, key, 1), Some(heap.count()));
+        // (Single slots come from the top of the dynamic range.)
+        assert!(other.take_dynamic(&heap, key, 1).is_some_and(|s| s >= heap.count()));
         assert!(running.lease().is_lost());
         // A lease reset by the title (its slots taken, as `Drop` does) is
         // skipped: nothing is held, so nothing is taken back.

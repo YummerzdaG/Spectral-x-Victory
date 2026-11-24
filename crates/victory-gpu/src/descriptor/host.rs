@@ -1761,9 +1761,12 @@ mod tests {
         let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 1) else {
             return;
         };
+        // The fork's BVH-window slot (and the breadcrumb UAV, when on) come
+        // off the dynamic range.
+        let dynamic = heap.dynamic + 1 + u32::from(heap.crumb);
         assert!(
-            heap.dynamic == DYNAMIC
-                || (heap.dynamic == MIN_DYNAMIC && heap.count == PORTABLE_VIEWS - MIN_DYNAMIC)
+            dynamic == DYNAMIC
+                || (dynamic == MIN_DYNAMIC && heap.count == PORTABLE_VIEWS - MIN_DYNAMIC)
         );
     }
 
