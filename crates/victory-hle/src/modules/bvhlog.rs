@@ -40,6 +40,121 @@ static CPU: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
 /// CPU rehydrations: succeeded, failed, header not dehydrated before,
 /// skipped (a buffer not readable yet).
+/// `VICTORY_BVH_DUMP=<dir>`: the first few rehydrated structures with packed
+/// geometry (index format 53 / vertex format 16), written at submission for
+/// offline decoding (PORTPort/DESIGN_raytracing.md, packed formats).
+fn dump_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("VICTORY_BVH_DUMP").map(Into::into))
+        .as_deref()
+}
+
+/// Structures dumped so far.
+static DUMPED: AtomicU64 = AtomicU64::new(0);
+const DUMP_MAX: u64 = 8;
+
+/// `len` bytes at `at` if readable.
+fn bytes(at: u64, len: u64) -> Option<Vec<u8>> {
+    // SAFETY: checked readable.
+    readable(at, len)
+        .then(|| unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) }.to_vec())
+}
+
+/// Writes one structure: a sequence of (tag u32, address u64, length u32,
+/// bytes) records: tag 1 the 0x140 bytes from 0x100 before the header, 2 the
+/// description, 3 the geometry descriptions, then per geometry 4 its index
+/// region and 5 its vertex region from 32 bytes before the start.
+///
+/// # Safety
+/// `d` is a 0x30-byte build description whose geometry descriptions are
+/// readable (our copy).
+unsafe fn dump(d: *const u8) {
+    let Some(dir) = dump_dir() else { return };
+    // SAFETY: the caller's.
+    let (dst, n, descs) = unsafe { (u64_at(d, 0), u32_at(d, 16), u64_at(d, 24)) };
+    let packed = (0..u64::from(n)).any(|g| {
+        // SAFETY: the caller's.
+        let (ixf, vf) = unsafe {
+            (
+                u32_at((descs + 56 * g) as *const u8, 16),
+                u32_at((descs + 56 * g) as *const u8, 20),
+            )
+        };
+        ixf == 53 || vf == 16
+    });
+    if !packed || DUMPED.load(Ordering::Relaxed) >= DUMP_MAX {
+        return;
+    }
+    let k = DUMPED.fetch_add(1, Ordering::Relaxed);
+    if k >= DUMP_MAX {
+        return;
+    }
+    let mut out = Vec::new();
+    let mut put = |tag: u32, at: u64, b: Option<Vec<u8>>| {
+        let b = b.unwrap_or_default();
+        out.extend(tag.to_le_bytes());
+        out.extend(at.to_le_bytes());
+        out.extend((b.len() as u32).to_le_bytes());
+        out.extend(b);
+    };
+    put(1, dst - 0x100, bytes(dst - 0x100, 0x140));
+    // SAFETY: the caller's.
+    put(
+        2,
+        d as u64,
+        Some(unsafe { std::slice::from_raw_parts(d, 0x30) }.to_vec()),
+    );
+    put(3, descs, bytes(descs, 56 * u64::from(n)));
+    for g in 0..u64::from(n) {
+        let at = (descs + 56 * g) as *const u8;
+        // SAFETY: the caller's.
+        let (ixf, ic, vc, ib, vb, vs) = unsafe {
+            (
+                u32_at(at, 16),
+                u32_at(at, 24),
+                u32_at(at, 28),
+                u64_at(at, 32),
+                u64_at(at, 40),
+                u64_at(at, 48),
+            )
+        };
+        let tris = u64::from(ic / 3);
+        let ilen = match ixf {
+            // Header, group records, one word per triangle, a pool of at
+            // most 3 16-bit indices per triangle.
+            53 => match bytes(ib, 12) {
+                Some(h) => {
+                    let groups =
+                        u64::from(u32::from_le_bytes(h[0..4].try_into().unwrap()) & 0x1_FFFF);
+                    12 + 16 * groups + 4 * tris + 6 * tris
+                }
+                None => 0,
+            },
+            42 => 4 * u64::from(ic),
+            57 => 2 * u64::from(ic),
+            _ => 0,
+        };
+        put(
+            4,
+            ib,
+            if ilen == 0 {
+                None
+            } else {
+                bytes(ib, ilen).or_else(|| bytes(ib, ilen.min(4096)))
+            },
+        );
+        let vlen = 32 + (vs & 0x7FFF) * u64::from(vc) + 4096;
+        put(
+            5,
+            vb - 32,
+            bytes(vb - 32, vlen).or_else(|| bytes(vb - 32, 32 + (vs & 0x7FFF) * u64::from(vc))),
+        );
+    }
+    let path = dir.join(format!("bvh_{k:02}_{dst:x}.bin"));
+    let r = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, &out));
+    tracing::info!(target: "bvh", "bvh dump {} ({} bytes): {r:?}", path.display(), out.len());
+}
+
 /// Geometries whose indices reach past their vertex count.
 static PAST_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -580,7 +695,7 @@ extern "system-unwind" fn rehydrate(
     let f: extern "system-unwind" fn(This, *mut u8, u32, *const u8, *const u64) -> i32 = real(5);
     let hr = f(this, list, n, descs, extra);
     let cpu = CPU.load(Ordering::Relaxed);
-    if cpu_rehydrate() && cpu != 0 {
+    if (cpu_rehydrate() || dump_dir().is_some()) && cpu != 0 {
         // The console does this on the GPU when the list runs: the source
         // may not be mapped yet now. Copy the descriptions (and the geometry
         // descriptions they point to, which the title may reuse) and run the
@@ -628,6 +743,11 @@ extern "system-unwind" fn rehydrate(
                 let mut d = desc.clone();
                 d[24..32].copy_from_slice(&(geoms.as_ptr() as u64).to_le_bytes());
                 let dst = u64::from_le_bytes(d[0..8].try_into().unwrap()) as *const u8;
+                // SAFETY: our copy, its geometry descriptions owned here.
+                unsafe { dump(d.as_ptr()) };
+                if !cpu_rehydrate() {
+                    continue;
+                }
                 // SAFETY: our copy of the title's description.
                 let unreadable = unsafe { rehydrate_inputs_unreadable(d.as_ptr()) };
                 let (slot, r, before, after) = match unreadable {
