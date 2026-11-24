@@ -36,6 +36,33 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// `VICTORY_MESH_POS_GUARD`: `all`, or comma-separated 16-digit shader
+/// hashes whose mesh vertex positions are guarded
+/// ([`victory_shader::emit::with_mesh_pos_guard`]): a stopgap for mesh
+/// programs that hang the GPU on garbage positions. Part of the cache key.
+fn pos_guard_setting() -> Option<&'static str> {
+    static SETTING: OnceLock<Option<String>> = OnceLock::new();
+    SETTING
+        .get_or_init(|| {
+            let v = std::env::var("VICTORY_MESH_POS_GUARD").ok()?;
+            let v = v.trim().to_ascii_lowercase();
+            (!v.is_empty()).then_some(v)
+        })
+        .as_deref()
+}
+
+/// Whether `container`'s mesh positions are guarded.
+fn pos_guarded(container: &[u8]) -> bool {
+    match pos_guard_setting() {
+        None => false,
+        Some("all") => true,
+        Some(list) => {
+            let hash = blake3::hash(container).to_hex();
+            list.split(',').any(|h| h.trim() == &hash[..16])
+        }
+    }
+}
+
 /// What identifies this build: the BLAKE3 of our executable file and of
 /// the translation settings it runs with (the loop limit, which a
 /// diagnostics build can change at run time).
@@ -57,6 +84,11 @@ fn build() -> &'static [u8; 32] {
                 if victory_shader::emit::breadcrumbs() {
                     bytes.extend_from_slice(b"breadcrumbs");
                 }
+                // Only when set, so default keys stay as they were.
+                if let Some(list) = pos_guard_setting() {
+                    bytes.extend_from_slice(b"mesh-pos-guard:");
+                    bytes.extend_from_slice(list.as_bytes());
+                }
                 *blake3::hash(&bytes).as_bytes()
             }
             Err(e) => {
@@ -74,8 +106,14 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container for a host that runs
 /// `target`'s wave sizes, from the cache when there is one.
 pub(crate) fn host_shader(container: &[u8], target: Target) -> Result<HostShader, String> {
-    let translate =
-        |c: &[u8]| victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string());
+        if pos_guarded(c) {
+            victory_shader::emit::with_mesh_pos_guard(run)
+        } else {
+            run()
+        }
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, &key(build(), target), container, translate),
         None => translate(container),

@@ -205,6 +205,22 @@ fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
 }
 
 thread_local! {
+    /// Set during [`with_mesh_pos_guard`] only.
+    static MESH_POS_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with mesh vertex positions guarded: a vertex whose clip position
+/// has a component that is not finite or past +-1e6 goes to (0, 0, 0, 1).
+/// For mesh programs that write garbage positions on the host (the title's
+/// 37f363f0, c962201c, 857b2e13: a GPU hang otherwise); not their fix.
+pub fn with_mesh_pos_guard<T>(f: impl FnOnce() -> T) -> T {
+    MESH_POS_GUARD.with(|j| j.set(true));
+    let r = f();
+    MESH_POS_GUARD.with(|j| j.set(false));
+    r
+}
+
+thread_local! {
     /// Set during [`with_exec_joins`] only.
     static EXEC_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -9576,6 +9592,36 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
+        // Under [`with_mesh_pos_guard`]: a mesh vertex whose position has a
+        // component that is not finite or past +-1e6 is put at (0, 0, 0, 1).
+        let pos_guard = mesh
+            && matches!(e.target, Target::Position(0))
+            && MESH_POS_GUARD.with(std::cell::Cell::get);
+        let bad_pos = if pos_guard {
+            let c = self.cur;
+            let (hi, lo) = (self.s.m.f32(1.0e6f32.to_bits()), self.s.m.f32((-1.0e6f32).to_bits()));
+            let mut ok = self.s.m.bool(true);
+            for &(_, _, value, half) in &stores {
+                if half.is_some() {
+                    continue;
+                }
+                let f = match self.floats.get(&value) {
+                    Some(&f) => f,
+                    None => {
+                        let x = self.i32_of(value)?;
+                        self.as_float(x)
+                    }
+                };
+                let below = self.s.m.cmp(c, pred::OLT, f, hi);
+                let above = self.s.m.cmp(c, pred::OGT, f, lo);
+                let fine = self.s.m.bin(c, Bin::And, below, above);
+                ok = self.s.m.bin(c, Bin::And, ok, fine);
+            }
+            let t = self.s.m.bool(true);
+            Some(self.s.m.bin(c, Bin::Xor, ok, t))
+        } else {
+            None
+        };
         for (id, col, value, half) in stores {
             // Linked to a pixel program that reads no more of the element.
             if mesh
@@ -9604,10 +9650,14 @@ impl<'a> Lower<'a> {
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
-                    let f = match self.floats.get(&value) {
+                    let mut f = match self.floats.get(&value) {
                         Some(&f) => f,
                         None => self.as_float(x),
                     };
+                    if let Some(bad) = bad_pos {
+                        let k = self.s.m.f32(if col == 3 { 1.0f32.to_bits() } else { 0 });
+                        f = self.s.m.select(self.cur, bad, k, f);
+                    }
                     (".f32", f)
                 }
                 _ => (".i32", x),

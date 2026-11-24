@@ -69,10 +69,20 @@ pub(crate) struct State {
     vertex: [VertexView; 32],
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
-    targets: Vec<(usize, Option<std::ops::Range<u32>>)>,
-    depth: usize,
+    /// (title texture, its view's description, the mips it writes); address 0 is a
+    /// typed null RTV (#450), kept so a resumed list (#1023) binds the same slots.
+    targets: Vec<(
+        usize,
+        Option<D3D12_RENDER_TARGET_VIEW_DESC>,
+        Option<std::ops::Range<u32>>,
+    )>,
+    depth: Option<(usize, Option<D3D12_DEPTH_STENCIL_VIEW_DESC>)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
+    viewports: Vec<D3D12_VIEWPORT>,
+    scissors: Vec<RECT>,
+    blend: Option<[f32; 4]>,
+    stencil: u32,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -272,6 +282,62 @@ impl State {
         }
     }
 
+    /// Takes the dynamic descriptor slots this recording's lease holds, so a
+    /// pending host list keeps them alive until its submission finishes
+    /// (#1023; fork keeps the slots in the list's lease, #688).
+    pub(crate) fn take_held_dynamic(&mut self) -> Vec<(usize, u32, u32)> {
+        self.lease().take()
+    }
+
+    pub(crate) fn resume_on(&mut self, list: &HostList) {
+        // The guest state spans the wait. A fresh native list has no bindings,
+        // and descriptor leases before the split belong to the closed prefix.
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.fresh_tables.clear();
+        if self.topology != 0 {
+            self.set_topology(list, self.topology);
+        }
+        if !self.viewports.is_empty() {
+            viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            scissors(list, &self.scissors);
+        }
+        if self.blend.is_some() {
+            blend_factor(list, self.blend.as_ref());
+        }
+        if self.stencil != 0 {
+            stencil_ref(list, self.stencil);
+        }
+        if !self.targets.is_empty() || self.depth.is_some() {
+            self.bind_targets(list);
+        }
+    }
+
+    pub(crate) fn set_viewports(&mut self, list: &HostList, values: &[D3D12_VIEWPORT]) {
+        self.viewports.clear();
+        self.viewports.extend_from_slice(values);
+        viewports(list, values);
+    }
+
+    pub(crate) fn set_scissors(&mut self, list: &HostList, values: &[RECT]) {
+        self.scissors.clear();
+        self.scissors.extend_from_slice(values);
+        scissors(list, values);
+    }
+
+    pub(crate) fn set_blend(&mut self, list: &HostList, value: Option<&[f32; 4]>) {
+        self.blend = value.copied();
+        blend_factor(list, value);
+    }
+
+    pub(crate) fn set_stencil(&mut self, list: &HostList, value: u32) {
+        self.stencil = value;
+        stencil_ref(list, value);
+    }
+
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -353,11 +419,7 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
-        let Some(host) = crate::host::host() else {
-            return;
-        };
         self.targets.clear();
-        let mut rtvs = Vec::new();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -369,7 +431,7 @@ impl State {
             if record.resource.is_null() {
                 // A typed null RTV discards writes without changing the output slot.
                 if let Some(desc) = record.desc() {
-                    rtvs.push(host.rtv(None, Some(&desc)));
+                    self.targets.push((0, Some(desc), None));
                 }
                 continue;
             }
@@ -377,21 +439,41 @@ impl State {
                 continue;
             };
             let desc = record.desc();
-            self.targets.push((
-                record.resource as usize,
-                crate::descriptor::rtv_mips(texture, desc.as_ref()),
-            ));
+            let mips = crate::descriptor::rtv_mips(texture, desc.as_ref());
+            self.targets.push((record.resource as usize, desc, mips));
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(Some(texture), desc.as_ref()));
         }
-        self.depth = 0;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
-            self.depth = record.resource as usize;
+        self.depth = crate::descriptor::dsv_record(depth).and_then(|record| {
+            crate::resource::host_resource(record.resource)?;
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some((record.resource as usize, record.depth_desc()))
+        });
+        self.bind_targets(list);
+    }
+
+    fn bind_targets(&self, list: &HostList) {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // The host's CPU descriptor slots are a ring. Recreate the views from
+        // their recorded descriptions instead of retaining handles across a wait.
+        let rtvs: Vec<_> = self
+            .targets
+            .iter()
+            .filter_map(|(address, desc, _)| {
+                if *address == 0 {
+                    // A typed null RTV keeps its output slot (#450).
+                    return desc.as_ref().map(|d| host.rtv(None, Some(d)));
+                }
+                let texture = crate::resource::host_resource(*address as This)?;
+                Some(host.rtv(Some(texture), desc.as_ref()))
+            })
+            .collect();
+        let dsv = self.depth.as_ref().and_then(|(address, desc)| {
+            let texture = crate::resource::host_resource(*address as This)?;
+            Some(host.dsv(texture, desc.as_ref()))
         });
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -548,13 +630,16 @@ impl State {
         }
         const RENDER_TARGET: u32 = 0x4;
         const DEPTH_WRITE: u32 = 0x10;
-        for (resource, mips) in &self.targets {
+        for (resource, _, mips) in &self.targets {
+            if *resource == 0 {
+                continue;
+            }
             crate::list::ensure_mips(list, *resource as This, RENDER_TARGET, mips.clone());
             #[cfg(feature = "diagnostics")]
             crate::producers::live_target(*resource);
         }
-        if self.depth != 0 {
-            crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
+        if let Some((depth, _)) = self.depth {
+            crate::list::ensure_state(list, depth as This, DEPTH_WRITE);
         }
         true
     }
@@ -978,7 +1063,7 @@ impl State {
             }
         }
         if !writer.starts_with("compute") {
-            for &(t, _) in &self.targets {
+            for &(t, _, _) in &self.targets {
                 crate::producers::dropped_target(&writer, t);
             }
         }
@@ -1040,8 +1125,8 @@ impl State {
             }
         }
         let mut rts: Vec<String> = self.targets.iter().map(|t| format!("{:#x}", t.0)).collect();
-        if self.depth != 0 {
-            rts.push(format!("depth {:#x}", self.depth));
+        if let Some((depth, _)) = self.depth {
+            rts.push(format!("depth {depth:#x}"));
         }
         op_note(|| {
             format!(
@@ -1097,7 +1182,7 @@ impl State {
             }
         }
         if !compute {
-            for &t in self.targets.iter().map(|t| &t.0).chain((self.depth != 0).then_some(&self.depth)) {
+            for &t in self.targets.iter().map(|t| &t.0).chain(self.depth.as_ref().map(|d| &d.0)) {
                 if !seen.contains(&t) {
                     seen.push(t);
                 }
@@ -1320,7 +1405,7 @@ impl State {
         let targets: Vec<String> = self
             .targets
             .iter()
-            .filter_map(|&(resource, _)| crate::resource::host_resource(resource as This))
+            .filter_map(|&(resource, _, _)| crate::resource::host_resource(resource as This))
             .map(|t| {
                 // SAFETY: a live resource.
                 let d = unsafe { t.GetDesc() };

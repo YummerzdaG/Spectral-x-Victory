@@ -226,7 +226,7 @@ pub fn made(list: *mut u8, va: u64) -> bool {
     };
     match header_range(va) {
         Some((start, len)) => {
-            place(hl, start, len, start);
+            place(&hl, start, len, start);
             true
         }
         None => false,
@@ -247,7 +247,7 @@ pub fn copied(list: *mut u8, dst: u64, src: u64) -> bool {
             let Some(to) = dst.checked_sub(ahead) else {
                 return false;
             };
-            place(hl, to, len, start);
+            place(&hl, to, len, start);
             true
         }
         None => false,

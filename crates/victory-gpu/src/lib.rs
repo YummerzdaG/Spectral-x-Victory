@@ -61,6 +61,7 @@ pub mod signature;
 mod tdr;
 #[cfg(windows)]
 mod texture;
+mod timeline;
 #[cfg(windows)]
 mod watch;
 
