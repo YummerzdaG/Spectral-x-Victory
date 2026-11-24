@@ -1,13 +1,23 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (the BLAKE3 of our executable), so a rebuilt
-//! translator never serves an old translation. Entries go through
-//! `victory-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! cache folder, keyed by the container's content and by what makes its
+//! translation: the translator's build identity (`victory_shader::BUILD_ID`,
+//! a hash of its sources, compiler and features), the values of the
+//! environment switches it reads, our settings that change its output and
+//! the host's wave sizes. A rebuild that leaves the translator as it was
+//! keeps every translation, and so every host pipeline built from them
+//! (the pipeline library names pipelines by their code); a changed
+//! translator never serves an old one. (Keys by translator rather than by
+//! executable, and cached failures, follow t4l03's offline precompilation,
+//! fxceless/victory-fork#282.) `victory translate --cache` fills the cache
+//! ahead of a run.
+//!
+//! Entries go through `victory-pipeline`'s content-addressed cache, which
+//! writes them atomically; an entry that does not read back is translated
+//! again. A translation that fails is kept too (its error text): the same
+//! inputs fail the same way, and a run need not translate it again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
-//! must be added to `encode` and `decode` too (entries of older builds
-//! are ignored anyway).
+//! must be added to `encode` and `decode` and `MAGIC` bumped.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -63,13 +73,13 @@ fn pos_guarded(container: &[u8]) -> bool {
     }
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
+/// What a translation depends on besides its container and host waves:
+/// the translator's build identity, our entry format, the loop limit (a
+/// diagnostics build can change it at run time), the mesh position guard,
+/// and every environment switch the translator reads that is set.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -77,41 +87,87 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                // Only when set, so default keys stay as they were.
-                if let Some(list) = pos_guard_setting() {
-                    bytes.extend_from_slice(b"mesh-pos-guard:");
-                    bytes.extend_from_slice(list.as_bytes());
-                }
-                *blake3::hash(&bytes).as_bytes()
-            }
-            Err(e) => {
-                // Without it no entry can be trusted: a fresh key per run.
-                tracing::warn!(error = %e, "cannot read our executable; shader cache unused");
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                *blake3::hash(&now.as_nanos().to_le_bytes()).as_bytes()
-            }
-        }
+        let switches = set_switches(|k| std::env::var_os(k));
+        let id = identity(limit, pos_guard_setting(), &switches);
+        tracing::info!(
+            translator = &victory_shader::BUILD_ID[..16],
+            switches = ?switches.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            "shader cache key"
+        );
+        id
     })
 }
 
-/// The translation of a console shader container for a host that runs
-/// `target`'s wave sizes, from the cache when there is one.
-pub(crate) fn host_shader(container: &[u8], target: Target) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| {
+/// The translator's switches that are set, with their values.
+fn set_switches(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(String, String)> {
+    victory_shader::SWITCHES
+        .split(',')
+        .filter(|k| !k.is_empty())
+        .filter_map(|k| env(k).map(|v| (k.to_owned(), v.to_string_lossy().into_owned())))
+        .collect()
+}
+
+fn identity(limit: u32, pos_guard: Option<&str>, switches: &[(String, String)]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("victory shader cache key 2");
+    let mut put = |part: &[u8]| {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    };
+    put(victory_shader::BUILD_ID.as_bytes());
+    put(MAGIC);
+    put(&limit.to_le_bytes());
+    put(pos_guard.unwrap_or_default().as_bytes());
+    for (k, v) in switches {
+        put(k.as_bytes());
+        put(v.as_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Whether [`precompile`] found the translation or made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Precompiled {
+    /// Already in the cache (a translation, or a known failure).
+    Cached,
+    /// Translated now and stored.
+    Translated,
+    /// Translated now; it fails (stored too).
+    Failed,
+    /// No cache to fill.
+    NoCache,
+}
+
+/// Translates `container` for `target` into the cache, as a run would
+/// (`victory translate --cache`).
+pub fn precompile(container: &[u8], target: Target) -> Precompiled {
+    let Some(cache) = CACHE.get() else {
+        return Precompiled::NoCache;
+    };
+    let (result, translated) = cached(cache, &key(build(), target), container, translator(target));
+    match (translated, result.is_ok()) {
+        (false, _) => Precompiled::Cached,
+        (true, true) => Precompiled::Translated,
+        (true, false) => Precompiled::Failed,
+    }
+}
+
+fn translator(target: Target) -> impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync {
+    move |c: &[u8]| {
         let run = || victory_shader::emit::translate_for(c, target).map_err(|e| e.to_string());
         if pos_guarded(c) {
             victory_shader::emit::with_mesh_pos_guard(run)
         } else {
             run()
         }
-    };
+    }
+}
+
+/// The translation of a console shader container for a host that runs
+/// `target`'s wave sizes, from the cache when there is one.
+pub(crate) fn host_shader(container: &[u8], target: Target) -> Result<HostShader, String> {
+    let translate = translator(target);
     match CACHE.get() {
-        Some(cache) => cached(cache, &key(build(), target), container, translate),
+        Some(cache) => cached(cache, &key(build(), target), container, translate).0,
         None => translate(container),
     }
 }
@@ -142,44 +198,64 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader))
+        Ok(match (self.translate)(&input[32..]) {
+            Ok(shader) => encode(&shader),
+            Err(error) => encode_failure(&error),
+        })
     }
 }
 
+/// The entry for `container`, made if missing; and whether it was made now.
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> (Result<HostShader, String>, bool) {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
-        if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            // The cache could not store it: no entry, nothing learned.
+            Err(e) => return (Err(format!("{e:#}")), true),
+        };
+        if let Some(entry) = std::fs::read(&path).ok().and_then(|b| decode_entry(&b)) {
+            let ran = converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if ran {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            return (entry, ran);
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    ((converter.translate)(container), true)
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+const MAGIC: &[u8; 4] = b"VSH3";
+/// An entry holding a translation's error text.
+const FAILED: &[u8; 4] = b"VSHE";
+
+fn encode_failure(error: &str) -> Vec<u8> {
+    [&FAILED[..], error.as_bytes()].concat()
+}
+
+/// A translation or the error a translation gave; `None`: not an entry.
+fn decode_entry(bytes: &[u8]) -> Option<Result<HostShader, String>> {
+    match bytes.strip_prefix(&FAILED[..]) {
+        Some(error) => Some(Err(String::from_utf8_lossy(error).into_owned())),
+        None => decode(bytes).map(Ok),
+    }
+}
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -370,26 +446,63 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate), (Ok(shader()), true));
+        assert_eq!(cached(&cache, &build, container, translate), (Ok(shader()), false));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 32], container, translate).0, Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
             std::fs::write(e, b"VSH1 broken").unwrap();
         }
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate).0, Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate).0, Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
 
-        // Failures are not stored.
-        let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
-        assert!(cached(&cache, &build, b"other", fail).is_err());
+    #[test]
+    fn failures_are_stored_with_their_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let runs = AtomicU64::new(0);
+        let fail = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Err::<HostShader, _>("unsupported thing".to_owned())
+        };
+        let first = cached(&cache, &[7; 32], b"other", fail);
+        let second = cached(&cache, &[7; 32], b"other", fail);
+        assert_eq!(first, (Err("unsupported thing".to_owned()), true));
+        assert_eq!(second, (Err("unsupported thing".to_owned()), false));
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+        assert_eq!(decode_entry(b"VSHEboom"), Some(Err("boom".to_owned())));
+        assert_eq!(decode_entry(b"VSH0"), None);
+    }
+
+    #[test]
+    fn the_key_follows_what_changes_a_translation() {
+        let none: Vec<(String, String)> = Vec::new();
+        let base = identity(1 << 20, None, &none);
+        assert_eq!(base, identity(1 << 20, None, &none), "stable across calls");
+        assert_ne!(base, identity(256, None, &none), "loop limit");
+        assert_ne!(base, identity(1 << 20, Some("all"), &none), "mesh position guard");
+        let switch = vec![("VICTORY_X".to_owned(), "1".to_owned())];
+        assert_ne!(base, identity(1 << 20, None, &switch), "a set switch");
+        let other = vec![("VICTORY_X".to_owned(), "0".to_owned())];
+        assert_ne!(identity(1 << 20, None, &switch), identity(1 << 20, None, &other), "its value");
+    }
+
+    #[test]
+    fn only_set_switches_of_the_translator_count() {
+        let known: Vec<&str> = victory_shader::SWITCHES.split(',').filter(|k| !k.is_empty()).collect();
+        assert!(known.contains(&"VICTORY_SHADER_LOOP_LIMIT"), "{known:?}");
+        let first = known[0];
+        let set = set_switches(|k| (k == first).then(|| "on".into()));
+        assert_eq!(set, vec![(first.to_owned(), "on".to_owned())]);
+        assert!(set_switches(|k| (k == "VICTORY_NOT_A_SWITCH").then(|| "1".into())).is_empty());
     }
 
     #[test]

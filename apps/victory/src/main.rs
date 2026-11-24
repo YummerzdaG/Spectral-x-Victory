@@ -96,6 +96,11 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Fill the runtime shader cache instead of surveying: every
+        /// container translated for this host's wave sizes (or --host-lanes)
+        /// as a run would, so the next run translates nothing it has.
+        #[arg(long)]
+        cache: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -165,7 +170,14 @@ fn main() -> Result<()> {
             list,
             jobs,
             host_lanes,
-        } => translate::run(paths, validate, pipelines, list, jobs, host_lanes),
+            cache,
+        } => {
+            if cache {
+                translate::fill_cache(paths, jobs, host_lanes)
+            } else {
+                translate::run(paths, validate, pipelines, list, jobs, host_lanes)
+            }
+        }
         Command::Run {
             exe,
             unimplemented,

@@ -155,6 +155,87 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// `victory translate --cache`: every shader container under `paths` into
+/// the runtime shader cache, translated for this host's wave sizes (or
+/// `host_lanes`) through the same entry point a run uses.
+#[cfg(windows)]
+pub fn fill_cache(
+    paths: Vec<PathBuf>,
+    jobs: Option<usize>,
+    host_lanes: Option<(u32, u32)>,
+) -> Result<()> {
+    use victory_gpu::shader_cache::{Precompiled, precompile, use_shader_cache};
+    let cfg = victory_core::Config::load()?;
+    let dir = cfg.cache_subdir("shaders")?;
+    println!("shader cache {}", dir.display());
+    use_shader_cache(dir);
+    let paths = crate::default_paths(paths)?;
+    let target = match host_lanes {
+        Some((lanes_min, lanes_max)) => emit::Target {
+            lanes_min,
+            lanes_max,
+        },
+        None => Host::new(false).map_err(anyhow::Error::msg)?.target(),
+    };
+    println!("host waves   {}-{} lanes", target.lanes_min, target.lanes_max);
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let counts = [0, 1, 2].map(|_| AtomicUsize::new(0));
+    let corrupt = AtomicUsize::new(0);
+    let started = std::time::Instant::now();
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let jobs = sources(&data);
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(jobs.len()) {
+                    s.spawn(|| {
+                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let Some(bytes) = job.bytes() else {
+                                corrupt.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let i = match precompile(&bytes, target) {
+                                Precompiled::Cached => 0,
+                                Precompiled::Translated => 1,
+                                Precompiled::Failed => 2,
+                                Precompiled::NoCache => anyhow::bail!("no shader cache"),
+                            };
+                            counts[i].fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    });
+                }
+            });
+        }
+    }
+    let [cached, translated, failed] = counts.map(AtomicUsize::into_inner);
+    println!(
+        "containers   {} ({} already cached, {} translated now, {} failing, kept as failures; {} corrupt records) in {:.0} s",
+        cached + translated + failed,
+        cached,
+        translated,
+        failed,
+        corrupt.into_inner(),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn fill_cache(_: Vec<PathBuf>, _: Option<usize>, _: Option<(u32, u32)>) -> Result<()> {
+    anyhow::bail!("filling the shader cache needs a Windows host")
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,

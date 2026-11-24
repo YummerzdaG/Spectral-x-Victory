@@ -23,6 +23,15 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
+/// The translator's build identity (`build.rs`): its sources, manifests,
+/// compiler and features. Translations of one identity are reused by every
+/// build that has it, whatever else changed.
+pub const BUILD_ID: &str = env!("VICTORY_SHADER_BUILD_ID");
+
+/// The environment switches the translator's sources read (comma-separated);
+/// their values are part of a cached translation's key.
+pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {
     #[error("not a DXBC container")]
