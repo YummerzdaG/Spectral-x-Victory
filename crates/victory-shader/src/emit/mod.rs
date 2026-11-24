@@ -712,6 +712,7 @@ mod tests {
     /// A pixel shader writing a constant colour. Every host builds it:
     /// `constant_color_is_a_well_formed_container` checks it without D3D12,
     /// and the Windows tests run it through dxil.dll and a device.
+    #[cfg(windows)]
     fn constant_color() -> Vec<u8> {
         use super::bitcode::Attr;
         use super::shader::Shader;
