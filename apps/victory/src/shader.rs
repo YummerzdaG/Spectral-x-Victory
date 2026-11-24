@@ -125,24 +125,6 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                                         listing
                                             .extend(n.layout.iter().map(|p| format!("    {p:?}")));
                                         listing.extend(n.used.iter().map(|u| format!("    {u:?}")));
-                                        // Pixel programs: each render target's export
-                                        // patch (the full 32-bit variant the host applies).
-                                        if let victory_shader::native::StageIo::Ps { patches, .. } = &n.io {
-                                            for p in patches {
-                                                let bytes: Vec<u8> =
-                                                    p.code.iter().flat_map(|w| w.to_le_bytes()).collect();
-                                                let text: Vec<String> = gfx10::decode(&bytes)
-                                                    .map(|is| is.iter().map(|i| format_instruction(i, n.wave64)).collect())
-                                                    .unwrap_or_default();
-                                                listing.push(format!(
-                                                    "    ExportPatch mrt{} at byte {:#x}: {:08X?}",
-                                                    p.mrt,
-                                                    p.offset * 4,
-                                                    p.code
-                                                ));
-                                                listing.extend(text.into_iter().map(|t| format!("      {}", t.trim())));
-                                            }
-                                        }
                                         listing.extend(
                                             insts.iter().map(|i| format_instruction(i, n.wave64)),
                                         );

@@ -4404,42 +4404,7 @@ impl<'a> Lower<'a> {
             && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
         {
             let u_bit = if u.kind == ResourceType::Uav { 0x1000 } else { 0 };
-            // Scalar buffer loads address bytes, even when the descriptor
-            // carries a stride. A view the title made structured (its stride
-            // in the root signature) is read as structured, the byte split
-            // into element and offset: a raw handle on a structured view is a
-            // type mismatch some drivers read as element = byte address, out
-            // of range (zeros on NVIDIA).
-            // Which view the host made is known only at run time (the title
-            // may make a raw view of a buffer the shader strides): the slot's
-            // element size in the runtime stride table picks the load, the
-            // other one reading zeros.
-            let structured = (u.stride >= 8 && u.stride.is_multiple_of(4) && size.is_none())
-                .then(|| self.heap_slot(src, false).ok())
-                .flatten()
-                .map(|slot| {
-                    let table = self.s.stride_table_handle();
-                    let four = self.s.m.i32(4);
-                    let at = self.s.m.bin(c, Bin::Mul, slot, four);
-                    let iu = self.s.m.undef(self.s.t.i32);
-                    let (mask, al) = (self.s.m.i8(1), self.s.m.i32(4));
-                    let r = self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[table, at, iu, mask, al],
-                    );
-                    let s = self.s.m.extract(c, r, 0);
-                    let s = self.as_int(s);
-                    let want = self.s.m.i32(u.stride);
-                    self.s.m.cmp(c, pred::EQ, s, want)
-                });
-            let hs = match structured {
-                Some(_) => Some(self.handle(site, src, false, (12 | u_bit, u.stride))?),
-                None => None,
-            };
+            // Scalar buffer loads address bytes, even when the descriptor carries a stride.
             let h = self.handle(site, src, false, (11 | u_bit, 0))?;
             let elem_off = self.s.m.undef(self.s.t.i32);
             for k in 0..count {
@@ -4463,23 +4428,7 @@ impl<'a> Lower<'a> {
                     &[h, a, elem_off, mask, al],
                 );
                 let x = self.s.m.extract(c, r, 0);
-                let mut x = self.as_int(x);
-                if let (Some(is_structured), Some(hs)) = (structured, hs) {
-                    let s = self.s.m.i32(u.stride);
-                    let index = self.s.m.bin(c, Bin::UDiv, a, s);
-                    let within = self.s.m.bin(c, Bin::URem, a, s);
-                    let r = self.s.op(
-                        c,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[hs, index, within, mask, al],
-                    );
-                    let y = self.s.m.extract(c, r, 0);
-                    let y = self.as_int(y);
-                    x = self.s.m.select(c, is_structured, y, x);
-                }
+                let x = self.as_int(x);
                 let x = self.zero_unless(ok, x);
                 self.write(inst, Reg::S(code + k as u8), x, None);
             }
