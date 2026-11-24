@@ -1320,6 +1320,14 @@ extern "system" fn wait_value(_: This, _address: u64, _comparison: u32, _referen
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    #[cfg(feature = "diagnostics")]
+    {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(calls = n, count, "enhanced Barrier() call: only a global UAV barrier is made");
+        }
+    }
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
