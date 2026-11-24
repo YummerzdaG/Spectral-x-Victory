@@ -1973,7 +1973,12 @@ fn enhanced_layout_state(layout: u32) -> Option<u32> {
 /// emits a global UAV barrier when shader UAV ordering or non-texture
 /// groups require it.
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const BarrierGroup) {
-    if count == 0 || groups.is_null() {
+    if count == 0 {
+        return;
+    }
+    if groups.is_null() {
+        // Groups not given: order every earlier shader write (#1228).
+        wait_for_shader_writes(this);
         return;
     }
     #[cfg(windows)]
@@ -2550,7 +2555,10 @@ mod tests {
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
         assert_eq!(release(predicate), 0);
-        assert_eq!(release_native(native), 0);
+        // The released list's host list goes back to the host's pool (#1023),
+        // which keeps its native list: only this test's reference goes.
+        drop(host);
+        let _ = release_native(native);
         for resource in [target, dest, readback, upload] {
             assert_eq!(release_native(resource), 0);
         }
