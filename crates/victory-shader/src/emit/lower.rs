@@ -17,12 +17,24 @@ use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{Block, EXEC, Exit, Inst, Phi, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
-use crate::resource::{Address, CODE, Resources, Role, Site, Source};
+use crate::resource::{Address, CODE, RAW, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 mod bvh;
 
 type Why = &'static str;
+
+/// `VICTORY_RAW_PLACEHOLDER=1` (census only, never for a game run): reads
+/// at [`RAW`] addresses give zeros and BVH steps on a [`Source::Raw`]
+/// descriptor four invalid pointers, so a translation shows what else a
+/// ray-tracing program needs before the BVH window exists.
+pub(super) fn raw_placeholder() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RAW_PLACEHOLDER").is_ok_and(|v| v == "1"))
+}
+
+/// Why a [`RAW`] access does not lower yet.
+const NO_WINDOW: Why = "a BVH read by address (no BVH window yet)";
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -916,6 +928,16 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *dst else {
             return Err("a global load result");
         };
+        if a.param == RAW {
+            if !raw_placeholder() {
+                return Err(NO_WINDOW);
+            }
+            let zero = self.s.m.i32(0);
+            for k in 0..n {
+                self.write(inst, Reg::V(reg + k as u8), zero, guard);
+            }
+            return Ok(());
+        }
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
         if let Some(d) = a.dynamic {
@@ -4308,6 +4330,18 @@ impl<'a> Lower<'a> {
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }
+        if self.scalar.get(&site).is_some_and(|a| a.param == RAW) {
+            if !raw_placeholder() || !name.contains("_load_") {
+                return Err(NO_WINDOW);
+            }
+            if let Some(Operand::Scalar { code, dwords }) = *data {
+                let zero = self.s.m.i32(0);
+                for k in 0..dwords {
+                    self.write(inst, Reg::S(code + k), zero, None);
+                }
+            }
+            return Ok(());
+        }
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
             return self.descriptor_data(inst, site);
         };
@@ -4924,6 +4958,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
     ) -> Result<V, Why> {
         match src {
+            Source::Raw => Err(NO_WINDOW),
             Source::Loaded { load, first } => {
                 // The element type is part of the key: one UAV read as float
                 // and used atomically needs two handles (an atomic on a float

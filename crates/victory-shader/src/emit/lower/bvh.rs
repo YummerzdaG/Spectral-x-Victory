@@ -71,7 +71,16 @@ impl Lower<'_> {
             .ok_or("an untracked BVH")?;
         let h = match src {
             Source::Loaded { .. } | Source::Phi { .. } => self.handle(site, src, false, (11, 0))?,
-            _ => return Err("a BVH descriptor outside the heaps"),
+            // Not from a heap: built in SGPRs around an address held in data
+            // (the title sets every field but the base with constants).
+            _ if super::raw_placeholder() => {
+                let invalid = self.s.m.i32(0xFFFF_FFFF);
+                for k in 0..4 {
+                    self.write(inst, Reg::V(out + k), invalid, guard);
+                }
+                return Ok(());
+            }
+            _ => return Err(super::NO_WINDOW),
         };
         let word = |l: &mut Self, k: usize| -> Result<V, Why> {
             let v = inst.read(Reg::V(regs[k])).ok_or("a BVH ray")?;
