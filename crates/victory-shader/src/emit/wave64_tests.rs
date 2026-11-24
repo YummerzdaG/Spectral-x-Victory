@@ -109,6 +109,7 @@ fn lowered(native: &NativeProgram, p: &ir::Program, wide: &HashSet<usize>) -> Re
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
+        linked_cols: None,
     });
     lower::TEST_HOST_WAVE.set(was);
     let lowered = lowered?;

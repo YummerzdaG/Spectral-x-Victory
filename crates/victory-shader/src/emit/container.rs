@@ -416,4 +416,42 @@ mod tests {
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
     }
+
+    fn element(row: u32, col: u8, cols: u8) -> SigElement {
+        SigElement {
+            name: "TEXCOORD".into(),
+            index: row,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(row),
+            col,
+            cols,
+            usage: 0,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn mesh_output_size_counts_components_and_aligned_maxima() {
+        // Components, not rows: 4 + 3 + 1 (two elements share row 1) and 2.
+        let vertex = [element(0, 0, 4), element(1, 0, 3), element(1, 3, 1)];
+        let primitive = [element(0, 0, 2)];
+        assert_eq!(
+            mesh_output_bytes(&vertex, &primitive, 64, 128),
+            4 * (8 * 64 + 2 * 128)
+        );
+        // Maxima round up to multiples of 32.
+        assert_eq!(
+            mesh_output_bytes(&vertex, &primitive, 33, 1),
+            mesh_output_bytes(&vertex, &primitive, 64, 32)
+        );
+        assert_eq!(mesh_output_bytes(&[], &[], 256, 256), 0);
+        // 32 components at 256 vertices are the limit itself; a primitive
+        // output on top passes it.
+        let rows: Vec<SigElement> = (0..8).map(|r| element(r, 0, 4)).collect();
+        assert_eq!(mesh_output_bytes(&rows, &[], 256, 256), MESH_OUTPUT_LIMIT);
+        let over = mesh_output_bytes(&rows, &primitive, 256, 1);
+        assert_eq!(over, MESH_OUTPUT_LIMIT + 4 * 2 * 32);
+    }
 }
