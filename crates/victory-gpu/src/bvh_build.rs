@@ -91,6 +91,39 @@ fn built(c: C) {
     }
 }
 
+/// Structures of each kind checked so far, and those with problems.
+static CHECKED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+const CHECK_FIRST: u64 = 32;
+
+/// Checks the first few structures of each kind (0 bottom, 1 top, 2
+/// rehydrated) with `xdxr::validate_runtime` and logs what it finds. A
+/// rehydrated box may be tighter than its child's (the console's stored
+/// overrides), so that report does not count there.
+fn check(kind: usize, out: &[u8]) {
+    let n = CHECKED[kind][0].fetch_add(1, Ordering::Relaxed);
+    if n >= CHECK_FIRST {
+        return;
+    }
+    let problems: Vec<String> = xdxr::validate_runtime(out)
+        .into_iter()
+        .filter(|p| kind != 2 || !p.contains("outside its parent's box"))
+        .collect();
+    let bad = CHECKED[kind][1].fetch_add(u64::from(!problems.is_empty()), Ordering::Relaxed)
+        + u64::from(!problems.is_empty());
+    if !problems.is_empty() || n + 1 == CHECK_FIRST {
+        tracing::info!(
+            target: "bvh",
+            kind = ["bottom", "top", "rehydrated"][kind],
+            checked = n + 1,
+            with_problems = bad,
+            bytes = out.len(),
+            "BVH builder check: {} problems{}",
+            problems.len(),
+            problems.first().map(|p| format!(", first: {p}")).unwrap_or_default()
+        );
+    }
+}
+
 /// Logs a failure, the first few in full.
 fn failed(c: C, what: impl FnOnce() -> String) {
     let n = COUNTS[c as usize].fetch_add(1, Ordering::Relaxed);
@@ -476,8 +509,9 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
                 return None;
             };
             let out = xdxr::build_tlas(&list);
-            if out.is_some() {
+            if let Some(o) = &out {
                 built(C::Top);
+                check(1, o);
             }
             out
         });
@@ -486,8 +520,9 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
             Ok(tris) => {
                 add(C::Triangles, tris.len() as u64);
                 let out = xdxr::build_blas(&tris);
-                if out.is_some() {
+                if let Some(o) = &out {
                     built(C::Bottom);
+                    check(0, o);
                 }
                 out
             }
@@ -553,6 +588,7 @@ pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
         match xdxr::rehydrate(src, &refs) {
             Ok(out) => {
                 built(C::Rehydrated);
+                check(2, &out);
                 Some(out)
             }
             Err(e) => {
