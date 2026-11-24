@@ -1250,7 +1250,12 @@ mod tests {
         assert!(!b.meet(&[(parity, true), (not_parity, true)]));
         assert!(b.meet(&[(parity, true), (x[0], true), (x[23], false)]));
         let one = b.and(x[0], x[23]);
-        assert!(!b.meet(&[(parity, true), (not_parity, false), (one, true), (x[0], false)]));
+        assert!(!b.meet(&[
+            (parity, true),
+            (not_parity, false),
+            (one, true),
+            (x[0], false)
+        ]));
     }
 
     fn guarded(s: &Structured) -> usize {
