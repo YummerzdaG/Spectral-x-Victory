@@ -1663,8 +1663,12 @@ impl Batch {
         address: usize,
         len: usize,
     ) {
-        // Even a repeated declaration comes after the preceding refreshes.
-        self.flush();
+        // Even a repeated declaration comes after the preceding refreshes of
+        // the range: `Shadow::update` leaves a declared range alone. Other
+        // refreshes stay queued, to merge with later ones (world submissions
+        // declare thousands of ranges, and each write-watch asking costs
+        // about 1 ms in the world whatever its size).
+        self.flush_overlapping(shadow, address, len);
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if self.write_ranges.insert(key) {
             shadow.writing(address, len);
@@ -1694,17 +1698,54 @@ impl Batch {
     }
 
     fn flush(&mut self) {
-        for (shadow, mut ranges) in self.refreshes.drain(..) {
-            coalesce_ranges(&mut ranges, crate::watch::PAGE);
-            for (from, to) in ranges {
-                let started = std::time::Instant::now();
-                let copied = shadow.update(from, to - from);
-                let us = started.elapsed().as_micros() as u64;
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::range(from, to - from, us, 0);
-                PREPARING[0].fetch_add(us, Ordering::Relaxed);
-                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        for (shadow, ranges) in std::mem::take(&mut self.refreshes) {
+            Self::update(&shadow, ranges);
+        }
+    }
+
+    /// Does the pending refreshes of `shadow` that meet `[address, address
+    /// + len)`, each whole; the rest stay queued.
+    fn flush_overlapping(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        let end = address.saturating_add(len);
+        let Some(i) = self
+            .refreshes
+            .iter()
+            .position(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
+        else {
+            return;
+        };
+        let ranges = &mut self.refreshes[i].1;
+        let mut due = Ranges::new();
+        ranges.retain(|&(from, to)| {
+            let meets = from < end && address < to;
+            if meets {
+                due.push((from, to));
             }
+            !meets
+        });
+        if ranges.is_empty() {
+            self.refreshes.swap_remove(i);
+        }
+        if !due.is_empty() {
+            Self::update(shadow, due);
+        }
+    }
+
+    fn update(shadow: &crate::shadow::Shadow, mut ranges: Ranges) {
+        coalesce_ranges(&mut ranges, crate::watch::PAGE);
+        for (from, to) in ranges {
+            let started = std::time::Instant::now();
+            let copied = shadow.update(from, to - from);
+            let us = started.elapsed().as_micros() as u64;
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::range(from, to - from, us, 0);
+            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
     }
 }
@@ -3110,6 +3151,84 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn ranges_at_the_top_of_the_address_space_do_not_overflow() {
         let top = usize::MAX;
         assert_eq!(coalesced(vec![(top - 8, top), (top - 100, top - 50)]), [(top - 100, top)]);
+    }
+
+    /// A range's refresh is done before a later step declares shaders
+    /// write it (`Shadow::update` then leaves it alone); refreshes of other
+    /// ranges and other buffers stay queued until the next full flush.
+    #[test]
+    fn a_gpu_write_flushes_only_the_refreshes_it_meets() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let read_host = |res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: usize, len: usize| {
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: a mappable buffer of the shadow, read inside its length.
+            unsafe {
+                res.Map(0, None, Some(&mut ptr)).unwrap();
+                let out = std::slice::from_raw_parts(ptr.cast::<u8>().add(offset), len).to_vec();
+                res.Unmap(0, None);
+                out
+            }
+        };
+        let mut mem_a = vec![0u8; 2 * PAGE];
+        let mut mem_b = vec![0u8; 2 * PAGE];
+        mem_a[..256].fill(0xAA);
+        mem_b[..256].fill(0xBB);
+        mem_b[PAGE..PAGE + 256].fill(0xCC);
+        let (addr_a, addr_b) = (mem_a.as_ptr() as u64, mem_b.as_ptr() as u64);
+        let (res_a, res_b) = (addr_a as usize ^ 0x5500_0001, addr_b as usize ^ 0x5500_0002);
+        crate::shadow::register(res_a, addr_a, (2 * PAGE) as u64);
+        crate::shadow::register(res_b, addr_b, (2 * PAGE) as u64);
+        let shadow_a = crate::shadow::find(addr_a, (2 * PAGE) as u64).expect("shadow a");
+        let shadow_b = crate::shadow::find(addr_b, (2 * PAGE) as u64).expect("shadow b");
+
+        let list1 = host.new_list().unwrap();
+        shadow_a.refresh(&list1, addr_a, 256);
+        shadow_a.gpu_writes(&list1, addr_a + PAGE as u64, 256);
+        list1.close();
+        let mut batch = Batch::default();
+        list1.run_deferred(&mut batch);
+        // Pages apart from the write: still queued.
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &shadow_a));
+
+        let list2 = host.new_list().unwrap();
+        shadow_b.refresh(&list2, addr_b, 256);
+        shadow_a.gpu_writes(&list2, addr_a, 256);
+        shadow_b.refresh(&list2, addr_b + PAGE as u64, 256);
+        list2.close();
+        list2.run_deferred(&mut batch);
+        // The write met a's refresh, which was done first; b's two wait.
+        assert_eq!(read_host(&shadow_a.buffer, 0, 256), vec![0xAA; 256]);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &shadow_b));
+        assert_eq!(
+            batch.refreshes[0].1,
+            [(addr_b as usize, addr_b as usize + 256), (addr_b as usize + PAGE, addr_b as usize + PAGE + 256)]
+        );
+
+        // A write on b beside its refreshes leaves them queued too.
+        let list3 = host.new_list().unwrap();
+        shadow_b.gpu_writes(&list3, addr_b + PAGE as u64 + 512, 64);
+        list3.close();
+        list3.run_deferred(&mut batch);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert_eq!(batch.refreshes[0].1.len(), 2);
+
+        batch.flush();
+        assert!(batch.refreshes.is_empty());
+        assert_eq!(read_host(&shadow_b.buffer, 0, 256), vec![0xBB; 256]);
+        assert_eq!(read_host(&shadow_b.buffer, PAGE, 256), vec![0xCC; 256]);
+
+        let mut title = vec![0u8; PAGE];
+        assert_eq!(shadow_a.copy_back(addr_a as usize, 256, &mut title), 0);
+        assert_eq!(shadow_a.copy_back(addr_a as usize + PAGE, 256, &mut title), 0);
+        assert_eq!(shadow_b.copy_back(addr_b as usize + PAGE + 512, 64, &mut title), 0);
+        drop((shadow_a, shadow_b));
+        crate::shadow::unregister(res_a, addr_a);
+        crate::shadow::unregister(res_b, addr_b);
+        drop((mem_a, mem_b));
     }
 
     #[test]
