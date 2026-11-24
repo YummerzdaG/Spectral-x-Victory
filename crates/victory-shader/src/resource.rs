@@ -1396,7 +1396,8 @@ impl<'a> Tracer<'a> {
             {
                 known.push((when, taken == block));
             }
-            let arg = if lanes.bools.meet(known) {
+            let feasible = lanes.bools.meet(known);
+            let arg = if feasible {
                 let edge: Vec<Term> = words
                     .iter()
                     .map(|w| match phi_of(w) {
