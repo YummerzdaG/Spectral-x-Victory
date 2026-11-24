@@ -4452,7 +4452,6 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let constant = match addr {
             V::Const(_)
                 if matches!(soffset, Operand::Scalar { code: NULL, .. }) && extra.is_none() =>
@@ -4461,6 +4460,92 @@ impl<'a> Lower<'a> {
             }
             _ => None,
         };
+        // A bindless descriptor (from the resource heap, at an index the
+        // program computes) no used-resource entry names: on the console a
+        // constant buffer and a buffer view are the same descriptor, and the
+        // title puts either in such slots (GPU-based validation: buffer SRVs
+        // read as CBVs by CS_BatchCullMeshlets_Prev, CS_BatchCullPreSkinned-
+        // Meshlets, CS_PedStandardSkinning_0). The host's view kind is read
+        // from the runtime stride table (0 for constant buffers, a buffer
+        // view's element size otherwise): a raw load for buffer views, a
+        // constant buffer load for the rest.
+        if kind.is_none()
+            && size.is_none()
+            && let Some(slot) = self.bindless_slot(src)
+        {
+            let table = self.s.stride_table_handle();
+            let c = self.cur;
+            let four = self.s.m.i32(4);
+            let at = self.s.m.bin(c, Bin::Mul, slot, four);
+            let iu = self.s.m.undef(self.s.t.i32);
+            let mask = self.s.m.i8(1);
+            let align = self.s.m.i32(4);
+            let res = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[table, at, iu, mask, align],
+            );
+            let stride = self.s.m.extract(c, res, 0);
+            let stride = self.as_int(stride);
+            let zero = self.s.m.i32(0);
+            let view = self.s.m.cmp(c, pred::NE, stride, zero);
+            let constant_view = self.s.m.cmp(c, pred::EQ, stride, zero);
+            let at = self.begin_guarded(Some(view));
+            let h = self.handle(site, src, false, (11, 0))?;
+            let mut raw = Vec::new();
+            for k in 0..count {
+                let off = self.s.m.i32(4 * k);
+                let a = self.s.m.bin(self.cur, Bin::Add, addr, off);
+                let r = self.s.op(
+                    self.cur,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, iu, mask, align],
+                );
+                let x = self.s.m.extract(self.cur, r, 0);
+                raw.push((self.as_int(x), zero));
+            }
+            let raw = self.end_guarded(at, &raw);
+            let at = self.begin_guarded(Some(constant_view));
+            let h = self.handle(site, src, false, (13, 0x1_0000))?;
+            let mut cb = Vec::new();
+            let mut rows: HashMap<u32, V> = HashMap::new();
+            for k in 0..count {
+                let x = match constant {
+                    Some(base) => {
+                        let byte = base + 4 * k;
+                        let row = match rows.get(&(byte >> 4)) {
+                            Some(&r) => r,
+                            None => {
+                                let ri = self.s.m.i32(byte >> 4);
+                                let r = self.cbuffer_row(h, ri);
+                                rows.insert(byte >> 4, r);
+                                r
+                            }
+                        };
+                        self.s.m.extract(self.cur, row, (byte >> 2) & 3)
+                    }
+                    None => {
+                        let off = self.s.m.i32(4 * k);
+                        let a = self.s.m.bin(self.cur, Bin::Add, addr, off);
+                        self.cbuffer_dword(h, a)
+                    }
+                };
+                cb.push((x, zero));
+            }
+            let cb = self.end_guarded(at, &cb);
+            for k in 0..count as usize {
+                let x = self.s.m.select(self.cur, view, raw[k], cb[k]);
+                self.write(inst, Reg::S(code + k as u8), x, None);
+            }
+            return Ok(());
+        }
+        let h = self.handle(site, src, false, (13, 0x1_0000))?;
         let mut rows: HashMap<u32, V> = HashMap::new();
         for k in 0..count {
             let x = match constant {
@@ -5203,6 +5288,20 @@ impl<'a> Lower<'a> {
             }
             _ => Err("a descriptor outside the heaps"),
         }
+    }
+
+    /// The heap slot of a descriptor the program loads from the resource
+    /// heap itself (`ResourceDescriptorHeap[i]`), if `src` is one.
+    fn bindless_slot(&mut self, src: &Source) -> Option<V> {
+        let Source::Loaded { load, first } = *src else {
+            return None;
+        };
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?.root;
+        if root != RootType::ResourceHeap {
+            return None;
+        }
+        self.heap_index(load, first, false).ok()
     }
 
     /// Byte offset `index * stride + off` for a structured buffer whose
