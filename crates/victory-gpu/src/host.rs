@@ -689,10 +689,12 @@ impl Host {
                 }
             }
         }
-        for (shadow, address, len) in &back {
-            let (address, len) = (*address, *len);
-            let written = shadow.copy_back(address, len);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+        if !back.is_empty() {
+            let mut title = vec![0; crate::watch::PAGE];
+            for (shadow, address, len) in &back {
+                let written = shadow.copy_back(*address, *len, &mut title);
+                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+            }
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         for list in runs {
@@ -1802,6 +1804,8 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     compositor: Option<Compositor>,
+    #[cfg(feature = "diagnostics")]
+    probe_readback: Option<ID3D12Resource>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -1989,7 +1993,7 @@ impl Host {
                     .then(|| crate::capture::read_back(&self.device, list, texture))
                     .flatten();
                 #[cfg(feature = "diagnostics")]
-                let probe = crate::capture::probe(&self.device, list, texture);
+                let probe = crate::capture::probe(&self.device, list, texture, &mut p.probe_readback);
                 #[cfg(not(feature = "diagnostics"))]
                 let (capture, probe) = {
                     let _ = frame;
@@ -2112,7 +2116,7 @@ impl Host {
                     let capture = crate::capture::wanted(frame)
                         .then(|| crate::capture::read_back(&self.device, list, &back))
                         .flatten();
-                    let probe = crate::capture::probe(&self.device, list, &back);
+                    let probe = crate::capture::probe(&self.device, list, &back, &mut p.probe_readback);
                     list.ResourceBarrier(&[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2155,7 +2159,7 @@ impl Host {
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            return Some(probe.is_some_and(crate::capture::black));
             #[cfg(not(feature = "diagnostics"))]
             {
                 let _ = (capture, probe);
@@ -2205,6 +2209,8 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 compositor: None,
+                #[cfg(feature = "diagnostics")]
+                probe_readback: None,
             })
         }
     }
