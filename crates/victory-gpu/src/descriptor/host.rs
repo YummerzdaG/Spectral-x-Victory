@@ -33,6 +33,10 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// How many dynamic slots are free (changed under `next`'s lock): with
+    /// fewer than a table needs, the search is not made (a refused table
+    /// searched every dynamic slot, for each draw of a world frame).
+    free: std::sync::atomic::AtomicU32,
     /// Per-slot element byte stride (`u32`) for structured buffers whose
     /// stride shader analysis could not recover statically.
     strides: Option<StrideTable>,
@@ -141,6 +145,16 @@ const DYNAMIC: u32 = 1 << 18;
 /// (a capped heap, NVIDIA): the title's slots keep their room first.
 const MIN_DYNAMIC: u32 = 1 << 16;
 
+/// The dynamic slots of a view heap capped at [`PORTABLE_VIEWS`]: [`DYNAMIC`],
+/// or `VICTORY_DYNAMIC_SLOTS=<n>` (at least [`MIN_DYNAMIC`], at most half the
+/// heap) to try another split between the title's slots and the host's.
+fn capped_dynamic() -> u32 {
+    std::env::var("VICTORY_DYNAMIC_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(DYNAMIC, |n| n.clamp(MIN_DYNAMIC, PORTABLE_VIEWS / 2))
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -174,13 +188,24 @@ impl HostHeap {
         } else if let Ok(heap) = make(count + DYNAMIC) {
             (heap, count, DYNAMIC)
         } else {
+            let capped = capped_dynamic();
             match make(count + MIN_DYNAMIC) {
                 Ok(heap) => (heap, count, MIN_DYNAMIC),
                 Err(e) if count + MIN_DYNAMIC > PORTABLE_VIEWS => {
                     // shortcut: descriptors past the host's limit are left
-                    // out; a title that reaches them needs remapping.
-                    tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
-                    (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - MIN_DYNAMIC, MIN_DYNAMIC)
+                    // out; a title that reaches them needs remapping. The
+                    // dynamic slots come out of the title's top slots: the title
+                    // asks for 1,245,184 views, uses about 720,000 of them
+                    // (fxceless/victory-port, same title on an RTX 4070), and
+                    // 2^16 dynamic slots ran out every world frame (on the
+                    // RTX 5090, ~1,200 indirect mesh draws a frame dropped).
+                    tracing::warn!(
+                        error = %e,
+                        count,
+                        dynamic = capped,
+                        "host view heap capped at {PORTABLE_VIEWS}"
+                    );
+                    (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - capped, capped)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
@@ -230,6 +255,7 @@ impl HostHeap {
             made: Mutex::new(vec![0; count as usize]),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; dynamic as usize])),
+            free: std::sync::atomic::AtomicU32::new(dynamic),
             strides,
             bvh_as,
             bvh_arena: std::sync::atomic::AtomicBool::new(false),
@@ -330,6 +356,10 @@ impl HostHeap {
         if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
+        if self.free.load(std::sync::atomic::Ordering::Relaxed) < n {
+            Self::refused(n);
+            return None;
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
         let n = n as usize;
@@ -351,15 +381,18 @@ impl HostHeap {
             }
         }
         let Some(first) = found else {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::warn!(n, "no free dynamic descriptor slots: a table is not made")
-            });
+            Self::refused(n as u32);
             return None;
         };
         taken[first..first + n].fill(true);
+        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.count + first as u32)
+    }
+
+    fn refused(n: u32) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -380,7 +413,9 @@ impl HostHeap {
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
+            let freed = slots.iter().filter(|&&t| t).count() as u32;
             slots.fill(false);
+            self.free.fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -512,6 +547,17 @@ impl HostHeap {
                 );
             }
             return None;
+        }
+        // The highest title slot mirrored, logged in steps of 1/32 of the
+        // mirrored range: how much of it the title uses (the dynamic slots
+        // of a capped heap come out of the top).
+        static USED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if !self.sampler {
+            let step = (self.count / 32).max(1);
+            let before = USED.fetch_max(index, std::sync::atomic::Ordering::Relaxed);
+            if index > before && index / step > before / step {
+                tracing::info!(index, count = self.count, "highest title view slot used so far");
+            }
         }
         // SAFETY: the handle is a descriptor slot in title memory.
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
