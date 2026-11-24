@@ -9859,7 +9859,20 @@ impl<'a> Lower<'a> {
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
-        let limit = self.s.m.i32(super::loop_limit());
+        // Per stage unless `VICTORY_SHADER_LOOP_LIMIT` names one for all: a
+        // loop that never meets its exit (a count read from a buffer the
+        // host has not got yet, say) runs to the limit in every lane.
+        // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
+        // past 256 or a compute loop past 4,096 is cut short; one cap of 256
+        // cut genuine compute loops and was looser than pixels need.
+        // (Per-stage caps from fxceless/victory-port, GPL-3.)
+        let limit = match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        };
+        let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
             .expect("header")
