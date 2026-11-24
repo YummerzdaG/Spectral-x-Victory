@@ -169,9 +169,9 @@ fn place(list: &HostList, start: u64, len: u64, source: u64) {
     if len == 0 || len > MAX_STRUCTURE || len > u64::from(a.len) || start >> 40 != 0 {
         return;
     }
-    if !crate::texture::committed(source as *const u8, len as usize) {
-        return;
-    }
+    // The fill reads through the kernel at submission (unmapped pages read
+    // as zeros); asking VirtualQuery here would cost milliseconds a
+    // structure in the title's big pools.
     registry(|r| {
         let at = r.insert(start, len, a.len);
         r.version += 1;
@@ -194,14 +194,12 @@ fn place(list: &HostList, start: u64, len: u64, source: u64) {
 /// `XboxBvh4Header` fields of the structure at `va`: its title range
 /// (the parent table may come first), if the header is one.
 pub(crate) fn header_range(va: u64) -> Option<(u64, u64)> {
-    if va == 0 || va % 256 != 0 || !crate::texture::committed(va as *const u8, 64) {
+    let mut h = [0u8; 64];
+    if va == 0 || va % 256 != 0 || va >> 47 != 0 || !crate::host::read_into(va as *const u8, &mut h) {
         return None;
     }
-    // SAFETY: 64 committed bytes.
-    let (flags, nodes, parents) = unsafe {
-        let p = va as *const u32;
-        (p.read_unaligned(), p.add(1).read_unaligned(), p.add(14).read_unaligned() as i32)
-    };
+    let word = |k: usize| u32::from_le_bytes(h[4 * k..4 * k + 4].try_into().unwrap());
+    let (flags, nodes, parents) = (word(0), word(1), word(14) as i32);
     // XDXR version 6 (the title's), and a size.
     if flags & 0xFF != 6 || nodes == 0 {
         return None;

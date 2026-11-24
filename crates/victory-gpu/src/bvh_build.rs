@@ -132,14 +132,23 @@ fn failed(c: C, what: impl FnOnce() -> String) {
     }
 }
 
-/// `len` bytes of title memory at `at`, if committed.
-fn title(at: u64, len: usize) -> Option<&'static [u8]> {
-    if at == 0 || at >> 47 != 0 || !crate::texture::committed(at as *const u8, len) {
+/// A copy of `len` bytes of title memory at `at`, if all of it is mapped.
+/// Read through the kernel, as submission copies are: `VirtualQuery` costs
+/// milliseconds a call in the title's big pools (host.rs `copy_mapped`),
+/// and the builder reads thousands of small ranges a frame.
+fn title(at: u64, len: usize) -> Option<Vec<u8>> {
+    if at == 0 || at >> 47 != 0 || len > 1 << 30 {
         return None;
     }
-    // SAFETY: committed title memory; title code may write it meanwhile, as
-    // with every submission-time copy.
-    Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) })
+    let mut b = vec![0u8; len];
+    crate::host::read_into(at as *const u8, &mut b).then_some(b)
+}
+
+/// Writes `b` over title memory at `at` (pages that are not mapped are
+/// left alone).
+fn store(at: u64, b: &[u8]) {
+    crate::watch::writing(at as usize, b.len());
+    crate::host::write_mapped(at as *mut u8, b.as_ptr(), b.len());
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -199,16 +208,16 @@ fn geometries(n: u32, layout: u32, at: u64) -> Option<Vec<Geometry>> {
     }
     let ptrs = title(at, 8 * n)?;
     (0..n)
-        .map(|g| title(u64_at(ptrs, 8 * g), 56).map(Geometry::read))
+        .map(|g| title(u64_at(&ptrs, 8 * g), 56).map(|b| Geometry::read(&b)))
         .collect()
 }
 
 /// A geometry's triangles and vertices in title memory.
 struct TitleMesh {
     tris: Option<Vec<[u32; 3]>>,
-    index16: Option<&'static [u8]>,
-    index32: Option<&'static [u8]>,
-    vertices: &'static [u8],
+    index16: Option<Vec<u8>>,
+    index32: Option<Vec<u8>>,
+    vertices: Vec<u8>,
     stride: usize,
     count: u32,
     format: u32,
@@ -241,10 +250,10 @@ impl TitleMesh {
             return Err(format!("stride {stride} for vertex format {}", g.vertex_format));
         }
         let vlen = if g.vertex_count == 0 { 0 } else { stride * (g.vertex_count as usize - 1) + need };
-        let vertices = if vlen == 0 { &[][..] } else { title(g.vertices, vlen).ok_or("vertices not mapped")? };
+        let vertices = if vlen == 0 { Vec::new() } else { title(g.vertices, vlen).ok_or("vertices not mapped")? };
         let mut prefix = [0u8; VERTEX_PREFIX];
         if g.vertex_format == PACKED_VERTICES {
-            prefix.copy_from_slice(title(g.vertices - VERTEX_PREFIX as u64, VERTEX_PREFIX).ok_or("prefix not mapped")?);
+            prefix.copy_from_slice(&title(g.vertices - VERTEX_PREFIX as u64, VERTEX_PREFIX).ok_or("prefix not mapped")?);
         }
         let tris = g.triangles() as usize;
         let (mut out, mut index16, mut index32) = (None, None, None);
@@ -253,19 +262,15 @@ impl TitleMesh {
             R16_UINT => index16 = Some(title(g.indices, 6 * tris).ok_or("indices not mapped")?),
             R32_UINT => index32 = Some(title(g.indices, 12 * tris).ok_or("indices not mapped")?),
             PACKED_INDICES => {
+                // The header, then the group records and triangle words,
+                // which say how far the pool reaches.
                 let head = title(g.indices, 12).ok_or("indices not mapped")?;
-                let groups = (u32_at(head, 0) & 0x1_FFFF) as usize;
-                let words = 12 + 16 * groups + 4 * u32_at(head, 4) as usize;
-                let records = title(g.indices, 12 + 16 * groups).ok_or("indices not mapped")?;
-                let top = (0..groups)
-                    .map(|k| ((u32_at(records, 12 + 16 * k) << 2) & 0x1_0000 | u32_at(records, 16 + 16 * k) & 0xFFFF) as usize)
-                    .max()
-                    .unwrap_or(0);
-                let len = words + 2 * (top + 128);
-                let b = title(g.indices, len)
-                    .or_else(|| title(g.indices, words))
-                    .ok_or("indices not mapped")?;
-                out = Some(packed_triangles(b, flip).map_err(String::from)?);
+                let groups = (u32_at(&head, 0) & 0x1_FFFF) as usize;
+                let words = 12 + 16 * groups + 4 * u32_at(&head, 4) as usize;
+                let front = title(g.indices, words).ok_or("indices not mapped")?;
+                let len = victory_formats::geometry::packed_len(&front).map_err(String::from)?;
+                let b = title(g.indices, len).ok_or("indices not mapped")?;
+                out = Some(packed_triangles(&b, flip).map_err(String::from)?);
             }
             f => return Err(format!("index format {f}")),
         }
@@ -273,7 +278,7 @@ impl TitleMesh {
             None
         } else {
             let m = title(g.transform, 48).ok_or("transform not mapped")?;
-            Some(std::array::from_fn(|k| f32::from_bits(u32_at(m, 4 * k))))
+            Some(std::array::from_fn(|k| f32::from_bits(u32_at(&m, 4 * k))))
         };
         Ok(TitleMesh {
             tris: out,
@@ -299,12 +304,12 @@ impl Mesh for TitleMesh {
         if let Some(t) = &self.tris {
             return t.get(p).copied();
         }
-        if let Some(b) = self.index16 {
+        if let Some(b) = &self.index16 {
             let at = 6 * p;
             let i = |k: usize| u32::from(u16::from_le_bytes([b[at + 2 * k], b[at + 2 * k + 1]]));
             return (at + 6 <= b.len()).then(|| [i(0), i(1), i(2)]);
         }
-        if let Some(b) = self.index32 {
+        if let Some(b) = &self.index32 {
             let at = 12 * p;
             return (at + 12 <= b.len()).then(|| [u32_at(b, at), u32_at(b, at + 4), u32_at(b, at + 8)]);
         }
@@ -316,7 +321,7 @@ impl Mesh for TitleMesh {
             return None;
         }
         let at = self.stride * index as usize;
-        let b = self.vertices;
+        let b = &self.vertices;
         let f = |k: usize| f32::from_bits(u32_at(b, at + 4 * k));
         let h = |k: usize| u16::from_le_bytes([b[at + 2 * k], b[at + 2 * k + 1]]);
         let v = match self.format {
@@ -369,7 +374,7 @@ fn instances(n: u32, layout: u32, at: u64) -> Option<Vec<(Instance, Option<BlasI
     } else {
         let ptrs = title(at, 8 * n)?;
         (0..n)
-            .map(|k| title(u64_at(ptrs, 8 * k), 64).map(Instance::read))
+            .map(|k| title(u64_at(&ptrs, 8 * k), 64).map(|b| Instance::read(&b)))
             .collect::<Option<_>>()?
     };
     let mut without = 0;
@@ -379,7 +384,7 @@ fn instances(n: u32, layout: u32, at: u64) -> Option<Vec<(Instance, Option<BlasI
             let info = (i.blas % 256 == 0)
                 .then(|| title(i.blas, 64))
                 .flatten()
-                .and_then(Header::read)
+                .and_then(|b| Header::read(&b))
                 .and_then(|h| BlasInfo::of(&h));
             without += u64::from(info.is_none() && i.blas != 0);
             (i, info)
@@ -417,9 +422,8 @@ fn at_submission(
         let Some(out) = made.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
         };
-        if out.len() <= len && crate::texture::committed(dest as *const u8, out.len()) {
-            // SAFETY: committed title memory the title gave the structure.
-            unsafe { std::ptr::copy_nonoverlapping(out.as_ptr(), dest as *mut u8, out.len()) };
+        if out.len() <= len {
+            store(dest, &out);
         }
     });
     crate::bvh_window::place_range(list, window.0, window.1);
@@ -432,7 +436,7 @@ fn postbuild(list: &Arc<HostList>, n: u32, at: u64, size: u64) {
         return;
     };
     for k in 0..n as usize {
-        let (dst, kind) = (u64_at(descs, 16 * k), u32_at(descs, 16 * k + 8));
+        let (dst, kind) = (u64_at(&descs, 16 * k), u32_at(&descs, 16 * k + 8));
         // Compacted and current size: 8 bytes; serialization: size, then
         // the bottom levels a top level names (none counted).
         let words: &[u64] = match kind {
@@ -443,10 +447,8 @@ fn postbuild(list: &Arc<HostList>, n: u32, at: u64, size: u64) {
         let words = words.to_vec();
         let len = 8 * words.len();
         list.defer(dst as usize, len, move || {
-            if crate::texture::committed(dst as *const u8, len) {
-                // SAFETY: committed title memory the title named.
-                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), dst as *mut u8, len) };
-            }
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            store(dst, &bytes);
         });
     }
 }
@@ -553,7 +555,7 @@ pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
     let b = unsafe { std::slice::from_raw_parts(d, 0x30) };
     let (dest, n, layout, descs, source) = (u64_at(b, 0), u32_at(b, 16), u32_at(b, 20), u64_at(b, 24), u64_at(b, 0x20));
     let source = if source == 0 { dest } else { source };
-    let Some(h) = title(source, 64).and_then(Header::read) else {
+    let Some(h) = title(source, 64).and_then(|b| Header::read(&b)) else {
         failed(C::Failed, || format!("rehydration at {dest:#x}: no header at {source:#x}"));
         return false;
     };
@@ -572,7 +574,7 @@ pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
         .unwrap_or((dest, total as u64));
     at_submission(&hl, dest, total, window, move || {
         let src = title(source, total)?;
-        if Header::read(src)?.flags & xdxr::FLAG_DEHYDRATED == 0 {
+        if Header::read(&src)?.flags & xdxr::FLAG_DEHYDRATED == 0 {
             // Done already (a list submitted again).
             return None;
         }
@@ -585,7 +587,7 @@ pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
             }
         };
         let refs: Vec<&dyn Mesh> = meshes.iter().map(|m| m as &dyn Mesh).collect();
-        match xdxr::rehydrate(src, &refs) {
+        match xdxr::rehydrate(&src, &refs) {
             Ok(out) => {
                 built(C::Rehydrated);
                 check(2, &out);
@@ -609,14 +611,13 @@ pub fn copy(list: *mut u8, dst: u64, src: u64) -> bool {
     let Some(hl) = crate::list::host_list(list as crate::object::This) else {
         return false;
     };
-    let Some(h) = title(src, 64).and_then(Header::read) else {
+    let Some(h) = title(src, 64).and_then(|b| Header::read(&b)) else {
         return false;
     };
     let len = h.total_bytes();
     hl.defer(dst as usize, len, move || {
-        if let (Some(from), true) = (title(src, len), crate::texture::committed(dst as *const u8, len)) {
-            // SAFETY: committed title memory on both sides.
-            unsafe { std::ptr::copy(from.as_ptr(), dst as *mut u8, len) };
+        if let Some(from) = title(src, len) {
+            store(dst, &from);
         }
     });
     built(C::Copied);
