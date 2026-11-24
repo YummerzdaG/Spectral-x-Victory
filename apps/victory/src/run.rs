@@ -24,7 +24,7 @@ pub fn run(
         .map_err(anyhow::Error::msg)?;
     // Before anything builds the import table: the FidelityFX shim is one of
     // its modules only when wanted.
-    graphics_settings(&cfg.graphics);
+    graphics_settings(&cfg.graphics, cfg.cache_subdir("ngx")?);
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -356,7 +356,7 @@ mod tests {
 
 /// Hands the `[graphics]` settings to the GPU and HLE sides.
 #[cfg(windows)]
-fn graphics_settings(g: &victory_core::GraphicsConfig) {
+fn graphics_settings(g: &victory_core::GraphicsConfig, ngx_data: std::path::PathBuf) {
     use victory_core::{DisplayMode, Hdr, Upscaler};
     use victory_hle::settings;
     if let Some(size) = g.output {
@@ -378,19 +378,23 @@ fn graphics_settings(g: &victory_core::GraphicsConfig) {
         Upscaler::Native => Some(1.0),
         _ => g.render_scale,
     };
-    if g.upscaler == Upscaler::Dlss {
-        // shortcut: stage 2 (DESIGN_pc_settings.md); the title's FSR runs.
-        println!("upscaler       DLSS is not built yet: the title's FidelityFX upscaler runs");
+    let dlss = g.upscaler == Upscaler::Dlss;
+    if dlss {
+        victory_hle::modules::ffx::use_dlss(g.dlss_dll.clone(), ngx_data);
+        match &g.dlss_dll {
+            Some(dll) => println!("upscaler       DLSS ({}) in place of the title's FidelityFX", dll.display()),
+            None => println!("upscaler       DLSS in place of the title's FidelityFX (no dlss_dll: NGX's own copy)"),
+        }
     }
     if g.hdr == Hdr::Auto {
         // shortcut: needs upstream #212 (host HDR luminance + colour space).
         println!("hdr            not built yet: the title renders SDR");
     }
-    if trace || scale.is_some() {
+    if trace || scale.is_some() || dlss {
         victory_hle::modules::ffx::install(trace, scale);
         match scale {
             Some(s) => println!("render scale   {:.0}% of the output (title's upscaler query)", s * 100.0),
-            None => println!("render scale   title's choice (FidelityFX traced)"),
+            None => println!("render scale   title's choice"),
         }
     }
 }
