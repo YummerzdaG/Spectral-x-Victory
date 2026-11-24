@@ -41,3 +41,12 @@ test_titles = []
 # MouseLeft = "RT"
 # [controls.vehicle]
 # W = "RT"
+
+# [graphics]
+# Override the title's frame-rate limit in FPS (0 = uncapped).
+# Precedence: --fps > VICTORY_FPS_LIMIT > this setting > title default.
+# fps_limit = 0
+#
+# Allow DXGI flip-model tearing when supported (default: true).
+# env: VICTORY_ALLOW_TEARING
+# allow_tearing = true
