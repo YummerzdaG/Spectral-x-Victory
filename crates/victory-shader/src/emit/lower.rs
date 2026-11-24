@@ -400,6 +400,15 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
         .collect()
 }
 
+/// Samples whose level the console takes from derivatives across each
+/// quad of lanes.
+fn implicit_derivatives(name: &str) -> bool {
+    matches!(
+        name,
+        "image_sample" | "image_sample_cl" | "image_sample_b" | "image_sample_b_cl"
+    )
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -433,8 +442,10 @@ impl<'a> Lower<'a> {
             // within one wave, where the console compiler leaves out barriers.
             // Swizzles and DPP read lanes of the same 32 (rows of 16, groups
             // of 8, 32 or 4): the rest may read the other half of a wave64.
+            // So do samples taking their level from each quad of lanes.
             let in_half = |i: &Inst| {
                 i.name().starts_with("ds_swizzle")
+                    || implicit_derivatives(i.name())
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
             };
             let whole = |i: &Inst| {
@@ -2301,6 +2312,41 @@ impl<'a> Lower<'a> {
         let h = self.s.m.bin(c, Bin::And, h, one);
         let low = self.s.m.cmp(c, pred::EQ, h, z);
         self.s.m.select(c, low, x0, x1)
+    }
+
+    /// Coarse derivatives of `coords` across this lane's console quad (lane
+    /// 1 minus lane 0 across, lane 2 minus lane 0 down), as DXIL gradients:
+    /// x for up to three coordinates, then y; each times `scale` if given.
+    fn quad_gradients(&mut self, coords: &[V], scale: Option<V>) -> Vec<V> {
+        let c = self.cur;
+        let lane = self.lane_index();
+        let not3 = self.s.m.i32(!3);
+        let base = self.s.m.bin(c, Bin::And, lane, not3);
+        let across: Vec<V> = (1..3u32)
+            .map(|k| {
+                let k = self.s.m.i32(k);
+                self.s.m.bin(c, Bin::Or, base, k)
+            })
+            .collect();
+        let fu = self.s.m.undef(self.s.t.f32);
+        let mut g = vec![fu; 6];
+        for (k, &x) in coords.iter().enumerate().take(3) {
+            let xi = self.as_int(x);
+            let at = |l: &mut Self, lane: V| {
+                let r = l.read_lane(xi, lane);
+                l.as_float(r)
+            };
+            let origin = at(self, base);
+            for (d, &other) in across.iter().enumerate() {
+                let there = at(self, other);
+                let mut diff = self.s.m.bin(c, Bin::Sub, there, origin);
+                if let Some(s) = scale {
+                    diff = self.s.m.bin(c, Bin::Mul, diff, s);
+                }
+                g[3 * d + k] = diff;
+            }
+        }
+        g
     }
 
     fn read_lane(&mut self, x: V, lane: V) -> V {
@@ -6404,6 +6450,34 @@ impl<'a> Lower<'a> {
                 fu
             };
             match op {
+                60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() => {
+                    // In compute the console takes the level from each quad
+                    // of lanes too; DXIL 1.6 has no implicit derivatives
+                    // there (and SM 6.6's compute quads follow the thread
+                    // ids, not the console's lanes), so the quad's
+                    // differences become explicit gradients. A bias scales
+                    // them by 2^bias: the same level.
+                    self.cross_lane(true)?;
+                    let scale = if op == 61 {
+                        let bias = addr_dword(self, usize::from(offset_word))?;
+                        let bias = self.as_float(bias);
+                        Some(self.unary(21, bias))
+                    } else {
+                        None
+                    };
+                    let g = self.quad_gradients(&cs[..spatial], scale);
+                    args.extend(&os);
+                    args.extend(g);
+                    args.push(clamp_val);
+                    self.s.op(
+                        c,
+                        "sampleGrad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        63,
+                        &args,
+                    )
+                }
                 60 => {
                     args.extend(&os);
                     args.push(clamp_val);
