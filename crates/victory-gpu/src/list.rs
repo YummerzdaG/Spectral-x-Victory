@@ -1851,6 +1851,9 @@ fn record_wait(
         if comparison == 8 {
             return; // ALWAYS is independent of memory at execution time.
         }
+        if !crate::fence::memory_waits() {
+            return;
+        }
         if address == 0 || !address.is_multiple_of(operand.bytes() as u64) {
             tracing::warn!(address, "invalid GPU wait address");
             return;
