@@ -7761,6 +7761,8 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
+            console_cf: false,
+            target: super::super::Target::ANY,
             native: &native,
             p: &p,
             st: &st,
@@ -7837,6 +7839,8 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
+            console_cf: false,
+            target: super::super::Target::ANY,
             native: &native,
             p: &p,
             st: &st,
@@ -7919,6 +7923,8 @@ mod tests {
             let io = io::raise(&p, &native).unwrap();
             let st = structure::structure(&p).unwrap();
             lower(&Parts {
+                console_cf: false,
+                target: super::super::Target::ANY,
                 native: &native,
                 p: &p,
                 st: &st,
@@ -8015,6 +8021,8 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
         let lowered = lower(&Parts {
+            console_cf: false,
+            target: super::super::Target::ANY,
             native: &native,
             p: &p,
             st: &st,
