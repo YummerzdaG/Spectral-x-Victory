@@ -989,11 +989,6 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
     check("s_ashr_i64", &ashr, &[([0; 4], u32::MAX)]);
 }
 
-/// VOP2 `op vdst, src0, vsrc1` (`src0`: 0..105 = SGPR, 256..511 = VGPR).
-const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
-    (op as u32 & 0x3F) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
-}
-
 /// VOP3P `op vdst, src0, src1, src2` with its packed modifiers: `op_sel` and
 /// `op_sel_hi` pick each source's half for the low and high lanes of the
 /// operation (bit k for source k), `neg_lo`/`neg_hi` negate them.
