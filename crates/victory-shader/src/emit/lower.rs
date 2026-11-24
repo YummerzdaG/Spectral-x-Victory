@@ -3817,6 +3817,18 @@ impl<'a> Lower<'a> {
     /// stride was not recovered statically, reading `stride` from the host's
     /// runtime stride table (`t0`, [`super::STRIDE_SPACE`]).
     fn runtime_stride_offset(&mut self, src: &Source, index: V, off: V) -> Result<V, Why> {
+        // A V# built in the code carries its stride in dword 1 bits 16-29,
+        // which the trace kept as `bits`: no table lookup needed.
+        if let Source::Built { bits, .. } = *src {
+            let stride = (bits >> 16) & 0x3FFF;
+            if stride == 0 {
+                return Err("a structured buffer of unknown stride");
+            }
+            let c = self.cur;
+            let stride = self.s.m.i32(stride);
+            let elem_off = self.s.m.bin(c, Bin::Mul, index, stride);
+            return Ok(self.s.m.bin(c, Bin::Add, elem_off, off));
+        }
         let slot = self
             .heap_slot(src, false)
             .map_err(|_| "a structured buffer of unknown stride")?;

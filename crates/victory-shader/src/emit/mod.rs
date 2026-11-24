@@ -391,6 +391,37 @@ pub fn emit(
                 }
             }
         }
+        // A lane-mask pattern the per-lane form cannot hold (a join, select,
+        // branch or read of a mask built from scalars or constants) is the
+        // console's own model: the console flow runs every lane through every
+        // path with its mask, as the hardware does, and takes such masks.
+        // Slower than the per-lane form, so only where that one fails.
+        // (Compute programs: the console flow sets their wave size.)
+        Err(ShaderError::Unsupported { what, offset })
+            if what.contains("mask")
+                && !parts.console_cf
+                && matches!(native.io, crate::native::StageIo::Cs(_)) =>
+        {
+            let first = ShaderError::Unsupported { what, offset };
+            match structure::structure_console(p) {
+                Ok(console) => {
+                    parts.st = &console;
+                    parts.console_cf = true;
+                    lower::lower(&parts).map_err(|e| {
+                        if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                            eprintln!("console flow retry: {e}");
+                        }
+                        first
+                    })?
+                }
+                Err(e) => {
+                    if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                        eprintln!("console structure: {e}");
+                    }
+                    return Err(first);
+                }
+            }
+        }
         l => l?,
     };
     Ok(HostShader {
