@@ -142,6 +142,7 @@ fn lower_compute(native: &NativeProgram) -> HostShader {
         mesh_stride: 0,
         target: super::Target::ANY,
         console_cf: false,
+        per_lane_only: false,
     })
     .expect("lower");
 
