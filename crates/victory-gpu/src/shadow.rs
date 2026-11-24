@@ -131,6 +131,15 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// A shadow over a mapped host buffer `data` of `len` bytes, standing
+    /// for title memory at the same address (tests of passes that take one).
+    #[cfg(test)]
+    pub(crate) fn test(buffer: ID3D12Resource, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Arc::new(Shadow::new(buffer, data, gpu, data as u64, len))
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         Shadow {
