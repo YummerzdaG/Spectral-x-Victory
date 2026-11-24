@@ -272,7 +272,8 @@ pub fn translate_linked(
         return Ok(None);
     };
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
-        c.part(fourcc).map_or(Ok(Vec::new()), |part| signature(part.data))
+        c.part(fourcc)
+            .map_or(Ok(Vec::new()), |part| signature(part.data))
     };
     let outputs = sig(FourCC::OSG1)?;
     let mut prims = sig(FourCC::PSG1)?;
@@ -343,7 +344,11 @@ fn link_elements(
     reads: &[(String, u32, u8)],
 ) -> (Vec<container::SigElement>, Vec<u8>) {
     let cols = |e: &container::SigElement| {
-        if e.kind == 0 { linked_cols(e, reads) } else { e.cols }
+        if e.kind == 0 {
+            linked_cols(e, reads)
+        } else {
+            e.cols
+        }
     };
     let (mut kept, dropped): (Vec<_>, Vec<_>) = elements.into_iter().partition(|e| cols(e) > 0);
     let mut n: Vec<u8> = kept.iter().map(cols).collect();
