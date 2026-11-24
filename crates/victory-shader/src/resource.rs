@@ -128,6 +128,9 @@ pub struct Resources {
     /// dword within the parameter.
     pub params: Vec<(Value, usize, u32)>,
     pub waterfall: Waterfall,
+    /// Some address is a pointer into the code's constant tables chosen by a
+    /// phi (or a first-lane read): the emitter then lowers `s_getpc_b64`.
+    pub code_pointers: bool,
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -275,6 +278,7 @@ pub fn track(
     }
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
+    out.code_pointers = t.code_pointers.get();
     if t.lanes.is_none() {
         return Ok(out);
     }
@@ -336,6 +340,8 @@ struct Tracer<'a> {
     lanes: Option<&'a Structured>,
     /// Reverse-postorder index per block.
     rpo: Vec<usize>,
+    /// See [`Resources::code_pointers`].
+    code_pointers: std::cell::Cell<bool>,
 }
 
 /// What lanes are known to satisfy: each [`Bool`] where its flag is set,
@@ -398,6 +404,7 @@ impl<'a> Tracer<'a> {
             sums: std::cell::RefCell::new(Vec::new()),
             lanes,
             rpo,
+            code_pointers: std::cell::Cell::new(false),
         };
         t.origin = t.propagate_copies(n)?;
         Ok(t)
@@ -590,6 +597,65 @@ impl<'a> Tracer<'a> {
         sum
     }
 
+    /// Whether `v` is a pointer into the code's constant tables: a sum on
+    /// an `s_getpc_b64`, a phi of such pointers, or the first lane of one.
+    fn code_pointer(&self, v: Value, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        if self.sum(Term::Value(v)).base.is_some_and(|b| self.getpc(b).is_some()) {
+            return true;
+        }
+        if let Some((b, i)) = self.phis[v.0 as usize] {
+            return self.p.blocks[b].phis[i].args.iter().all(|&a| {
+                matches!(self.origin(a), Term::Value(x) if self.code_pointer(x, depth + 1))
+            });
+        }
+        self.first_lane_of(v)
+            .is_some_and(|x| self.code_pointer(x, depth + 1))
+    }
+
+    /// The high dword of such a pointer: an `s_getpc_b64`'s, plus carries,
+    /// through phis and first-lane reads.
+    fn code_pointer_high(&self, v: Value, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let Some(inst) = self.def(v) else {
+            return self.phis[v.0 as usize].is_some_and(|(b, i)| {
+                self.p.blocks[b].phis[i].args.iter().all(|&a| {
+                    matches!(self.origin(a), Term::Value(x) if self.code_pointer_high(x, depth + 1))
+                })
+            });
+        };
+        if inst.name() == "s_getpc_b64" {
+            return inst.writes.get(1).is_some_and(|w| w.1 == v);
+        }
+        if let Some(x) = self.first_lane_of(v) {
+            return self.code_pointer_high(x, depth + 1);
+        }
+        // A carry add: `s_addc_u32 hi, hi, 0` or `v_add_co_ci_u32 hi, _, s_hi, v_hi, carry`.
+        if !matches!(inst.name(), "s_addc_u32" | "v_add_co_ci_u32") {
+            return false;
+        }
+        inst.reads.iter().any(|&(r, x)| {
+            matches!(r, Reg::S(_) | Reg::V(_))
+                && matches!(self.origin(x), Term::Value(y) if y != v && self.code_pointer_high(y, depth + 1))
+        })
+    }
+
+    /// The value `v_readfirstlane_b32` writing `v` reads.
+    fn first_lane_of(&self, v: Value) -> Option<Value> {
+        let inst = self.def(v).filter(|i| i.name() == "v_readfirstlane_b32")?;
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        let Some(&Operand::Vector { reg, .. }) = f.src.first() else {
+            return None;
+        };
+        inst.read(Reg::V(reg))
+    }
+
     /// The `s_getpc_b64` writing `lo` as its low dword.
     fn getpc(&self, lo: Value) -> Option<&'a Inst> {
         let inst = self.def(lo)?;
@@ -698,6 +764,22 @@ impl<'a> Tracer<'a> {
         let s = self.sum(lo);
         if s.dynamic.is_some() && extra.dynamic.is_some() {
             return Err("an address with two computed terms");
+        }
+        // A phi (or a first-lane read) of pointers into the code's constant
+        // tables: the pointer itself is the code offset (the emitter lowers
+        // `s_getpc_b64` to the offset of the instruction after it).
+        if s.base.is_none()
+            && extra.dynamic.is_none()
+            && let Term::Value(v) = lo
+            && self.code_pointer(v, 0)
+            && matches!(hi, Term::Value(h) if self.code_pointer_high(h, 0))
+        {
+            self.code_pointers.set(true);
+            return Ok(Address {
+                param: CODE,
+                offset: extra.offset,
+                dynamic: Some(v),
+            });
         }
         let base = s.base.ok_or_else(|| self.why_no_base(s.dynamic))?;
         if let Some(pc) = self.getpc(base) {

@@ -319,6 +319,10 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// `s_getpc_b64` results by value: the code offset (low dword) or 0
+    /// (high), lowered only where read, so a constant table addressed through
+    /// a phi of such pointers is reached by its code offset.
+    pc_values: HashMap<Value, u32>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -846,6 +850,7 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            pc_values: HashMap::new(),
             counters: HashMap::new(),
             abort: None,
         }
@@ -1652,6 +1657,12 @@ impl<'a> Lower<'a> {
             self.read_phis.insert(v);
         }
         let is_mask = self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v);
+        if let Some(&pc) = self.pc_values.get(&v) {
+            let x = Val::I32(self.s.m.i32(pc));
+            self.vals.insert(v, x);
+            self.pc_values.remove(&v);
+            return Ok(x);
+        }
         match self.vals.get(&v) {
             Some(&Val::Missing(_)) | None if self.mask_ok && is_mask => {
                 return self.mask_dword(v).map(Val::I32);
@@ -3762,6 +3773,14 @@ impl<'a> Lower<'a> {
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
         if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
             return Err(LANE_MASK);
+        }
+        if name == "s_getpc_b64" && self.x.res.code_pointers {
+            // The address of the next instruction: a code offset here.
+            let next = inst.machine.offset as u32 + 4;
+            for (k, &(_, v)) in inst.writes.iter().enumerate() {
+                self.pc_values.insert(v, if k == 0 { next } else { 0 });
+            }
+            return Err("the program counter");
         }
         if matches!(
             name,
