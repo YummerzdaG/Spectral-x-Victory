@@ -7747,11 +7747,40 @@ impl<'a> Lower<'a> {
                 // also takes masks that are constants or built from scalars.
                 let arg = &phi.args[n];
                 let others = self.console_cf.then(|| self.x.st.others.get(arg)).flatten();
-                let m =
-                    *self.x.st.masks.get(arg).or(others).ok_or_else(|| {
-                        unsupported(offset, "a lane-mask join of an untracked mask")
-                    })?;
-                let x = self.boolean(m, qb).map_err(|w| unsupported(offset, w))?;
+                let x = match self.x.st.masks.get(arg).or(others) {
+                    Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                    // A value the structure did not follow as a mask (the
+                    // compiler reuses a saved-EXEC pair as scalar scratch in a
+                    // loop, so data comes back by the back edge): a mask
+                    // register is a number whose bit n is lane n's, so the
+                    // lane takes its own bit, as the hardware would. Not in
+                    // halves, where the host lane is not the console's.
+                    None if !self.split || self.console_cf => {
+                        let untracked = || unsupported(offset, "a lane-mask join of an untracked mask");
+                        let Some(&Val::I32(lo)) = self.vals.get(arg) else {
+                            if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                                eprintln!("join at {offset:#x}: value {}", match self.vals.get(arg) { Some(Val::Missing(w)) => w, Some(Val::Bit(_)) => "a bit", None => "none", _ => "?" });
+                            }
+                            return Err(untracked());
+                        };
+                        let hi = match self.pair_high(*arg) {
+                            Some(h) => match self.vals.get(&h) {
+                                Some(&Val::I32(x)) => Some(x),
+                                _ => return Err(untracked()),
+                            },
+                            None if self.x.native.wave64 => return Err(untracked()),
+                            None => None,
+                        };
+                        self.s.flags |= flags::WAVE_OPS;
+                        self.lane_bit(qb, lo, hi)
+                    }
+                    None => {
+                        if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                            eprintln!("join at {offset:#x}: split {} console_cf {} val {:?}", self.split, self.console_cf, self.vals.get(arg).map(|v| matches!(v, Val::I32(_))));
+                        }
+                        return Err(unsupported(offset, "a lane-mask join of an untracked mask"));
+                    }
+                };
                 incoming.push((x, qb));
             }
             self.s.m.set_phi(v, incoming);
