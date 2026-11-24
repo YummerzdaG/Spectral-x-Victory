@@ -474,6 +474,31 @@ impl Structured {
     }
 }
 
+thread_local! {
+    /// Set during [`with_spill_phis`] only.
+    static SPILL_PHIS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`structure_spills`] following a spill slot through phis
+/// whose arguments hold the same scalar in the lane read (a slot written on
+/// one side of a branch, or in a loop). A last retry only, so programs that
+/// lower without it keep their form.
+pub(crate) fn with_spill_phis<T>(f: impl FnOnce() -> T) -> T {
+    SPILL_PHIS.with(|j| j.set(true));
+    let r = f();
+    SPILL_PHIS.with(|j| j.set(false));
+    r
+}
+
+/// A spill slot's lane, given as a constant.
+fn spill_lane(op: Option<&Operand>) -> Option<u32> {
+    match op? {
+        &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+        &Operand::Literal(x) => Some(x),
+        _ => None,
+    }
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     run(Lanes::new(program, false)?)
@@ -907,14 +932,10 @@ impl<'a> Lanes<'a> {
     /// The scalar `v` copies when it is `v_readlane_b32` of a constant lane
     /// that a chain of `v_writelane_b32` filled (the compiler's SGPR spill
     /// slots): the scalar written to that lane, the writes to other lanes
-    /// skipped. `v` itself when it is no such read; `None` when the chain
+    /// skipped (and with [`with_spill_phis`], through phis whose arguments
+    /// agree). `v` itself when it is no such read; `None` when the chain
     /// ends elsewhere (a phi, another write to the register).
     fn spilled(&self, v: Value) -> Option<Value> {
-        let lane = |op: Option<&Operand>| match op? {
-            &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
-            &Operand::Literal(x) => Some(x),
-            _ => None,
-        };
         let def = |v: Value| {
             let &(b, i) = self.defs.get(&v)?;
             Some(&self.p.blocks[b].insts[i])
@@ -925,29 +946,66 @@ impl<'a> Lanes<'a> {
         let Fields::Valu(f) = &read.fields else {
             return Some(v);
         };
-        let (Some(&Operand::Vector { reg, .. }), Some(want)) = (f.src.first(), lane(f.src.get(1))) else {
+        let (Some(&Operand::Vector { reg, .. }), Some(want)) = (f.src.first(), spill_lane(f.src.get(1))) else {
             return Some(v);
         };
-        let mut slot = read.read(crate::ir::Reg::V(reg))?;
-        // Bounded: a spill slot's chain is the writes since the register was
-        // last written whole.
+        let slot = read.read(crate::ir::Reg::V(reg))?;
+        self.slot_lane(slot, want, &mut Vec::new()).ok().flatten()
+    }
+
+    /// The scalar lane `lane` of spill-slot VGPR value `v` holds:
+    /// `Ok(None)` for a phi in `seen` (being resolved), `Err` when the
+    /// lane holds no spilled scalar.
+    fn slot_lane(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Value>, ()> {
+        if let Some(&(b, i)) = self.phis.get(&v) {
+            if !SPILL_PHIS.with(std::cell::Cell::get) {
+                return Err(());
+            }
+            if seen.contains(&v) {
+                return Ok(None);
+            }
+            // Bounded: a spill slot's chain is the writes since the register
+            // was last written whole.
+            if seen.len() >= 256 {
+                return Err(());
+            }
+            seen.push(v);
+            let mut found = None;
+            for &a in &self.p.blocks[b].phis[i].args {
+                if let Some(m) = self.slot_lane(a, lane, seen)? {
+                    if found.is_some_and(|f| f != m) {
+                        return Err(());
+                    }
+                    found = Some(m);
+                }
+            }
+            return Ok(found);
+        }
+        let mut slot = v;
         for _ in 0..256 {
-            let write = def(slot).filter(|i| i.name() == "v_writelane_b32")?;
+            if self.phis.contains_key(&slot) {
+                return self.slot_lane(slot, lane, seen);
+            }
+            let &(b, i) = self.defs.get(&slot).ok_or(())?;
+            let write = &self.p.blocks[b].insts[i];
+            if write.name() != "v_writelane_b32" {
+                return Err(());
+            }
             let Fields::Valu(w) = &write.fields else {
-                return None;
+                return Err(());
             };
             let Some(&Operand::Vector { reg: to, .. }) = w.dst.as_ref() else {
-                return None;
+                return Err(());
             };
-            if lane(w.src.get(1))? == want {
+            if spill_lane(w.src.get(1)).ok_or(())? == lane {
                 let Some(&Operand::Scalar { code, .. }) = w.src.first() else {
-                    return None;
+                    return Err(());
                 };
-                return write.read(crate::ir::Reg::S(code));
+                return write.read(crate::ir::Reg::S(code)).map(Some).ok_or(());
             }
-            slot = write.read(crate::ir::Reg::V(to))?;
+            slot = write.read(crate::ir::Reg::V(to)).ok_or(())?;
         }
-        None
+        Err(())
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in

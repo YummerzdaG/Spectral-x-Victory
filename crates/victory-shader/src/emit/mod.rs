@@ -92,6 +92,8 @@ pub use lower::with_mesh_pos_guard;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
+mod spill_slot_tests;
+#[cfg(all(test, windows))]
 mod split_tests;
 #[cfg(windows)]
 pub mod validator;
@@ -626,10 +628,32 @@ fn emit_linked(
     // A loop latch's unrecorded EXEC join (the title's culling producers): a
     // last retry where everything else failed on a mask, so programs that
     // lower without it keep their form.
-    let l = match attempt() {
+    let joined = || match attempt() {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
-            lower::with_exec_joins(attempt).map_err(|_| first)?
+            lower::with_exec_joins(attempt).map_err(|_| first)
         }
+        l => l,
+    };
+    // SGPR spill slots (`v_writelane_b32` / `v_readlane_b32` of constant
+    // lanes) followed everywhere: through phis in the structure, and as the
+    // spilled scalars where the host's lanes are not the console's. The
+    // last retry of a program that spills, so programs that lower without
+    // it keep their form; the first attempt's reason otherwise.
+    let spills = p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.name(), "v_writelane_b32" | "v_readlane_b32")
+    });
+    let slots = || {
+        lower::with_spill_slots(|| {
+            structure::with_spill_phis(|| {
+                let spilled = structure::structure_spills(p)?;
+                lower_with(&spilled, true)
+            })
+        })
+    };
+    let l = match joined() {
+        Err(first @ ShaderError::Unsupported { .. }) if spills => slots()
+            .or_else(|_| lower::with_exec_joins(slots))
+            .map_err(|_| first)?,
         l => l?,
     };
     Ok(HostShader {

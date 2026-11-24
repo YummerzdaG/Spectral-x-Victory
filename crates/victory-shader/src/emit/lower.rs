@@ -233,6 +233,23 @@ pub(super) fn with_exec_joins<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
+thread_local! {
+    /// Set during [`with_spill_slots`] only.
+    static SPILL_SLOTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with SGPR spill slots outside compute: in pixel, vertex and
+/// mesh programs, whose host lanes are not the console's, `v_writelane_b32`
+/// fills a slot no lane reads and `v_readlane_b32` of a constant lane gives
+/// back the scalar spilled there (see `Lower::restored`). A last retry
+/// only, so programs that lower without it keep their form.
+pub(super) fn with_spill_slots<T>(f: impl FnOnce() -> T) -> T {
+    SPILL_SLOTS.with(|j| j.set(true));
+    let r = f();
+    SPILL_SLOTS.with(|j| j.set(false));
+    r
+}
+
 /// How far a float channel of `width` bits (16, or the unsigned 11- and
 /// 10-bit floats of the packed formats) shifts up to be a half:
 /// the small floats are a half's exponent (5 bits, biased 15) and the top
@@ -376,6 +393,22 @@ enum MaskData {
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
     None,
+}
+
+/// What an SGPR spill slot's lane holds (see `Lower::restored`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spilled {
+    Value(Value),
+    Const(u32),
+}
+
+/// A lane select given as a constant.
+fn spill_lane(op: Operand) -> Option<u32> {
+    match op {
+        Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    }
 }
 
 /// What a value holding a lane mask read as a number stops with.
@@ -2649,6 +2682,79 @@ impl<'a> Lower<'a> {
             .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
         let &(reg, _) = inst.writes.iter().find(|w| w.1 == lo)?;
         inst.write(pick(reg)?)
+    }
+
+    /// Lane reads and writes are spill slots ([`with_spill_slots`]): host
+    /// lanes that are no console lanes (pixel, vertex and mesh programs),
+    /// where [`Self::cross_lane`] refuses them.
+    fn spill_slots(&self) -> bool {
+        SPILL_SLOTS.with(std::cell::Cell::get) && (self.s.mesh.is_some() || self.s.threads.is_none())
+    }
+
+    /// For `v_readlane_b32` of a constant lane: the scalar the console
+    /// compiler spilled to that lane, found through the VGPR's chain of
+    /// `v_writelane_b32` writes (phis whose arguments agree included).
+    fn restored(&self, inst: &Inst) -> Option<Spilled> {
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        let [Operand::Vector { reg, .. }, lane] = v.src[..] else {
+            return None;
+        };
+        let lane = spill_lane(lane)?;
+        self.spilled(inst.read(Reg::V(reg))?, lane, &mut Vec::new())
+            .ok()
+            .flatten()
+    }
+
+    /// What lane `lane` of VGPR value `v` holds: `Ok(None)` for a phi in
+    /// `seen` (being resolved), `Err` if no spilled scalar.
+    fn spilled(&self, v: Value, lane: u32, seen: &mut Vec<Value>) -> Result<Option<Spilled>, ()> {
+        let p = self.x.p;
+        if let Some(&(b, i)) = self.phi_at.get(&v) {
+            if seen.contains(&v) {
+                return Ok(None);
+            }
+            seen.push(v);
+            let mut found = None;
+            for &a in &p.blocks[b].phis[i].args {
+                if let Some(m) = self.spilled(a, lane, seen)? {
+                    if found.is_some_and(|f| f != m) {
+                        return Err(());
+                    }
+                    found = Some(m);
+                }
+            }
+            return Ok(found);
+        }
+        let b = *self.def_block.get(&v).ok_or(())?;
+        let inst = p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == v))
+            .ok_or(())?;
+        let Fields::Valu(w) = &inst.fields else {
+            return Err(());
+        };
+        let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+            return Err(());
+        };
+        if inst.name() != "v_writelane_b32" {
+            return Err(());
+        }
+        if spill_lane(*at).ok_or(())? != lane {
+            return self.spilled(inst.read(Reg::V(reg)).ok_or(())?, lane, seen);
+        }
+        match *value {
+            Operand::Scalar { code, .. } if code != NULL => {
+                inst.read(Reg::S(code)).map(Spilled::Value)
+            }
+            Operand::Literal(x) => Some(Spilled::Const(x)),
+            Operand::Const(c) => crate::resource::inline(c).map(Spilled::Const),
+            _ => None,
+        }
+        .map(Some)
+        .ok_or(())
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
@@ -6227,6 +6333,22 @@ impl<'a> Lower<'a> {
                 }
                 Ok(())
             }
+            "v_readlane_b32" if self.spill_slots() && self.restored(inst).is_some() => {
+                // Outside compute a constant lane is no lane of the host's
+                // wave: the read is the console compiler's SGPR spill slot
+                // coming back, the scalar a `v_writelane_b32` put there.
+                let Some(Operand::Scalar { code, .. }) = v.dst else {
+                    return Err("a lane read without a scalar result");
+                };
+                let x = match self.restored(inst).expect("checked") {
+                    Spilled::Value(w) => self.get(w)?,
+                    Spilled::Const(k) => Val::I32(self.s.m.i32(k)),
+                };
+                if let Some(w) = inst.write(Reg::S(code)) {
+                    self.vals.insert(w, x);
+                }
+                Ok(())
+            }
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
@@ -6242,6 +6364,16 @@ impl<'a> Lower<'a> {
                     self.read_lane(a, lane)
                 };
                 int(self, r)
+            }
+            "v_writelane_b32" if self.spill_slots() => {
+                // Outside compute the console lanes are not the host's: the
+                // write fills an SGPR spill slot, which constant-lane reads
+                // take back as the scalar (see `restored`); per lane the
+                // register holds nothing this program may read.
+                for &(_, w) in &inst.writes {
+                    self.vals.insert(w, Val::Missing("a VGPR spill slot read per lane"));
+                }
+                Ok(())
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
