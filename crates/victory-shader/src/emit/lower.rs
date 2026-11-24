@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
-use super::bitcode::{Attr, Bin, Cast, Term, V, pred};
+use super::bitcode::{Attr, Bin, Cast, Rmw, Term, V, pred};
 use super::container::SigElement;
 use super::shader::{Shader, flags};
 use crate::ShaderError;
@@ -1275,6 +1275,9 @@ struct Lower<'a> {
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
     mask_ok: bool,
+    /// Group-uniform DXIL block during lowering of the mesh entry block.
+    /// An internally guarded operation can move `cur` away from it.
+    mesh_mask_point: Option<usize>,
     /// Ballots of masks read as data, by `(low dword, DXIL block)`: (low, high).
     ballots: HashMap<(Value, usize), (V, V)>,
     /// IR block index where each `waveActiveBallot` was emitted.
@@ -1330,6 +1333,8 @@ enum MaskData {
     /// operations the console compiler expands). Lane numbers stay host
     /// lanes throughout (`v_mbcnt`, `v_readlane` at a computed lane).
     Host,
+    /// Wave32 mesh numerical ballots over logical group thread IDs.
+    Mesh32,
     /// Mesh programs: their lanes and waves (LDS per console wave) are the
     /// console's but no host wave size can be declared.
     None,
@@ -1836,9 +1841,11 @@ impl<'a> Lower<'a> {
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs => MaskData::Host,
+                HwStage::Ms if !x.native.wave64 => MaskData::Mesh32,
                 _ => MaskData::None,
             },
             mask_ok: false,
+            mesh_mask_point: None,
             ballots: HashMap::new(),
             #[cfg(test)]
             ballot_ir_blocks: Vec::new(),
@@ -2184,7 +2191,7 @@ impl<'a> Lower<'a> {
                 (op, src, mask, ident, Some(inclusive))
             }
         };
-        if self.mask_data == MaskData::None {
+        if matches!(self.mask_data, MaskData::None | MaskData::Mesh32) {
             return Err("a wave reduction in a mesh shader");
         }
         if self.split && !self.console_cf {
@@ -2403,6 +2410,9 @@ impl<'a> Lower<'a> {
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
+            if self.mask_data == MaskData::Mesh32 {
+                self.mesh_mask_point = Some(self.cur);
+            }
         }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
@@ -2456,7 +2466,7 @@ impl<'a> Lower<'a> {
             {
                 self.emit_mesh_counts_block0_end(m0, v_const, p_const, mesh);
             }
-            self.mask_ok = self.mask_data == MaskData::Console;
+            self.mask_ok = matches!(self.mask_data, MaskData::Console | MaskData::Mesh32);
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
             // A breadcrumb may have ended the block (a back edge's counting).
@@ -3015,28 +3025,198 @@ impl<'a> Lower<'a> {
         let (x, y) = match self.ballots.get(&(lo, at)) {
             Some(&xy) => xy,
             None => {
+                if self.mask_data == MaskData::Mesh32
+                    && (self.cur_ir != 0
+                        || self.mesh_mask_point != Some(self.cur)
+                        || def_block.is_some_and(|b| b != 0)
+                        || !self.x.p.blocks[0].preds.is_empty())
+                {
+                    return Err("a numerical mesh mask outside the uniform entry block");
+                }
                 if !self.balloting.insert(lo) {
                     return Err("a lane mask whose lanes depend on its own value");
                 }
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
                 let bit = bit?;
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                #[cfg(test)]
-                self.ballot_ir_blocks.push(ir_at);
-                #[cfg(not(test))]
-                let _ = ir_at;
-                let xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                let xy = if self.mask_data == MaskData::Mesh32 {
+                    let _ = ir_at;
+                    (self.mesh_ballot(at, bit)?, self.s.m.i32(0))
+                } else {
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let r = self
+                        .s
+                        .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    #[cfg(test)]
+                    self.ballot_ir_blocks.push(ir_at);
+                    #[cfg(not(test))]
+                    let _ = ir_at;
+                    (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1))
+                };
                 self.ballots.insert((lo, at), xy);
                 xy
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// Exact ballot for one or more logical Wave32s in a mesh group. The
+    /// caller proves all threads reach this point once and in the same order.
+    fn mesh_ballot(&mut self, at: usize, bit: V) -> Result<V, Why> {
+        let threads = self.s.threads.expect("mesh thread count")[0];
+        let scratch = self
+            .s
+            .mesh_mask_scratch(threads)
+            .ok_or("a numerical mesh mask beyond the groupshared memory limit")?;
+        let flat = self.mesh_thread();
+        let (zero, one, low_bits, wave_bits, sync_mode) = (
+            self.s.m.i32(0),
+            self.s.m.i32(1),
+            self.s.m.i32(31),
+            self.s.m.i32(!31),
+            self.s.m.i32(1 | 8),
+        );
+        let lane = self.s.m.bin(at, Bin::And, flat, low_bits);
+        let base = self.s.m.bin(at, Bin::And, flat, wave_bits);
+        let lane_cell = self.s.m.element(at, scratch, flat);
+        let wave_cell = self.s.m.element(at, scratch, base);
+        let mask = self.s.m.bin(at, Bin::Shl, one, lane);
+        let contribution = self.s.m.select(at, bit, mask, zero);
+        let sync = |s: &mut Shader| {
+            s.op(at, "barrier", Attr::NoDuplicate, s.t.void, 80, &[sync_mode]);
+        };
+        // Each thread initializes a different cell. A logical wave
+        // accumulates into its first thread's cell even on narrow hosts.
+        self.s.m.store(at, lane_cell, zero);
+        sync(&mut self.s);
+        self.s.m.atomic(at, Rmw::Or, wave_cell, contribution);
+        sync(&mut self.s);
+        let result = self.s.m.load(at, wave_cell);
+        // All readers finish before a later ballot reuses these cells.
+        sync(&mut self.s);
+        Ok(result)
+    }
+
+    /// Both dwords of a mask holding lanes that do not reach the block
+    /// writing it (a complement, a copy made where EXEC is not known), so
+    /// no ballot there gives it: with console lanes, the scalar operation
+    /// that writes it applied to its operands' numbers, as the console does.
+    fn mask_number(&mut self, lo: Value) -> Result<(V, V), Why> {
+        const ELSEWHERE: Why = "a lane mask holding lanes elsewhere read as data";
+        if self.mask_data != MaskData::Console {
+            return Err(ELSEWHERE);
+        }
+        let p = self.x.p;
+        // A register the compiler reuses: a mask on one path, data on another.
+        if let Some(&(b, i)) = self.phi_at.get(&lo)
+            && p.blocks[b].phis[i]
+                .args
+                .iter()
+                .any(|a| !self.x.st.masks.contains_key(a))
+        {
+            return Err("a register joining a lane mask and data, read as data");
+        }
+        let &b = self.def_block.get(&lo).ok_or(ELSEWHERE)?;
+        let inst = p.blocks[b]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == lo))
+            .ok_or(ELSEWHERE)?;
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            src,
+            ..
+        } = &inst.fields
+        else {
+            return Err(ELSEWHERE);
+        };
+        let wave64 = self.x.native.wave64;
+        let width = if wave64 { "_b64" } else { "_b32" };
+        let op = inst
+            .name()
+            .strip_prefix("s_")
+            .and_then(|n| n.strip_suffix(width))
+            .ok_or(ELSEWHERE)?;
+        if inst.write(Reg::S(*code)) != Some(lo) || inst.write(Reg::S(EXEC)).is_some() {
+            return Err(ELSEWHERE);
+        }
+        let at = if b == self.cur_ir {
+            self.cur
+        } else {
+            self.tail[b].ok_or("a lane mask written after its use")?
+        };
+        // Dword `h` of source `k` (inline constants sign-extend).
+        let word = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
+            let x = match src.get(k) {
+                Some(&Operand::Scalar { code, .. }) if code != NULL => {
+                    let v = inst.read(Reg::S(code + h)).ok_or(ELSEWHERE)?;
+                    return l.i32_of(v);
+                }
+                Some(&Operand::Const(c)) => {
+                    let x = crate::resource::inline(c).ok_or(ELSEWHERE)?;
+                    match h {
+                        0 => x,
+                        _ if (x as i32) < 0 => u32::MAX,
+                        _ => 0,
+                    }
+                }
+                Some(&Operand::Literal(x)) if h == 0 => x,
+                Some(Operand::Literal(_)) => 0,
+                _ => return Err(ELSEWHERE),
+            };
+            Ok(l.s.m.i32(x))
+        };
+        let mut out = [self.s.m.i32(0); 2];
+        for h in 0..1 + u8::from(wave64) {
+            let a = word(self, 0, h)?;
+            let ones = self.s.m.i32(u32::MAX);
+            out[usize::from(h)] = match op {
+                "mov" => a,
+                "not" => self.s.m.bin(at, Bin::Xor, a, ones),
+                "cselect" => {
+                    let c = word(self, 1, h)?;
+                    let scc = inst.read(Reg::Scc).ok_or(ELSEWHERE)?;
+                    let cond = match self.get(scc)? {
+                        Val::Bit(x) => x,
+                        Val::I32(x) => {
+                            let z = self.s.m.i32(0);
+                            self.s.m.cmp(at, pred::NE, x, z)
+                        }
+                        Val::Missing(w) => return Err(w),
+                    };
+                    self.s.m.select(at, cond, a, c)
+                }
+                _ => {
+                    let c = word(self, 1, h)?;
+                    // (operation, complement of src1, complement of the result)
+                    let (f, not_c, not_r) = match op {
+                        "and" => (Bin::And, false, false),
+                        "or" => (Bin::Or, false, false),
+                        "xor" => (Bin::Xor, false, false),
+                        "andn2" => (Bin::And, true, false),
+                        "orn2" => (Bin::Or, true, false),
+                        "nand" => (Bin::And, false, true),
+                        "nor" => (Bin::Or, false, true),
+                        "xnor" => (Bin::Xor, false, true),
+                        _ => return Err(ELSEWHERE),
+                    };
+                    let c = if not_c {
+                        self.s.m.bin(at, Bin::Xor, c, ones)
+                    } else {
+                        c
+                    };
+                    let r = self.s.m.bin(at, f, a, c);
+                    if not_r {
+                        self.s.m.bin(at, Bin::Xor, r, ones)
+                    } else {
+                        r
+                    }
+                }
+            };
+        }
+        Ok((out[0], out[1]))
     }
 
     // ---- operands ----
@@ -3981,6 +4161,9 @@ impl<'a> Lower<'a> {
         let then = self.cur;
         self.s.m.terminate(then, Term::Br(join));
         self.cur = join;
+        if self.mesh_mask_point == Some(head) {
+            self.mesh_mask_point = Some(join);
+        }
         values
             .iter()
             .map(|&(inside, outside)| {
@@ -5083,7 +5266,7 @@ impl<'a> Lower<'a> {
         let offset = inst.machine.offset;
         let name = inst.name();
         self.mask_ok = match self.mask_data {
-            MaskData::Console => true,
+            MaskData::Console | MaskData::Mesh32 => true,
             MaskData::Host => {
                 name.starts_with("s_bcnt1_i32_")
                     || name.starts_with("s_ff1_i32_")
