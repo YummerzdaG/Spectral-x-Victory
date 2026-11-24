@@ -5356,7 +5356,11 @@ impl<'a> Lower<'a> {
             };
             let vals = self.vgprs(inst, data, dwords)?;
             let (ty, comp, sfx) = if wide {
-                self.s.flags |= flags::INT64 | flags::ATOMIC_INT64_ON_TYPED_RESOURCE;
+                // The image's handle comes from the descriptor heap, which
+                // the validator counts as a third feature.
+                self.s.flags |= flags::INT64
+                    | flags::ATOMIC_INT64_ON_TYPED_RESOURCE
+                    | flags::ATOMIC_INT64_ON_HEAP_RESOURCE;
                 (self.s.m.int(64), 0x107, "i64")
             } else {
                 (self.s.t.i32, 0x105, "i32")
@@ -6793,6 +6797,11 @@ mod tests {
                 features & 0x40_0000,
                 0,
                 "ATOMIC_INT64_ON_TYPED_RESOURCE feature bit missing"
+            );
+            assert_ne!(
+                features & 0x1000_0000,
+                0,
+                "ATOMIC_INT64_ON_DESCRIPTOR_HEAP_RESOURCE feature bit missing"
             );
         }
     }
