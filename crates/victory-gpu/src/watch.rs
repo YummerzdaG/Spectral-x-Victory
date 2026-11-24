@@ -65,9 +65,12 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// without taking the journal (held through each kernel asking).
 static AHEAD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Kernel askings since [`kernel_askings`] was last read (diagnostics).
+/// Kernel askings since [`kernel_askings`] was last read (diagnostics),
+/// and of them the ones a submission made at once ([`ask_once`]).
 #[cfg(feature = "diagnostics")]
 static ASKINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static BULK_ASKINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`ASKINGS`], taken.
 #[cfg(feature = "diagnostics")]
@@ -118,11 +121,13 @@ fn alternate() -> Option<bool> {
     let turn = since.elapsed().as_secs() / every;
     let was = TURN.swap(turn, Relaxed);
     if was != turn {
+        let bulk = BULK_ASKINGS.swap(0, Relaxed);
         tracing::info!(
-            "VICTORY_ASK_ONCE_ALTERNATE: asking once {} (the last turn: {} kernel askings, {} submissions)",
+            "VICTORY_ASK_ONCE_ALTERNATE: asking once {} (the last turn: {} kernel askings, {} submissions; {} of the askings at a submission's start or after its title copies)",
             if turn % 2 == 0 { "on" } else { "off" },
             kernel_askings(),
-            SUBMISSIONS.swap(0, Relaxed)
+            SUBMISSIONS.swap(0, Relaxed),
+            bulk
         );
     }
     SUBMISSIONS.fetch_add(1, Relaxed);
@@ -206,7 +211,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
-    ASKINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        ASKINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        BULK_ASKINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(test)]
     tests::KERNEL_ASKED.with(|n| n.set(n.get() + 1));
     // SAFETY: the answer buffer holds `count` entries.
