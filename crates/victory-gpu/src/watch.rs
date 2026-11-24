@@ -94,6 +94,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     victory_profile::scope!("gpu", "watch writes", end.saturating_sub(start));
+    #[cfg(feature = "diagnostics")]
+    probe::start();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = {
         victory_profile::scope!("gpu", "watch journal lock");
@@ -151,6 +153,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             &mut granularity,
         )
     } != 0;
+    #[cfg(feature = "diagnostics")]
+    if !failed {
+        probe::asked(first * PAGE, (last - first) * PAGE);
+    }
     let guarded = if failed {
         victory_profile::count!("gpu", "watch kernel failed", 1);
         count = 0;
@@ -421,6 +427,127 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+/// `VICTORY_WW_PROBE=1` (diagnostics): why a write-watch asking costs ~1 ms
+/// in the world whatever its size. A thread times, every 50 ms, kernel calls
+/// that take the process's address-space lock: asking a private 64 KiB
+/// write-watched region with and without reset, querying it, and asking the
+/// title range last asked without reset (which leaves its dirty bits alone);
+/// also a call that does not take that lock. Logs percentiles every 5 s with
+/// the process's page faults per second.
+#[cfg(feature = "diagnostics")]
+mod probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    static LAST: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+    pub(super) fn asked(start: usize, len: usize) {
+        LAST[1].store(0, Ordering::Relaxed);
+        LAST[0].store(start, Ordering::Relaxed);
+        LAST[1].store(len, Ordering::Relaxed);
+    }
+
+    pub(super) fn start() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("VICTORY_WW_PROBE").is_some() {
+                let _ = std::thread::Builder::new().name("ww probe".into()).spawn(run);
+            }
+        });
+    }
+
+    fn faults() -> u64 {
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a plain query into a local struct of the size passed.
+        let mut c: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+        u64::from(c.PageFaultCount)
+    }
+
+    fn timed(f: impl FnOnce()) -> f64 {
+        let at = Instant::now();
+        f();
+        at.elapsed().as_secs_f64() * 1e6
+    }
+
+    fn line(v: &mut [f64]) -> String {
+        if v.is_empty() {
+            return "-".into();
+        }
+        v.sort_by(f64::total_cmp);
+        let q = |f: f64| v[((v.len() - 1) as f64 * f) as usize];
+        format!("p50 {:.0} p90 {:.0} max {:.0} us", q(0.5), q(0.9), q(1.0))
+    }
+
+    fn run() {
+        use windows_sys::Win32::System::Memory::*;
+        const LEN: usize = 64 << 10;
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: a fresh private region of our own.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }
+            .cast::<u8>();
+        if mem.is_null() {
+            tracing::warn!("ww probe: no write-watched memory");
+            return;
+        }
+        let mut found = vec![std::ptr::null_mut::<core::ffi::c_void>(); 1 << 16];
+        let mut ask = |flags: u32, at: *const u8, len: usize| {
+            let (mut count, mut gran) = (found.len(), 0u32);
+            // SAFETY: the answer buffer holds `count` entries; asking without
+            // reset changes nothing.
+            unsafe { GetWriteWatch(flags, at.cast(), len, found.as_mut_ptr(), &mut count, &mut gran) }
+        };
+        let mut v: [Vec<f64>; 5] = Default::default();
+        let (mut since, mut f0, mut n) = (Instant::now(), faults(), 0u32);
+        loop {
+            std::thread::sleep(Duration::from_millis(50));
+            for page in 0..4 {
+                // SAFETY: inside the region.
+                unsafe { mem.add(page * 4096).write_volatile(n as u8) };
+            }
+            n = n.wrapping_add(1);
+            v[0].push(timed(|| {
+                ask(1, mem, LEN);
+            }));
+            v[1].push(timed(|| {
+                ask(0, mem, LEN);
+            }));
+            v[2].push(timed(|| {
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: a query into a local struct.
+                unsafe { VirtualQuery(mem.cast(), &mut info, std::mem::size_of_val(&info)) };
+            }));
+            let (at, len) = (LAST[0].load(Ordering::Relaxed), LAST[1].load(Ordering::Relaxed));
+            if len != 0 {
+                v[3].push(timed(|| {
+                    ask(0, at as *const u8, len);
+                }));
+            }
+            v[4].push(timed(|| {
+                faults();
+            }));
+            if since.elapsed() >= Duration::from_secs(5) {
+                let f = faults();
+                let s = since.elapsed().as_secs_f64();
+                tracing::info!(
+                    "ww probe: {} samples; own reset {} | own no reset {} | query {} | title no reset {} | meminfo (no address-space lock) {} | {:.0} page faults/s",
+                    v[0].len(),
+                    line(&mut v[0]),
+                    line(&mut v[1]),
+                    line(&mut v[2]),
+                    line(&mut v[3]),
+                    line(&mut v[4]),
+                    (f - f0) as f64 / s
+                );
+                v.iter_mut().for_each(Vec::clear);
+                (since, f0) = (Instant::now(), f);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
