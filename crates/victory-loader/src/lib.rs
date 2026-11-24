@@ -25,6 +25,8 @@
 mod crash;
 #[cfg(windows)]
 mod hooks;
+#[cfg(windows)]
+pub use hooks::use_fsr_path;
 pub mod prepare;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]

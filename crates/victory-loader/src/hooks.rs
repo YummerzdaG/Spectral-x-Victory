@@ -46,6 +46,41 @@ const WATCHDOG: &[Patch] = &[
     },
 ];
 
+/// The title picks its upscaler by type: 6 is its own temporal AA pass, 7
+/// AMD FidelityFX. The function answering "which type" returns 7 only on a
+/// Series S (console kind 6) whose capability word has bit 0x40. Answering 7
+/// always gives a Series X the FidelityFX path at Series X sizes, which the
+/// FidelityFX shim can hand to DLSS.
+const FSR_PATH: &[Patch] = &[Patch {
+    what: "upscaler type: always AMD FidelityFX (7)",
+    rva: 0x7e93f0,
+    // sub rsp, 0x28; cmp byte ptr [rip + disp32], ... (first 6 bytes)
+    expect: &[0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D],
+    // mov eax, 7; ret
+    new: &[0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3],
+}];
+
+static WANT_FSR_PATH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask for [`FSR_PATH`] in the next image mapped (the title's executable).
+pub fn use_fsr_path(on: bool) {
+    WANT_FSR_PATH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn fsr_path_wanted() -> bool {
+    WANT_FSR_PATH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Applies [`FSR_PATH`] if the build and bytes match.
+///
+/// # Safety
+/// As [`disarm_watchdog`].
+pub(crate) unsafe fn force_fsr_path(base: usize, hash: &blake3::Hash) -> bool {
+    hash.to_hex().starts_with(BUILD_1_0_2_1)
+        // SAFETY: forwarded from this function's contract.
+        && FSR_PATH.iter().all(|p| unsafe { apply(base, p) })
+}
+
 /// Applies the watchdog patches whose bytes match. Returns how many applied.
 ///
 /// # Safety
