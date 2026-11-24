@@ -609,8 +609,11 @@ dlss_dll = 'C:\nvidia\nvngx_dlss.dll'
 
     #[test]
     fn empty_test_titles_env_is_ignored() {
-        let file = FilePaths {
-            test_titles: vec!["from-file".into()],
+        let file = FileConfig {
+            paths: FilePaths {
+                test_titles: vec!["from-file".into()],
+                ..Default::default()
+            },
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
@@ -621,7 +624,7 @@ dlss_dll = 'C:\nvidia\nvngx_dlss.dll'
     #[test]
     fn test_titles_env_splits_paths() {
         let value = std::env::join_paths(["first", "second"]).unwrap();
-        let file = FilePaths::default();
+        let file = FileConfig::default();
         let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
         let cfg = Config::resolve(file, None, env).unwrap();
         assert_eq!(

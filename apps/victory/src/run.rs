@@ -23,6 +23,21 @@ pub fn run(
     // Before anything builds the import table: the FidelityFX shim is one of
     // its modules only when wanted.
     graphics_settings(&cfg.graphics, cfg.cache_subdir("ngx")?);
+    use victory_core::ConsoleModel;
+    let series_s = match console {
+        Some(c) => matches!(c, Console::SeriesS),
+        None => cfg.graphics.console == Some(ConsoleModel::SeriesS),
+    };
+    // DLSS takes the title's FidelityFX inputs; a Series X only takes that
+    // path when the title is told to (a Series S always does).
+    // `VICTORY_FSR_PATH=0` keeps the Series X on its own temporal AA.
+    let fsr_path = cfg.graphics.upscaler == victory_core::Upscaler::Dlss
+        && !series_s
+        && std::env::var_os("VICTORY_FSR_PATH").is_none_or(|v| v != "0");
+    victory_loader::use_fsr_path(fsr_path);
+    if fsr_path {
+        println!("upscaler path  FidelityFX on Series X (for DLSS)");
+    }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -78,11 +93,6 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    use victory_core::ConsoleModel;
-    let series_s = match console {
-        Some(c) => matches!(c, Console::SeriesS),
-        None => cfg.graphics.console == Some(ConsoleModel::SeriesS),
-    };
     victory_hle::console::set(if series_s {
         victory_hle::console::Console::SeriesS
     } else {
