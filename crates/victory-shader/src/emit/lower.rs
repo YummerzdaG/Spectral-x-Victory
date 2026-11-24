@@ -4545,7 +4545,16 @@ impl<'a> Lower<'a> {
             }
         }
         let Some((at, first)) = use_at else {
-            return Err("a descriptor read only as data");
+            return Err(crate::why::with("a descriptor read only as data", || {
+                let words: Vec<String> = (0..count)
+                    .filter(|&k| {
+                        inst.write(Reg::S(code + k as u8))
+                            .is_some_and(|v| self.read_as_data(v))
+                    })
+                    .map(|k| k.to_string())
+                    .collect();
+                format!("{} words {}", inst.name(), words.join(","))
+            }));
         };
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
@@ -10019,7 +10028,7 @@ impl<'a> Lower<'a> {
                     (Some(Val::Missing(why)), false)
                         if has_data
                             && (why.starts_with("a descriptor's address or format read as data")
-                                || why == "a descriptor read only as data") =>
+                                || why.starts_with("a descriptor read only as data")) =>
                     {
                         self.s.m.i32(0)
                     }
