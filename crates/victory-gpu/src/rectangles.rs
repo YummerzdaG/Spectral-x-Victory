@@ -737,7 +737,8 @@ pub(crate) fn expand(
     }
 
     let src_args_gpu = args.gpu(arguments);
-    if !crate::indirect::clamp_uav(list, args, src_args_gpu, (0, stride, max)) {
+    // The rewrite pass below bounds the records by the count itself.
+    if !crate::indirect::clamp_uav(list, args, src_args_gpu, (0, stride, max), None) {
         return Err("rectangle clamp unavailable");
     }
     // The rewrite pass writes the count buffer and the expansion passes read
