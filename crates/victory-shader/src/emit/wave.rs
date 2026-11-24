@@ -37,7 +37,10 @@ pub(crate) enum Op {
 impl Op {
     fn of(name: &str) -> Option<Op> {
         Some(match name {
-            "v_add_nc_u32" => Op::AddU,
+            // The low dword of a 64-bit add (its carry goes to an SGPR,
+            // which the simulation leaves unknown, as `v_add_co_ci_u32`):
+            // the low dwords of a 64-bit wave sum are a 32-bit wave sum.
+            "v_add_nc_u32" | "v_add_co_u32" => Op::AddU,
             "v_add_f32" => Op::AddF,
             "v_min_u32" => Op::MinU,
             "v_max_u32" => Op::MaxU,
@@ -869,6 +872,63 @@ mod tests {
             shapes.get(&total),
             Some(&Shape::Active(Op::AddU, x, saved, 0))
         );
+    }
+
+    #[test]
+    fn a_64_bit_wave_sum_gives_its_low_dword() {
+        // Hand-assembled (gfx10, wave32): WaveActiveSum of a 64-bit value as
+        // the compiler expands it: each dword moved with DPP, the low dwords
+        // added with `v_add_co_u32` (carry into VCC), the high ones with
+        // `v_add_co_ci_u32`, rows joined with `v_permlanex16`, lane 0 read.
+        let mut words = vec![
+            0xBE80_3DC1, // s_or_saveexec_b32 s0, -1
+            0xD501_0001,
+            0x0002_0080, // v_cndmask_b32_e64 v1, 0, v0, s0
+            0xD501_0002,
+            0x0002_0A80, // v_cndmask_b32_e64 v2, 0, v5, s0
+        ];
+        for k in [1, 2, 4, 8] {
+            words.extend([
+                vop1(3, 1, 0xFA),
+                dpp16(1, 0x160 | k, 0xF, 0xF, false), // v_mov_b32_dpp v3, v1 row_xmask:k
+                vop1(4, 1, 0xFA),
+                dpp16(2, 0x160 | k, 0xF, 0xF, false), // v_mov_b32_dpp v4, v2 row_xmask:k
+                0xD70F_6A01,
+                0x0002_0303, // v_add_co_u32 v1, vcc_lo, v3, v1
+                vop2(2, 0x28, 0x104, 2), // v_add_co_ci_u32 v2, vcc_lo, v4, v2, vcc_lo
+            ]);
+        }
+        words.extend([
+            0xD778_0003,
+            0x0305_8301, // v_permlanex16_b32 v3, v1, -1, -1
+            0xD778_0004,
+            0x0305_8302, // v_permlanex16_b32 v4, v2, -1, -1
+            0xD70F_6A01,
+            0x0002_0701, // v_add_co_u32 v1, vcc_lo, v1, v3
+            vop2(2, 0x28, 0x102, 4), // v_add_co_ci_u32 v2, vcc_lo, v2, v4, vcc_lo
+            0xD760_0002,
+            0x0001_0101, // v_readlane_b32 s2, v1, 0
+            0xD760_0003,
+            0x0001_0102, // v_readlane_b32 s3, v2, 0
+            0xBEFE_0300, // s_mov_b32 exec_lo, s0
+            S_ENDPGM,
+        ]);
+        let p = build_raw(&words, false);
+        let insts = &p.blocks[0].insts;
+        let (saved, x) = (
+            insts[0].write(Reg::S(0)).unwrap(),
+            insts[1].read(Reg::V(0)).unwrap(),
+        );
+        let n = insts.len();
+        let (lo, hi) = (
+            insts[n - 4].write(Reg::S(2)).unwrap(),
+            insts[n - 3].write(Reg::S(3)).unwrap(),
+        );
+        let found = sections(&p, 0);
+        let shapes = &found[&0].shapes;
+        assert_eq!(shapes.get(&lo), Some(&Shape::Active(Op::AddU, x, saved, 0)));
+        // The high dword needs the carries: not followed.
+        assert_eq!(shapes.get(&hi), None);
     }
 
     #[test]
