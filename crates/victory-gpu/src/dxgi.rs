@@ -281,6 +281,11 @@ extern "system" fn modes(
         return E_INVALIDARG;
     };
     let list = build_modes(format, host_refresh_hz());
+    static ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        let (width, height) = crate::settings::output();
+        tracing::info!(format, width, height, modes = list.len(), listing = !out.is_null(), "display modes asked for");
+    }
     if out.is_null() {
         *count = list.len() as u32;
         return S_OK;
