@@ -55,6 +55,7 @@ pub(crate) struct Lowered {
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
+    pub root_uavs: Vec<u8>,
     pub stride_table: bool,
     /// The program reads the host's BVH window table (`t0` in
     /// [`super::BVH_WINDOW_SPACE`]).
@@ -1417,6 +1418,7 @@ impl<'a> Lower<'a> {
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
         let bvh_window = self.s.bvh_window.is_some() || self.s.bvh_as.is_some();
         let cmp_samplers = self.s.cmp_samplers;
@@ -1441,6 +1443,7 @@ impl<'a> Lower<'a> {
             cmp_samplers,
             root_cbvs,
             root_srvs,
+            root_uavs,
             stride_table,
             bvh_window,
             #[cfg(test)]
@@ -5109,7 +5112,11 @@ impl<'a> Lower<'a> {
                     (RootType::Descriptor, Some(ResourceType::Srv), 11) => {
                         Ok(self.s.root_srv_handle(rp.slot))
                     }
-                    _ => Err("a root UAV or typed root view"),
+                    // A raw buffer the program may write: a root UAV.
+                    (RootType::Descriptor, Some(ResourceType::Uav), 0x100b) => {
+                        Ok(self.s.root_uav_handle(rp.slot))
+                    }
+                    _ => Err("a typed root view"),
                 }
             }
             Source::Phi { block, args } => {
@@ -8796,6 +8803,26 @@ impl<'a> Lower<'a> {
             Some("cmpswap") => Some(u32::MAX),
             Some(_) => return Err(name),
         };
+        // A byte or a halfword at the byte address, zero- or sign-extended (RDNA2
+        // ISA, MUBUF: `buffer_load_{u,s}byte`, `buffer_load_{u,s}short`); the `_d16`
+        // forms put it in one half of the register and keep the other half.
+        // (width, signed, Some(high half) for `_d16`.)
+        let sub = name.strip_prefix("buffer_load_").and_then(|n| {
+            let (base, half) = match (n.strip_suffix("_d16_hi"), n.strip_suffix("_d16")) {
+                (Some(b), _) => (b, Some(true)),
+                (_, Some(b)) => (b, Some(false)),
+                _ => (n, None),
+            };
+            let (width, signed) = match (base, half) {
+                ("ubyte", _) => (8, false),
+                ("sbyte", _) => (8, true),
+                ("ushort", None) => (16, false),
+                ("sshort", None) => (16, true),
+                ("short", Some(_)) => (16, false),
+                _ => return None,
+            };
+            Some((width, signed, half))
+        });
         // d16: two 16-bit channels per VGPR, low half first.
         let d16 = name.starts_with("buffer_") && name.contains("_format_d16_");
         let plain = name.replace("_format_d16_", "_format_");
@@ -8805,7 +8832,7 @@ impl<'a> Lower<'a> {
             .or(plain.strip_prefix("tbuffer_load_"))
             .or(plain.strip_prefix("tbuffer_store_"))
         {
-            _ if atomic.is_some() => (false, 1),
+            _ if atomic.is_some() || sub.is_some() => (false, 1),
             Some("short" | "short_d16_hi") if store => (false, 1),
             Some("dword") => (false, 1),
             Some("dwordx2") => (false, 2),
@@ -8851,6 +8878,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
+        }
+        if sub.is_some() && used.is_some_and(|u| u.kind == ResourceType::Cbv) {
+            return Err("a sub-dword read of a constant buffer");
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
             // A constant buffer read per lane (a dynamically indexed array).
@@ -8990,6 +9020,96 @@ impl<'a> Lower<'a> {
                 &args,
             );
             self.end_guarded(at, &[]);
+            return Ok(());
+        }
+        if let Some((width, signed, half)) = sub {
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            let (h, lead) = match index {
+                Some(index) => {
+                    let stride = used.map_or(0, |u| u.stride);
+                    if stride < 4 || !stride.is_multiple_of(4) {
+                        return Err("a structured buffer of unknown stride");
+                    }
+                    (
+                        self.handle(site, src, false, (12 | u, stride))?,
+                        Some(index),
+                    )
+                }
+                None => (self.handle(site, src, false, (11 | u, 0))?, None),
+            };
+            let word = |l: &mut Self, at: V| -> V {
+                let (cur, mask, align) = (l.cur, l.s.m.i8(1), l.s.m.i32(4));
+                let args = match lead {
+                    Some(i) => [h, i, at, mask, align],
+                    None => [h, at, iu, mask, align],
+                };
+                let r = l.s.op(
+                    cur,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    l.s.t.res_ret,
+                    139,
+                    &args,
+                );
+                let x = l.s.m.extract(cur, r, 0);
+                l.as_int(x)
+            };
+            // The dword the address is in, shifted down to the field.
+            let (not3, three) = (self.s.m.i32(!3), self.s.m.i32(3));
+            let at = self.s.m.bin(c, Bin::And, off, not3);
+            let w = word(self, at);
+            let byte = self.s.m.bin(c, Bin::And, off, three);
+            let sh = self.s.m.bin(c, Bin::Shl, byte, three);
+            let mut x = self.s.m.bin(c, Bin::LShr, w, sh);
+            if width == 16 {
+                // A halfword at byte 3 of a dword takes its high byte from the next
+                // dword: read it only for the lanes that cross, so the others never
+                // touch memory past their field.
+                let mut crosses = self.s.m.cmp(c, pred::EQ, byte, three);
+                if let Some(g) = guard {
+                    crosses = self.s.m.bin(c, Bin::And, crosses, g);
+                }
+                let br = self.begin_guarded(Some(crosses));
+                let (cur, four, eight) = (self.cur, self.s.m.i32(4), self.s.m.i32(8));
+                let next = self.s.m.bin(cur, Bin::Add, at, four);
+                let hi = word(self, next);
+                let hi = self.s.m.bin(cur, Bin::Shl, hi, eight);
+                let both = self.s.m.bin(cur, Bin::Or, x, hi);
+                x = self.end_guarded(br, &[(both, x)])[0];
+            }
+            let c = self.cur;
+            let left = self.s.m.i32(32 - width);
+            let x = self.s.m.bin(c, Bin::Shl, x, left);
+            let mut x = self
+                .s
+                .m
+                .bin(c, if signed { Bin::AShr } else { Bin::LShr }, x, left);
+            if let Some(high) = half {
+                // One half of the register, the other as it was.
+                let k16 = self.s.m.i32(16);
+                let old = match inst.read(Reg::V(reg)) {
+                    Some(v) => self.i32_of(v)?,
+                    None => self.s.m.i32(0),
+                };
+                let (keep, field) = if high {
+                    let low = self.s.m.i32(0xFFFF);
+                    (
+                        self.s.m.bin(c, Bin::And, old, low),
+                        self.s.m.bin(c, Bin::Shl, x, k16),
+                    )
+                } else {
+                    let up = self.s.m.i32(0xFFFF_0000);
+                    let low = self.s.m.i32(0xFFFF);
+                    (
+                        self.s.m.bin(c, Bin::And, old, up),
+                        self.s.m.bin(c, Bin::And, x, low),
+                    )
+                };
+                x = self.s.m.bin(c, Bin::Or, keep, field);
+            }
+            self.write(inst, Reg::V(reg), x, guard);
             return Ok(());
         }
         if store {

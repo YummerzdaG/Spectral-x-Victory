@@ -52,6 +52,10 @@ pub(crate) struct IndexView {
 }
 
 /// What one title list has set, and what its host list was last given.
+/// The bytes of a root UAV the host brings up to date, lets the shaders
+/// write and copies back: a root view has no size of its own.
+const ROOT_UAV_BYTES: u64 = 1 << 20;
+
 #[derive(Default)]
 pub(crate) struct State {
     pipeline: usize,
@@ -95,6 +99,9 @@ pub(crate) struct State {
     lease: std::sync::Arc<crate::descriptor::lease::Lease>,
     /// A fresh table of the stage being bound could not be made.
     table_failed: bool,
+    /// Root UAVs bound as one-view tables in this list: (host heap, title
+    /// address) → dynamic slot.
+    root_uav_slots: std::collections::HashMap<(usize, u64), u32>,
 }
 
 impl Drop for State {
@@ -294,6 +301,7 @@ impl State {
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.fresh_tables.clear();
+        self.root_uav_slots.clear();
         if self.topology != 0 {
             self.set_topology(list, self.topology);
         }
@@ -881,6 +889,99 @@ impl State {
                     }
                 }
             }
+            for &(slot, param) in &stage.root_uavs {
+                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => {
+                        once!(slot, "a shader writes a root view the title did not set");
+                        None
+                    }
+                };
+                if !self.root_uav_table(list, address, param, compute) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Binds a root UAV as a one-view table: a raw view with unordered
+    /// access of the title buffer's host copy from `address`, at most
+    /// [`ROOT_UAV_BYTES`] long (a root view has no size; what the shaders
+    /// write there goes back to title memory after the submission, and a
+    /// write past it is dropped), or a null view (no address, or no host
+    /// copy). One slot per address per list. False if no dynamic slot could
+    /// be had (the draw is dropped).
+    fn root_uav_table(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        param: u32,
+        compute: bool,
+    ) -> bool {
+        let Some((heap, host)) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find_map(|h| h.host().filter(|x| !x.is_sampler()).map(|x| (h, x)))
+        else {
+            once!("a root UAV without a bound view heap: the draw is dropped");
+            return false;
+        };
+        let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
+        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        let index = match self.root_uav_slots.get(&key) {
+            Some(&index) => index,
+            None => {
+                let Some(index) = self.take_dynamic(host, key.0, 1) else {
+                    return false;
+                };
+                self.root_uav_slots.insert(key, index);
+                match &shadow {
+                    Some((a, s)) => {
+                        // SAFETY: a live buffer.
+                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        let offset = s.gpu(*a) - base;
+                        if offset.is_multiple_of(16) {
+                            let len = s.left(*a).min(ROOT_UAV_BYTES);
+                            host.raw_uav_at(index, &s.buffer, offset, len);
+                        } else {
+                            // Raw views start on 16 bytes; one from the
+                            // aligned start would shift every access.
+                            once!(
+                                address = format_args!("{a:#x}"),
+                                "a root UAV not on 16 bytes is not written"
+                            );
+                            host.null_raw_uav_at(index);
+                        }
+                    }
+                    None => {
+                        if let Some(a) = address {
+                            once!(
+                                address = format_args!("{a:#x}"),
+                                "a root UAV outside the title's buffers is not written"
+                            );
+                        }
+                        host.null_raw_uav_at(index);
+                    }
+                }
+                index
+            }
+        };
+        if let Some((a, s)) = &shadow {
+            let len = s.left(*a).min(ROOT_UAV_BYTES);
+            s.refresh(list, *a, len);
+            s.gpu_writes(list, *a, len);
+        }
+        let handle = host.gpu_handle(index);
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe {
+            if compute {
+                list.list.SetComputeRootDescriptorTable(param, handle);
+            } else {
+                list.list.SetGraphicsRootDescriptorTable(param, handle);
+            }
         }
         true
     }
@@ -965,7 +1066,8 @@ impl State {
                     let _ = write!(text, " [heap {index}: {slot}]");
                 }
             }
-            for &(slot, _) in stage.root_cbvs.iter().chain(&stage.root_srvs) {
+            let views = stage.root_cbvs.iter().chain(&stage.root_srvs);
+            for &(slot, _) in views.chain(&stage.root_uavs) {
                 if let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) {
                     let host = crate::shadow::find(*address, 1)
                         .map(|s| (s.gpu(*address), s.left(*address)));
@@ -2663,6 +2765,7 @@ mod tests_pr644 {
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
         };
         assert_eq!(host_shader.user_data_dwords(), 72);
 
@@ -2700,6 +2803,7 @@ mod tests_pr644 {
             }),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
         }];
 
         assert!(root_signature(&host.device, &params, &[], true).is_err());
