@@ -73,6 +73,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         prims: Vec::new(),
         mesh_stride: 0,
         linked_cols: None,
+        crumbs: None,
     })
     .expect("lower");
     // One access with each lane's own heap index, no wave operation.

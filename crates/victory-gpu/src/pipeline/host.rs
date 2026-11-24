@@ -588,6 +588,11 @@ impl HostPipeline {
                     return None;
                 }
             };
+        for (s, _) in &stages {
+            if crate::breadcrumb::enabled() {
+                crate::breadcrumb::note_stage(&s.container, &format!("{shaders:?}"));
+            }
+        }
         let code = |i: usize| {
             let linked = linked.as_ref().map(|(ms, ps)| if i == 0 { ms } else { ps });
             stages

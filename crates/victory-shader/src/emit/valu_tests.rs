@@ -256,6 +256,7 @@ fn try_lower_compute(native: &NativeProgram) -> Result<HostShader, String> {
         console_cf: false,
         per_lane_only: false,
         linked_cols: None,
+        crumbs: None,
     })
     .map_err(|e| format!("{e:?}"))?;
 
@@ -1541,6 +1542,7 @@ fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) 
     let io = io::raise(&p, &native).expect("io::raise");
     let st = structure::structure(&p).expect("structure");
     let lowered = lower::lower(&lower::Parts {
+        crumbs: None,
         linked_cols: None,
         per_lane_only: false,
         console_cf: false,
@@ -2617,6 +2619,7 @@ fn root_view_reads_stop_at_the_bound_size() {
     let io = io::raise(&p, &native).expect("io::raise");
     let st = structure::structure(&p).expect("structure");
     let lowered = lower::lower(&lower::Parts {
+        crumbs: None,
         linked_cols: None,
         per_lane_only: false,
         console_cf: false,
