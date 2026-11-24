@@ -1559,7 +1559,7 @@ fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) 
 
     let shader = HostShader {
         stride_table: false,
-        bvh_window: false,
+        bvh_window: lowered.bvh_window,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2634,7 +2634,7 @@ fn root_view_reads_stop_at_the_bound_size() {
     .expect("lower");
     let shader = HostShader {
         stride_table: false,
-        bvh_window: false,
+        bvh_window: lowered.bvh_window,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
