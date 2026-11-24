@@ -273,6 +273,7 @@ fn try_lower_compute_with(native: &NativeProgram, psv: Option<&[u8]>) -> Result<
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         bvh_window: lowered.bvh_window,
     };
@@ -1709,6 +1710,7 @@ fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) 
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -2785,6 +2787,7 @@ fn root_view_reads_stop_at_the_bound_size() {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
     };
     assert_eq!(shader.root_srvs, [2]);
     assert!(

@@ -130,6 +130,7 @@ fn build(wide: bool) -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         bvh_window: lowered.bvh_window,
     };
@@ -701,6 +702,7 @@ fn build_window() -> HostShader {
         static_samplers: Vec::new(),
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
         stride_table: lowered.stride_table,
         bvh_window: lowered.bvh_window,
     };
