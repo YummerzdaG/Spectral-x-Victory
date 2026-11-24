@@ -76,6 +76,9 @@ pub(crate) struct Lowered {
     /// IR block index where each `waveActiveBallot` was emitted.
     #[cfg(test)]
     pub ballot_ir_blocks: Vec<usize>,
+    /// Whether the program checks texel residency (`CheckAccessFullyMapped`).
+    #[cfg(test)]
+    pub tiled_resources: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2383,6 +2386,8 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             ballot_ir_blocks: self.ballot_ir_blocks,
+            #[cfg(test)]
+            tiled_resources: self.s.flags & flags::TILED_RESOURCES != 0,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -9862,10 +9867,19 @@ impl<'a> Lower<'a> {
         else {
             unreachable!()
         };
-        if *tfe || *lwe {
-            return Err("an image access with tfe or lwe");
+        if *lwe {
+            return Err("an image access with lwe");
         }
         let name = inst.name();
+        // TFE adds a status dword to the results of loads, samples and
+        // gathers (below); stores, atomics and queries return none.
+        if *tfe
+            && (name.starts_with("image_store")
+                || name.starts_with("image_atomic_")
+                || matches!(name, "image_get_resinfo" | "image_get_lod"))
+        {
+            return Err("tfe on an image store, atomic or query");
+        }
         // A load or sample with no channel enabled returns the first.
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
@@ -10589,6 +10603,27 @@ impl<'a> Lower<'a> {
                     _ => p[0],
                 })
                 .collect();
+        }
+        if *tfe {
+            // The texel-fail code in the dword after the data: zero when every
+            // texel read was resident, which on the host is DXIL's status
+            // having touched only mapped tiles (always, outside tiled
+            // resources).
+            // shortcut: a fail reads 1, whatever other bits the console sets
+            // (code that checks residency compares the dword with zero).
+            let status = self.s.m.extract(c, r, 4);
+            let i1t = self.s.t.i1;
+            let mapped = self.s.op(
+                c,
+                "checkAccessFullyMapped.i32",
+                Attr::ReadOnly,
+                i1t,
+                71,
+                &[status],
+            );
+            let (resident, failed) = (self.s.m.i32(0), self.s.m.i32(1));
+            xs.push(self.s.m.select(c, mapped, resident, failed));
+            self.s.flags |= flags::TILED_RESOURCES;
         }
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
