@@ -38,7 +38,7 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), audio codecs; planned: BCPack |
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |
-| `victory-profile` | opt-in profiling (`VICTORY_PROFILE`): frame times, scopes, caches, loads, memory |
+| `victory-profile` | opt-in profiling (`VICTORY_PROFILE`): frame times, scopes, caches, loads, memory; the on-screen panel's text and pixels |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
