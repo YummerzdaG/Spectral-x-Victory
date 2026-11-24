@@ -193,7 +193,7 @@ fn place(list: &HostList, start: u64, len: u64, source: u64) {
 
 /// `XboxBvh4Header` fields of the structure at `va`: its title range
 /// (the parent table may come first), if the header is one.
-fn header_range(va: u64) -> Option<(u64, u64)> {
+pub(crate) fn header_range(va: u64) -> Option<(u64, u64)> {
     if va == 0 || va % 256 != 0 || !crate::texture::committed(va as *const u8, 64) {
         return None;
     }
@@ -213,6 +213,14 @@ fn header_range(va: u64) -> Option<(u64, u64)> {
         va
     };
     Some((start, end - start))
+}
+
+/// The structure the builder writes over `[start, start + len)` (at the
+/// list's submission, before this copy).
+pub(crate) fn place_range(list: &HostList, start: u64, len: u64) {
+    if enabled() {
+        place(list, start, len, start);
+    }
 }
 
 /// The title built, refit or rehydrated the structure whose header is at

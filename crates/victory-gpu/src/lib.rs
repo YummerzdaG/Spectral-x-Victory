@@ -19,6 +19,8 @@
 mod capture;
 #[cfg(windows)]
 pub mod bvh_window;
+#[cfg(windows)]
+pub mod bvh_build;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

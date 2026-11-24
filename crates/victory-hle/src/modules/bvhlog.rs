@@ -13,9 +13,13 @@
 //! use the unwinding ABI: an exception passes through them to the title.
 //!
 //! With the BVH window on (victory-gpu `bvh_window`, the default), the
-//! thunks are bound without the log too: after the DLL's own build,
-//! rehydrate and copy, each destination structure is registered with the
-//! window (logging stays off unless `VICTORY_BVH_LOG=1`).
+//! thunks are bound without the log too (logging stays off unless
+//! `VICTORY_BVH_LOG=1`): builds, rehydrations and copies go to victory-gpu's
+//! `bvh_build`, which writes the structures in the console's layout at
+//! submission (PORTPort/DESIGN_raytracing.md, stage 3), instead of the DLL's
+//! GPU work, which does not translate. The DLL's prebuild sizes still bound
+//! what the builder may write. With `VICTORY_BVH_BUILD=0` the DLL runs as
+//! before and each destination is registered with the window after it.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -107,6 +111,59 @@ fn register(list: *mut u8, va: u64, src: Option<u64>) -> bool {
     #[cfg(not(windows))]
     {
         let _ = (list, va, src);
+        false
+    }
+}
+
+/// Our builder takes the build description at `d` (0x50 bytes), with the
+/// room the DLL's prebuild sizes give it.
+///
+/// # Safety
+/// `d` is the title's description.
+unsafe fn ours_build(this: This, list: *mut u8, d: *const u8) -> bool {
+    #[cfg(windows)]
+    {
+        if !victory_gpu::bvh_build::enabled() {
+            return false;
+        }
+        let pre: extern "system-unwind" fn(This, *const u8, *const u8, *mut u8) = real(4);
+        let mut sizes = [0u64; 3];
+        pre(this, d.wrapping_add(8), d.wrapping_add(0x40), sizes.as_mut_ptr().cast());
+        // SAFETY: the caller's.
+        unsafe { victory_gpu::bvh_build::build(list, d, sizes[0]) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (this, list, d);
+        false
+    }
+}
+
+/// Our builder takes the rehydration description at `d` (0x30 bytes).
+///
+/// # Safety
+/// `d` is the title's description.
+unsafe fn ours_rehydrate(list: *mut u8, d: *const u8) -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: the caller's.
+        unsafe { victory_gpu::bvh_build::rehydrate(list, d) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (list, d);
+        false
+    }
+}
+
+fn ours_copy(list: *mut u8, dst: u64, src: u64) -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::bvh_build::copy(list, dst, src)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (list, dst, src);
         false
     }
 }
@@ -352,6 +409,13 @@ extern "system-unwind" fn build(this: This, list: *mut u8, n: u32, descs: *const
     if detail {
         tracing::info!(target: "bvh", "bvh build list {list:?} count {n}\n{}", lines.join("\n"));
     }
+    // SAFETY: the title passes `n` descriptions of 0x50 bytes.
+    let taken = (0..n as usize)
+        .filter(|&k| unsafe { ours_build(this, list, descs.wrapping_add(0x50 * k)) })
+        .count();
+    if taken == n as usize {
+        return;
+    }
     let f: extern "system-unwind" fn(This, *mut u8, u32, *const u8) = real(2);
     f(this, list, n, descs);
     if window() {
@@ -369,6 +433,9 @@ extern "system-unwind" fn copy(this: This, list: *mut u8, dst: u64, src: u64, mo
     }
     if count(3) {
         tracing::info!(target: "bvh", "bvh copy list {list:?} dest {dst:#x} source {src:#x} mode {mode}");
+    }
+    if ours_copy(list, dst, src) {
+        return;
     }
     let f: extern "system-unwind" fn(This, *mut u8, u64, u64, u32) = real(3);
     f(this, list, dst, src, mode);
@@ -450,6 +517,18 @@ extern "system-unwind" fn rehydrate(
             }
         }
     });
+    // SAFETY: the title passes `n` descriptions of 0x30 bytes.
+    let taken = (0..n as usize)
+        .filter(|&k| unsafe { ours_rehydrate(list, descs.wrapping_add(0x30 * k)) })
+        .count();
+    if taken == n as usize {
+        if detail {
+            tracing::info!(target: "bvh", "bvh rehydrate list {list:?} count {n}: ours
+{}", lines.join("
+"));
+        }
+        return 0;
+    }
     let f: extern "system-unwind" fn(This, *mut u8, u32, *const u8, *const u64) -> i32 = real(5);
     let hr = f(this, list, n, descs, extra);
     if window() {
