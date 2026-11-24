@@ -90,7 +90,7 @@ enum Command {
         /// are listed as failures. Default: any wave size.
         #[arg(long, value_name = "MIN-MAX", value_parser = parse_lanes)]
         host_lanes: Option<(u32, u32)>,
-        /// Print one line per program and outcome.
+        /// Include runtime hashes and duplicate DXIL containers in the per-program listing.
         #[arg(long)]
         list: bool,
         /// Worker threads (default: every logical core).
