@@ -213,9 +213,51 @@ fn dump_on() -> bool {
     *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_TARGETS").is_some())
 }
 
+/// `VICTORY_SHOW_TARGET=<n>`: every frame shows the `n`th texture it
+/// rendered to or wrote (first-use order, the `<i>` of a target dump's file
+/// names) instead of what the title presents; frames with fewer targets show
+/// the title's own picture. A debugging view: it shows a buffer as it is
+/// (a G-buffer layer unlit, say), not a finished picture.
+pub(crate) fn show_index() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_SHOW_TARGET").ok()?.trim().parse().ok()?;
+        tracing::warn!(n, "VICTORY_SHOW_TARGET: showing a render target instead of the title's picture");
+        Some(n)
+    })
+}
+
+/// At the present of `frame` in show mode: the noted target to show, if the
+/// frame has that many. Clears the frame's list unless a dump still needs it.
+pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+    let n = show_index()?;
+    let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if frame.is_power_of_two() && frame >= 256 {
+        let list: Vec<String> = targets
+            .iter()
+            .enumerate()
+            .map(|(i, (_, c))| {
+                // SAFETY: a live resource.
+                let d = unsafe { c.texture.GetDesc() };
+                format!("{i}: {}x{} f{}", d.Width, d.Height, d.Format.0)
+            })
+            .collect();
+        tracing::info!(frame, ?list, "VICTORY_SHOW_TARGET: this frame's targets");
+    }
+    let pick = targets.get(n).map(|(_, c)| c.clone());
+    if !(dump_on() && listed(frame)) {
+        targets.clear();
+    }
+    pick
+}
+
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    if resource.is_null() {
+        return;
+    }
+    let dumping = dump_on() && listed(crate::queue::presented() + 1);
+    if !dumping && show_index().is_none() {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
