@@ -659,3 +659,28 @@ fn whole_wave_sections_in_partial_groups_still_stop() {
         );
     }
 }
+
+/// A waterfall loop over a wave64, as the title's culling producers use
+/// one: take the first remaining lane's value (`v_readfirstlane`), narrow
+/// EXEC to the lanes holding it (`v_cmpx_eq`), handle them once, drop them
+/// from the saved mask, and loop while any lane is left. Every lane is
+/// handled exactly once: v2 = (t & 3) + 16.
+#[test]
+fn waterfall_loops_handle_each_lane_once() {
+    let body = [
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x3602_0083, // v_and_b32 v1, 3, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        // loop:
+        0x7E12_0501, // v_readfirstlane_b32 s9, v1
+        0x7DA4_0209, // v_cmpx_eq_u32 exec, s9, v1
+        0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+        0x4A04_0490, // v_add_nc_u32 v2, 16, v2
+        0x898A_7E0A, // s_xor_b64 s[10:11], s[10:11], exec
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0xBF89_FFF9, // s_cbranch_execnz loop
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    console_flow_case("waterfall over t & 3", &body, 64, |t| (t & 3) + 16);
+}
