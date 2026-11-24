@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod lease;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -85,15 +87,18 @@ impl Heap {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        let h = self
-            .host
-            .get_or_init(|| host::HostHeap::new(self.samplers(), self.desc.count))
-            .as_ref()?;
-        let step = u64::from(increment(self.desc.kind)?);
-        for i in pending.drain(..) {
-            h.mirror(i, self.start + u64::from(i) * step, false);
-        }
-        Some(h)
+        // A recorder can take the fast path as soon as the OnceLock is
+        // initialized. Publish only after replaying the queued writes.
+        self.host
+            .get_or_init(|| {
+                let step = u64::from(increment(self.desc.kind)?);
+                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                for i in pending.drain(..) {
+                    h.mirror(i, self.start + u64::from(i) * step, false);
+                }
+                Some(h)
+            })
+            .as_ref()
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
@@ -233,6 +238,28 @@ impl RtvRecord {
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn rtv_mips(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    desc: Option<&windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC>,
+) -> Option<std::ops::Range<u32>> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RTV_DIMENSION_TEXTURE2D;
+    let count = crate::host::color_mip_count(texture)?;
+    let mip = match desc {
+        None => 0,
+        Some(desc) if desc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the view dimension selects this union member.
+            let view = unsafe { desc.Anonymous.Texture2D };
+            if view.PlaneSlice != 0 {
+                return None;
+            }
+            view.MipSlice
+        }
+        Some(_) => return None,
+    };
+    (mip < count).then(|| mip..mip + 1)
 }
 
 /// Device method: records the view at `handle` (descriptor memory).

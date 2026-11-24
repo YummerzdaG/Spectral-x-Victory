@@ -44,6 +44,7 @@ impl SigElement {
             18 => 68,
             19 => 67,
             20 => 69,
+            28 => 23, // barycentrics
             30 => 25, // cull primitive
             _ => 0,
         }
@@ -60,6 +61,47 @@ impl SigElement {
 
     fn mask(&self) -> u8 {
         ((1u8 << self.cols) - 1) << self.col
+    }
+}
+
+/// The console packs elements of different interpolation modes into one
+/// row (a constant front face beside a linear coordinate, say); DXIL needs
+/// one mode per row. Each later mode of a row moves to a free row of its
+/// own, shared by that row's elements of the mode. Code addresses elements
+/// by id and stages link by semantic, so only the signatures change.
+/// Elements without a mode (0) are left where they are.
+pub(crate) fn separate_interpolation(elements: &mut [SigElement]) {
+    let mut next = elements
+        .iter()
+        .filter_map(|e| e.row)
+        .max()
+        .map_or(0, |r| r + 1);
+    // (row, the row's first mode)
+    let mut first: Vec<(u32, u8)> = Vec::new();
+    // ((old row, mode), new row)
+    let mut moved: Vec<((u32, u8), u32)> = Vec::new();
+    for e in elements.iter_mut() {
+        let (Some(row), mode) = (e.row, e.interp) else {
+            continue;
+        };
+        if mode == 0 {
+            continue;
+        }
+        match first.iter().find(|f| f.0 == row) {
+            None => first.push((row, mode)),
+            Some(&(_, m)) if m == mode => {}
+            Some(_) => {
+                let to = match moved.iter().find(|m| m.0 == (row, mode)) {
+                    Some(&(_, to)) => to,
+                    None => {
+                        moved.push(((row, mode), next));
+                        next += 1;
+                        next - 1
+                    }
+                };
+                e.row = Some(to);
+            }
+        }
     }
 }
 
@@ -404,7 +446,38 @@ mod tests {
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
     }
 
-    fn element(row: u32, col: u8, cols: u8) -> SigElement {
+    fn element(name: &str, row: u32, col: u8, interp: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage: 1,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn rows_of_mixed_interpolation_are_separated() {
+        let mut e = vec![
+            element("A", 0, 0, 2),
+            element("B", 0, 1, 1),
+            element("C", 1, 0, 2),
+            element("D", 0, 2, 1),
+            element("E", 0, 3, 2),
+            element("F", 1, 1, 0),
+        ];
+        separate_interpolation(&mut e);
+        let rows: Vec<u32> = e.iter().map(|e| e.row.unwrap()).collect();
+        // B and D (constant) share a new row; A and E stay; F has no mode.
+        assert_eq!(rows, [0, 2, 1, 2, 0, 1]);
+    }
+
+    fn element_cols(row: u32, col: u8, cols: u8) -> SigElement {
         SigElement {
             name: "TEXCOORD".into(),
             index: row,
@@ -422,8 +495,8 @@ mod tests {
     #[test]
     fn mesh_output_size_counts_components_and_aligned_maxima() {
         // Components, not rows: 4 + 3 + 1 (two elements share row 1) and 2.
-        let vertex = [element(0, 0, 4), element(1, 0, 3), element(1, 3, 1)];
-        let primitive = [element(0, 0, 2)];
+        let vertex = [element_cols(0, 0, 4), element_cols(1, 0, 3), element_cols(1, 3, 1)];
+        let primitive = [element_cols(0, 0, 2)];
         assert_eq!(
             mesh_output_bytes(&vertex, &primitive, 64, 128),
             4 * (8 * 64 + 2 * 128)
@@ -436,7 +509,7 @@ mod tests {
         assert_eq!(mesh_output_bytes(&[], &[], 256, 256), 0);
         // 32 components at 256 vertices are the limit itself; a primitive
         // output on top passes it.
-        let rows: Vec<SigElement> = (0..8).map(|r| element(r, 0, 4)).collect();
+        let rows: Vec<SigElement> = (0..8).map(|r| element_cols(r, 0, 4)).collect();
         assert_eq!(mesh_output_bytes(&rows, &[], 256, 256), MESH_OUTPUT_LIMIT);
         let over = mesh_output_bytes(&rows, &primitive, 256, 1);
         assert_eq!(over, MESH_OUTPUT_LIMIT + 4 * 2 * 32);

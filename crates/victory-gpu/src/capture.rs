@@ -264,7 +264,8 @@ pub(crate) fn save_read_back(
         if buffer.Map(0, None, Some(&mut data)).is_err() {
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
+        // The readback starts at offset zero. Its last row can end before a full pitch.
+        let len = buffer.GetDesc().Width as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
         buffer.Unmap(0, None);
@@ -292,8 +293,8 @@ fn dump_on() -> bool {
 /// the title's own picture. `VICTORY_SHOW_TARGET=busiest`: the displayable
 /// target (8-bit, 10-bit or 16-bit float colour, 16:9, at least 1280 wide) bound
 /// most often (render-target binds and UAV uses, not draws), usually a G-buffer layer
-/// in a world frame. Only textures the swap chain copy can take (one mip level,
-/// one array slice) are shown, in either mode. A debugging
+/// in a world frame. Only textures the swap chain copy can take (single-sampled 2D,
+/// one mip level, one array slice) are shown, in either mode. A debugging
 /// view: it shows a buffer as it is (a G-buffer layer unlit, say), not a
 /// finished picture.
 #[derive(Clone, Copy)]
@@ -341,13 +342,19 @@ pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTe
         tracing::info!(frame, ?list, "VICTORY_SHOW_TARGET: this frame's targets");
     }
     let pick = match show {
-        Show::Index(n) => targets.get(n).filter(|(_, c)| presentable(c)).map(|(_, c)| c.clone()),
+        Show::Index(n) => targets
+            .get(n)
+            .filter(|(_, c)| {
+                // SAFETY: a live resource.
+                presentable(&unsafe { c.texture.GetDesc() })
+            })
+            .map(|(_, c)| c.clone()),
         Show::Busiest => targets
             .iter()
             .filter(|(_, c)| {
                 // SAFETY: a live resource.
                 let d = unsafe { c.texture.GetDesc() };
-                presentable(c)
+                presentable(&d)
                     && d.Width >= 1280
                     // Screen-shaped (16:9): not a shadow map, which is bound more often.
                     && d.Width * 9 == u64::from(d.Height) * 16
@@ -363,12 +370,12 @@ pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTe
     pick
 }
 
-/// Whether the swap chain copy can take `c` (`CopyResource` needs one mip
-/// level and one array slice, like the back buffer's).
-fn presentable(c: &crate::resource::HostTexture) -> bool {
-    // SAFETY: a live resource.
-    let d = unsafe { c.texture.GetDesc() };
-    d.MipLevels == 1 && d.DepthOrArraySize == 1
+/// Checks the resource shape required by the swap-chain copy.
+fn presentable(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.MipLevels == 1
+        && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1
 }
 
 /// Notes a title texture the frame being built renders to or writes.
@@ -735,7 +742,7 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), buffer.GetDesc().Width as usize);
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
@@ -791,7 +798,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             }
             return Some(out);
         }
-        87..=93 => {
+        // B8G8R8A8 and B8G8R8X8 (89 is R10G10B10_XR_BIAS_A2, below).
+        87 | 88 | 90..=93 => {
             for y in 0..h {
                 for x in 0..w {
                     let p = px(x, y, 4);
@@ -800,7 +808,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             }
             return Some(out);
         }
-        23..=25 => (4, Box::new(move |b| {
+        23..=25 | 89 => (4, Box::new(move |b| {
             let v = u32_at(b, 0);
             [(v & 0x3ff) as f32, (v >> 10 & 0x3ff) as f32, (v >> 20 & 0x3ff) as f32]
         })),
@@ -808,7 +816,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             let v = u32_at(b, 0);
             [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)]
         })),
-        9..=11 => (8, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), half(u16_at(b, 2))])),
+        9..=10 => (8, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), half(u16_at(b, 2))])),
+        11..=14 => (8, Box::new(move |b| [0, 1, 2].map(|i| f32::from(u16_at(b, i))))),
         33..=34 => (4, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), 0.0])),
         1..=2 => (16, Box::new(move |b| {
             [0, 1, 2].map(|i| f32::from_bits(u32_at(b, i)))
@@ -1007,5 +1016,42 @@ mod tests {
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);
+    }
+
+    #[test]
+    fn swap_copy_requires_one_single_sampled_2d_subresource() {
+        let mut d = super::D3D12_RESOURCE_DESC {
+            Dimension: super::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            MipLevels: 1,
+            DepthOrArraySize: 1,
+            SampleDesc: super::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(super::presentable(&d));
+        d.MipLevels = 4;
+        assert!(!super::presentable(&d));
+        d.MipLevels = 1;
+        d.DepthOrArraySize = 2;
+        assert!(!super::presentable(&d));
+        d.DepthOrArraySize = 1;
+        d.SampleDesc.Count = 4;
+        assert!(!super::presentable(&d));
+        d.SampleDesc.Count = 1;
+        d.Dimension = super::D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!super::presentable(&d));
+    }
+
+    /// R16G16B16A16_UNORM is integers, not half floats; 89 is 10:10:10:2,
+    /// not B8G8R8A8.
+    #[test]
+    fn unorm16_and_xr_bias_targets_decode_as_their_formats() {
+        // Red 0x8000 (a half-float -0), green 0x4000, blue 0.
+        let unorm16 = [0x00, 0x80, 0x00, 0x40, 0, 0, 0xff, 0xff];
+        assert_eq!(super::to_rgba(11, 1, 1, 8, &unorm16), Some(vec![255, 127, 0, 255]));
+        // Red 0x3ff, green 0x1ff, blue 0, alpha 3.
+        let xr = (0x3ffu32 | 0x1ff << 10 | 3 << 30).to_le_bytes();
+        assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
+        // B8G8R8A8 still swaps to RGBA.
+        assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
     }
 }

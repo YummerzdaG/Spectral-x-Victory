@@ -22,8 +22,13 @@ pub(crate) mod flags {
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
+    pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_INT64_ON_TYPED_RESOURCE: u64 = 1 << 27;
+    /// DXIL 1.2 native 16-bit data types and buffer operations (SM 6.2+).
+    /// DXIL: 16-bit types are used (with NATIVE_LOW_PRECISION: native ones).
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
     pub const ATOMIC_INT64_ON_HEAP_RESOURCE: u64 = 1 << 32;
@@ -337,7 +342,7 @@ impl Shader {
     }
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
-    /// the index may differ between lanes (`NonUniformResourceIndex`).
+    /// the index may differ between lanes (`NonUniformResourceIndex`, #566).
     /// Out-of-bounds indices (e.g. garbage/negative values from dropped
     /// passes) are clamped to slot 0 so `ResourceDescriptorHeap` /
     /// `SamplerDescriptorHeap` reads cannot page-fault the host GPU past the
@@ -383,6 +388,8 @@ impl Shader {
         LAST.with(|l| *l.borrow_mut() = summary);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        container::separate_interpolation(&mut self.inputs);
+        container::separate_interpolation(&mut self.outputs);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -667,6 +674,12 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_INT64_ON_HEAP_RESOURCE != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::BARYCENTRICS != 0 {
+            features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
