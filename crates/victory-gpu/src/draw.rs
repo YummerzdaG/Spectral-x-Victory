@@ -71,6 +71,8 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
+    /// Current depth bounds range (min, max).
+    pub(crate) depth_bounds: (f32, f32),
     /// Tables made afresh in this list: (table, what it holds) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u64), u32>,
@@ -586,6 +588,10 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         crate::producers::set_reader(&p.name);
+        if let Some((min, max)) = p.depth_bounds {
+            self.depth_bounds = (min, max);
+            depth_bounds(list, min, max);
+        }
         for stage in &p.stages {
             let t = stage.translated();
             self.table_failed = false;
@@ -2534,6 +2540,7 @@ mod tests_pr644 {
             inputs: Vec::new(),
             name: "spilled-user-data-test".to_owned(),
             strip_cut: windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            depth_bounds: None,
         };
 
         let (out_buf, out_ptr) = host.shared_buffer(256).expect("shared buffer");
@@ -2657,5 +2664,12 @@ mod tests_pr644 {
             ]
         );
         drop((view_heap, sampler_heap));
+    }
+}
+
+pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
+    if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+        // SAFETY: an open list.
+        unsafe { list1.OMSetDepthBounds(min, max) };
     }
 }
