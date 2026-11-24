@@ -183,6 +183,29 @@ unsafe fn rehydrate_inputs_unreadable(d: *const u8) -> Option<&'static str> {
             }
             if big > top {
                 let total = PAST_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if total <= 8 {
+                    // SAFETY: the index buffer is readable (checked above).
+                    let first: Vec<u16> = (0..u64::from(ic).min(24))
+                        .map(|k| unsafe { ((ib + 2 * k) as *const u16).read_unaligned() })
+                        .collect();
+                    let verts: Vec<String> = if readable(vb, 64) {
+                        // SAFETY: just checked.
+                        (0..8u64)
+                            .map(|k| {
+                                format!("{:08x}", unsafe {
+                                    u32_at(vb as *const u8, 4 * k as usize)
+                                })
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    tracing::info!(
+                        target: "bvh",
+                        "bvh rehydrate geometry {g} data: indices {first:?}; vertex dwords [{}]",
+                        verts.join(" ")
+                    );
+                }
                 if total <= 32 || total.is_power_of_two() {
                     tracing::info!(
                         target: "bvh",
