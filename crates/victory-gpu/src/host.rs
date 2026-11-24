@@ -405,6 +405,9 @@ pub(crate) struct HostList {
     kept_dynamic: Mutex<Vec<(usize, u32, u32)>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: Mutex<std::collections::BTreeSet<String>>,
+    /// Draws and dispatches recorded (pipeline binds), for grouping lists
+    /// into submissions.
+    work: std::sync::atomic::AtomicU32,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted.
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
@@ -735,6 +738,7 @@ impl Host {
                 kept_uploads: Mutex::default(),
                 kept_dynamic: Mutex::default(),
                 pipelines: Mutex::default(),
+                work: Default::default(),
                 budget: OnceLock::new(),
                 rect_scratch: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -772,13 +776,32 @@ impl Host {
             batch.copy_back
         };
         let prepared = std::time::Instant::now();
-        // Slicing: each list (prelude + list) submitted on its own with fence sync.
-        // This resets the Windows WDDM 2.0-second TDR watchdog between lists,
-        // preventing DXGI_ERROR_DEVICE_RESET / HUNG on large submissions.
-        let groups: Vec<&[Option<ID3D12CommandList>]> = firsts
+        // Slicing: lists (prelude + list) go to the queue in groups, each
+        // waited for with the fence: the host resets the device when one
+        // submission runs for about 2 s, so heavy lists go on their own.
+        // Consecutive lists share one ExecuteCommandLists while their draws
+        // and dispatches stay within `VICTORY_SUBMIT_WORK` (default 512; 0:
+        // every list on its own, as before): the segments a list's memory
+        // waits split it into are often empty, and a wait per list costs a
+        // round trip (#1023: 122 slow empty lists in a 15-min run).
+        let budget = submit_work();
+        let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut from, mut work) = (0, 0u32);
+        for (i, run) in runs.iter().enumerate() {
+            let w = run.work.load(Ordering::Relaxed);
+            if i > from && (budget == 0 || work.saturating_add(w) > budget || i - from >= 64) {
+                spans.push(from..i);
+                (from, work) = (i, 0);
+            }
+            work = work.saturating_add(w);
+        }
+        if from < runs.len() {
+            spans.push(from..runs.len());
+        }
+        let end_of = |run: usize| firsts.get(run).copied().unwrap_or(lists.len());
+        let groups: Vec<&[Option<ID3D12CommandList>]> = spans
             .iter()
-            .zip(firsts.iter().skip(1).chain([&lists.len()]))
-            .map(|(&a, &b)| &lists[a..b])
+            .map(|r| &lists[end_of(r.start)..end_of(r.end)])
             .collect();
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
@@ -801,17 +824,29 @@ impl Host {
             if list_started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
-                tracing::warn!(ms = list_started.elapsed().as_millis(), commands, "slow host list");
-                for (ms, op) in runs[i].slowest(frequency, 6) {
-                    tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                let span = &runs[spans[i].clone()];
+                let commands: usize = span
+                    .iter()
+                    .map(|r| r.notes.lock().unwrap_or_else(|e| e.into_inner()).len())
+                    .sum();
+                tracing::warn!(
+                    ms = list_started.elapsed().as_millis(),
+                    commands,
+                    lists = span.len(),
+                    "slow host list"
+                );
+                for run in span {
+                    for (ms, op) in run.slowest(frequency, 6) {
+                        tracing::warn!("slow list command, {ms:.1} ms: {op}");
+                    }
                 }
             }
             // SAFETY: a plain query - check device removal immediately after each list.
             if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                 fail(format_args!(
-                    "host GPU device removed during list {i} of {} (submission of {} lists){}{}",
+                    "host GPU device removed during group {i} of {} (lists {:?} of a submission of {}){}{}",
                     groups.len(),
+                    spans[i],
                     runs.len(),
                     self.removal_data(runs),
                     last_notes(runs)
@@ -1201,6 +1236,7 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.buffer_states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.work.store(0, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -1404,6 +1440,7 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.work.fetch_add(1, Ordering::Relaxed);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -3095,4 +3132,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             before.as_secs_f64() / after.as_secs_f64()
         );
     }
+}
+
+/// Draws and dispatches one ExecuteCommandLists may carry
+/// (`VICTORY_SUBMIT_WORK`, default 512; 0: one list per submission).
+fn submit_work() -> u32 {
+    static WORK: OnceLock<u32> = OnceLock::new();
+    *WORK.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_WORK")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(512)
+    })
 }
