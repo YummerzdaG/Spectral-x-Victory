@@ -231,6 +231,7 @@ impl Staging {
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
+        victory_profile::record!("gpu", "texture refresh", read, started.elapsed());
     }
 
     /// Returns the bytes of title memory read.
@@ -241,8 +242,10 @@ impl Staging {
         let last = &mut *last;
         if let Some((now, written)) = crate::watch::writes(start, start + size, false) {
             if last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                victory_profile::cache!("gpu", "detiled textures", Hit);
                 return 0;
             }
+            victory_profile::cache!("gpu", "detiled textures", Miss);
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             let mut read = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,6 +296,11 @@ impl Staging {
                 };
                 add(counter, size as u64);
             }
+        }
+        if update == UnwatchedUpdate::Reuse {
+            victory_profile::cache!("gpu", "detiled textures", Hit);
+        } else {
+            victory_profile::cache!("gpu", "detiled textures", Miss);
         }
         size
     }
