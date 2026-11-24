@@ -8281,6 +8281,9 @@ mod tests {
             half: false,
         };
         lower(&Parts {
+            per_lane_only: false,
+            console_cf: false,
+            target: super::super::Target::ANY,
             native: &native,
             p: &p,
             st: &st,
