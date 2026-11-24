@@ -233,19 +233,33 @@ impl HostHeap {
                     return None;
                 }
             }
-        } else if let Ok(heap) = make(count + DYNAMIC) {
+        } else if let Some(total) = count.checked_add(DYNAMIC)
+            && let Ok(heap) = make(total)
+        {
             (heap, count, DYNAMIC)
+        } else if count.saturating_add(DYNAMIC) > PORTABLE_VIEWS
+            && let Ok(heap) = make(PORTABLE_VIEWS)
+        {
+            // shortcut: title slots past `PORTABLE_VIEWS - DYNAMIC` are left
+            // out ("title slot past the host heap" names the highest seen);
+            // the full `DYNAMIC` range keeps draws from running out of
+            // dynamic slots on 1M-capped hosts (#1496, #1548), which the title did at 2^17 while no title slot passed 869k.
+            tracing::warn!(
+                count,
+                capped = PORTABLE_VIEWS - DYNAMIC,
+                dynamic = DYNAMIC,
+                "host view heap capped at {PORTABLE_VIEWS}"
+            );
+            (heap, PORTABLE_VIEWS - DYNAMIC, DYNAMIC)
         } else {
-            match make(count + MIN_DYNAMIC) {
-                Ok(heap) => (heap, count, MIN_DYNAMIC),
-                Err(e) if count + MIN_DYNAMIC > PORTABLE_VIEWS => {
-                    // shortcut: descriptors past the host's limit are left
-                    // out; a title that reaches them needs remapping.
-                    tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
-                    (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - MIN_DYNAMIC, MIN_DYNAMIC)
-                }
-                Err(e) => {
+            match count.checked_add(MIN_DYNAMIC).map(make) {
+                Some(Ok(heap)) => (heap, count, MIN_DYNAMIC),
+                Some(Err(e)) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
+                None => {
+                    tracing::warn!(count, sampler, "descriptor heap count overflow");
                     return None;
                 }
             }
@@ -1763,9 +1777,12 @@ mod tests {
         let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS + 1) else {
             return;
         };
+        // The fork's BVH-window slot (and the breadcrumb UAV, when on) come
+        // off the dynamic range.
+        let dynamic = heap.dynamic + 1 + u32::from(heap.crumb);
         assert!(
-            heap.dynamic == DYNAMIC
-                || (heap.dynamic == MIN_DYNAMIC && heap.count == PORTABLE_VIEWS - MIN_DYNAMIC)
+            dynamic == DYNAMIC
+                || (dynamic == MIN_DYNAMIC && heap.count == PORTABLE_VIEWS - MIN_DYNAMIC)
         );
     }
 
@@ -1805,5 +1822,18 @@ mod tests {
         assert_eq!(unsafe { desc.Anonymous.Buffer.NumElements }, 2);
 
         crate::shadow::unregister(resource_id, start);
+    }
+
+    /// A title heap that hits `PORTABLE_VIEWS` keeps the full `DYNAMIC`
+    /// range (`2^18` slots) rather than shrinking to `MIN_DYNAMIC`.
+    #[test]
+    fn capped_heap_keeps_full_dynamic_range() {
+        let Some(heap) = HostHeap::new(false, PORTABLE_VIEWS) else {
+            return; // no host GPU
+        };
+        // Less the fork's BVH-window slot and the breadcrumb UAV, when on.
+        let reserved = 1 + u32::from(heap.crumb);
+        assert_eq!(heap.dynamic + reserved, DYNAMIC);
+        assert!(heap.count + heap.dynamic + reserved >= PORTABLE_VIEWS);
     }
 }
