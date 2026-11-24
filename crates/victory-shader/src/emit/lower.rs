@@ -6245,7 +6245,28 @@ impl<'a> Lower<'a> {
             }
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                // A descriptor dword with no host value spilled where only
+                // descriptor uses read it back (see
+                // `resource::Resources::descriptor_spills`): the lane keeps
+                // its old value, so the other lanes' spills stay readable.
+                let a = match s(self, 0) {
+                    Err(_)
+                        if self.x.res.descriptor_spills.iter().any(|&(b, i)| {
+                            std::ptr::eq(&self.x.p.blocks[b].insts[i], inst)
+                        }) =>
+                    {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("a lane write");
+                        };
+                        let old = match inst.read(Reg::V(reg)) {
+                            Some(o) => self.i32_of(o)?,
+                            None => self.s.m.i32(0),
+                        };
+                        return int(self, old);
+                    }
+                    a => a?,
+                };
+                let lane = s(self, 1)?;
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a lane write");
                 };

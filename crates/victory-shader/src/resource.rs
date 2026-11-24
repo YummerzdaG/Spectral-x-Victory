@@ -131,6 +131,12 @@ pub struct Resources {
     /// Some address is a pointer into the code's constant tables chosen by a
     /// phi (or a first-lane read): the emitter then lowers `s_getpc_b64`.
     pub code_pointers: bool,
+    /// `v_writelane_b32` spills of descriptor dwords whose every read back
+    /// (`v_readlane_b32` of that lane, then copies) is used as a descriptor
+    /// only: the lowering keeps the lane's old value when the dword has no
+    /// host value (a descriptor's words), instead of losing the whole VGPR
+    /// (the other lanes spill other SGPRs).
+    pub descriptor_spills: Vec<Site>,
 }
 
 /// Waterfall loops over descriptors that differ between lanes: each pass
@@ -279,6 +285,7 @@ pub fn track(
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     out.code_pointers = t.code_pointers.get();
+    out.descriptor_spills = t.descriptor_spills(&out.descriptors);
     if t.lanes.is_none() {
         return Ok(out);
     }
@@ -827,10 +834,26 @@ impl<'a> Tracer<'a> {
     /// `hi` is `high` (0 for a table), possibly plus a carry.
     fn high_half(&self, hi: Term, high: Option<Value>) -> bool {
         let want = high.map_or(Term::Const(0), Term::Value);
-        hi == want
-            || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
-                |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
-            ))
+        let direct = |hi: Term| {
+            hi == want
+                || matches!(hi, Term::Value(v) if self.sop2(v, &["s_addc_u32"]).is_some_and(
+                    |(_, [a, b])| a == want && b == Term::Const(0) || b == want && a == Term::Const(0)
+                ))
+        };
+        if direct(hi) {
+            return true;
+        }
+        // A join where the other edges leave the register undefined (see
+        // [`Tracer::past_undefined`]): the high half set inside a branch.
+        let Some((b, i)) = self.phi_site(hi) else {
+            return false;
+        };
+        let args = &self.p.blocks[b].phis[i].args;
+        let terms: Vec<Term> = args.iter().map(|&a| self.origin(a)).collect();
+        terms.iter().any(|&t| direct(t))
+            && terms
+                .iter()
+                .all(|&t| direct(t) || t == hi || self.undefined_word(t))
     }
 
     /// `hi` adds something (with carry) to `high`: `s_addc_u32` or
@@ -1025,20 +1048,128 @@ impl<'a> Tracer<'a> {
         }
         joins.push(block);
         let phis = &self.p.blocks[block].phis;
-        let args = (0..self.p.blocks[block].preds.len())
-            .map(|j| {
-                let edge: Vec<Term> = words
-                    .iter()
-                    .map(|&w| match self.phi_site(w) {
-                        Some((_, i)) => self.origin(phis[i].args[j]),
-                        None => w,
-                    })
-                    .collect();
-                self.classify(&edge, joins, known)
-            })
-            .collect::<Result<_, _>>();
+        let mut args = Vec::new();
+        let mut first_err = None;
+        for j in 0..self.p.blocks[block].preds.len() {
+            let edge: Vec<Term> = words
+                .iter()
+                .map(|&w| match self.phi_site(w) {
+                    Some((_, i)) => self.origin(phis[i].args[j]),
+                    None => w,
+                })
+                .collect();
+            match self.classify(&edge, joins, known) {
+                Ok(s) => args.push(Some(s)),
+                // An edge that leaves the registers undefined: see
+                // [`Tracer::past_undefined`].
+                Err(e) if edge.iter().all(|&w| self.undefined_word(w)) => {
+                    first_err.get_or_insert(e);
+                    args.push(None);
+                }
+                Err(e) => {
+                    joins.pop();
+                    return Err(first_err.unwrap_or(e));
+                }
+            }
+        }
         joins.pop();
-        Ok(Some(Source::Phi { block, args: args? }))
+        if let Some(e) = first_err {
+            return self.past_undefined(&args).map(Some).ok_or(e);
+        }
+        let args = args.into_iter().flatten().collect();
+        Ok(Some(Source::Phi { block, args }))
+    }
+
+    /// The one source of a join where the edges that bring no descriptor
+    /// (`None`) leave its registers undefined: every word there is a stale
+    /// entry value (an SGPR that holds no root parameter) or a lane mask.
+    /// The console compiler sets a descriptor up inside a branch that the
+    /// lanes needing it take (or that is skipped when no lane does) and
+    /// reuses the registers on the other path, so an access after the join
+    /// on that path reads whatever they hold: any value, so the other
+    /// edges' one. Only sources the lowering can make at the access (a
+    /// constant, a static load from entry registers, a root descriptor) are
+    /// taken, and only when the other edges agree.
+    // shortcut: a lane that used the undefined registers would read garbage
+    // on the console too; taken as a path no lane that needs the result runs.
+    fn past_undefined(&self, args: &[Option<Source>]) -> Option<Source> {
+        let mut found: Option<&Source> = None;
+        for s in args.iter().flatten() {
+            if found.is_some_and(|f| f != s) {
+                return None;
+            }
+            found = Some(s);
+        }
+        found.filter(|s| self.anywhere(s)).cloned()
+    }
+
+    /// A dword no descriptor comes from: an entry SGPR that holds no root
+    /// parameter, or a lane mask.
+    fn undefined_word(&self, w: Term) -> bool {
+        let Term::Value(v) = w else { return false };
+        match self.inputs[v.0 as usize] {
+            Some(reg) => self.param_of(reg).is_none(),
+            None => self.lane_mask(v, 0),
+        }
+    }
+
+    /// `v` is a lane mask: a compare's result, a saved EXEC, or a bitwise
+    /// operation of masks, EXEC and VCC.
+    fn lane_mask(&self, v: Value, depth: u32) -> bool {
+        const LOGIC: [&str; 9] = [
+            "s_and_", "s_or_", "s_xor_", "s_andn2_", "s_orn2_", "s_nand_", "s_nor_", "s_xnor_",
+            "s_not_",
+        ];
+        let Some(inst) = self.def(v) else {
+            return false;
+        };
+        let name = inst.name();
+        if name.starts_with("v_cmp") || name.contains("_saveexec_") {
+            return true;
+        }
+        if depth > 8 || !LOGIC.iter().any(|p| name.starts_with(p)) {
+            return false;
+        }
+        let Fields::Sop { src, .. } = &inst.fields else {
+            return false;
+        };
+        let k = inst.writes.iter().position(|w| w.1 == v).unwrap_or(0) as u8;
+        src.iter().all(|op| match *op {
+            Operand::Scalar { code, .. } if code == EXEC || code == crate::ir::VCC => true,
+            Operand::Scalar { code, .. } => inst.read(Reg::S(code + k)).is_some_and(
+                |x| matches!(self.origin(x), Term::Value(y) if self.lane_mask(y, depth + 1)),
+            ),
+            Operand::Const(c) => matches!(inline(c), Some(0 | u32::MAX)),
+            _ => false,
+        })
+    }
+
+    /// Whether the lowering can make `source` at any access: its registers
+    /// are entry values or constants.
+    fn anywhere(&self, source: &Source) -> bool {
+        match source {
+            Source::Constant(_) => true,
+            Source::Built { address, .. } => {
+                address.dynamic.is_none() && address.param < self.layout.len()
+            }
+            Source::Loaded { load, .. } => {
+                let li = self.inst(*load);
+                let Fields::Smem { base, soffset, .. } = &li.fields else {
+                    return false;
+                };
+                let entry = |op: &Operand| match *op {
+                    Operand::Scalar { code: NULL, .. } | Operand::Const(_) | Operand::Literal(_) => {
+                        true
+                    }
+                    Operand::Scalar { code, .. } => li
+                        .read(Reg::S(code))
+                        .is_some_and(|x| self.inputs[x.0 as usize].is_some()),
+                    _ => false,
+                };
+                entry(base) && entry(soffset)
+            }
+            _ => false,
+        }
     }
 
     fn phi_site(&self, word: Term) -> Option<Site> {
@@ -1764,7 +1895,149 @@ enum Moved {
     Value(Value),
 }
 
+/// Where a value is read: by an instruction (as a register), or by a phi.
+#[derive(Clone, Copy)]
+enum Reader {
+    Inst(Site, Reg),
+    Phi(Value),
+}
+
 impl Tracer<'_> {
+    /// See [`Resources::descriptor_spills`].
+    fn descriptor_spills(&self, descriptors: &[Descriptor]) -> Vec<Site> {
+        let loads: Vec<Site> = descriptors
+            .iter()
+            .flat_map(|d| d.source.leaves())
+            .filter_map(|l| match *l {
+                Source::Loaded { load, .. } => Some(load),
+                _ => None,
+            })
+            .collect();
+        let mut readers: Vec<Vec<Reader>> = vec![Vec::new(); self.origin.len()];
+        let mut writelanes = Vec::new();
+        for (b, block) in self.p.blocks.iter().enumerate() {
+            for phi in &block.phis {
+                for &a in &phi.args {
+                    readers[a.0 as usize].push(Reader::Phi(phi.value));
+                }
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                for &(r, v) in &inst.reads {
+                    readers[v.0 as usize].push(Reader::Inst((b, i), r));
+                }
+                if inst.name() == "v_writelane_b32" {
+                    writelanes.push((b, i));
+                }
+            }
+        }
+        if writelanes.is_empty() {
+            return Vec::new();
+        }
+        let mut proven = std::collections::HashMap::new();
+        writelanes
+            .into_iter()
+            .filter(|&w| {
+                let inst = self.inst(w);
+                let Fields::Valu(f) = &inst.fields else {
+                    return false;
+                };
+                let (Some(&Operand::Scalar { code, .. }), Some(lane)) =
+                    (f.src.first(), f.src.get(1).copied().and_then(lane_of))
+                else {
+                    return false;
+                };
+                let Some(Term::Value(y)) = inst.read(Reg::S(code)).map(|x| self.origin(x)) else {
+                    return false;
+                };
+                if !self.defs[y.0 as usize].is_some_and(|s| loads.contains(&s)) {
+                    return false;
+                }
+                *proven
+                    .entry(y)
+                    .or_insert_with(|| self.used_as_descriptor(y, &readers))
+                    && self.lane_read_back(w, lane, &readers)
+            })
+            .collect()
+    }
+
+    /// Every copy of `y` (the values whose origin it is) is read only as a
+    /// descriptor operand, by copies, by spills, or by phis that copy it.
+    fn used_as_descriptor(&self, y: Value, readers: &[Vec<Reader>]) -> bool {
+        let own = Term::Value(y);
+        (0..self.origin.len()).all(|u| {
+            self.origin[u] != own
+                || readers[u].iter().all(|r| match *r {
+                    Reader::Phi(pv) => self.origin(pv) == own,
+                    Reader::Inst(site, reg) => {
+                        let inst = self.inst(site);
+                        match (&inst.fields, reg) {
+                            _ if matches!(inst.name(), "s_mov_b32" | "s_mov_b64") => true,
+                            (Fields::Valu(f), Reg::S(c)) if inst.name() == "v_writelane_b32" => {
+                                matches!(f.src.first(), Some(&Operand::Scalar { code, .. }) if code == c)
+                            }
+                            (Fields::Image { rsrc, sampler, .. }, Reg::S(c)) => {
+                                in_operand(rsrc, c)
+                                    || sampler.as_ref().is_some_and(|s| in_operand(s, c))
+                            }
+                            (Fields::Buffer { rsrc, .. }, Reg::S(c)) => in_operand(rsrc, c),
+                            (Fields::Smem { base, .. }, Reg::S(c))
+                                if inst.name().starts_with("s_buffer_") =>
+                            {
+                                in_operand(base, c)
+                            }
+                            _ => false,
+                        }
+                    }
+                })
+        })
+    }
+
+    /// The VGPR the spill at `w` writes lane `lane` of is only written by
+    /// spills, joined, and read by `v_readlane_b32` of constant lanes; each
+    /// read of `lane` is known to read one spilled SGPR (so a read of this
+    /// spill is a copy of it, checked by [`Tracer::used_as_descriptor`]).
+    fn lane_read_back(&self, w: Site, lane: u32, readers: &[Vec<Reader>]) -> bool {
+        let Some(&(_, first)) = self.inst(w).writes.first() else {
+            return false;
+        };
+        let mut todo = vec![first];
+        let mut seen = Vec::new();
+        while let Some(v) = todo.pop() {
+            if seen.contains(&v) {
+                continue;
+            }
+            if seen.len() > 256 {
+                return false;
+            }
+            seen.push(v);
+            for r in &readers[v.0 as usize] {
+                match *r {
+                    Reader::Phi(pv) => todo.push(pv),
+                    Reader::Inst(site, Reg::V(_)) => {
+                        let inst = self.inst(site);
+                        let Fields::Valu(f) = &inst.fields else {
+                            return false;
+                        };
+                        match inst.name() {
+                            "v_writelane_b32" => todo.extend(inst.writes.iter().map(|x| x.1)),
+                            "v_readlane_b32" => {
+                                let Some(at) = f.src.get(1).copied().and_then(lane_of) else {
+                                    return false;
+                                };
+                                if at == lane && self.restored(inst).is_none() {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    Reader::Inst(..) => return false,
+                }
+            }
+        }
+        true
+    }
+
     /// For `v_readlane_b32` of a constant lane: the SGPR spilled to that
     /// lane, found by following the VGPR's `v_writelane_b32` writes.
     fn restored(&self, inst: &Inst) -> Option<Moved> {
@@ -1825,6 +2098,12 @@ impl Tracer<'_> {
         .map(Some)
         .ok_or(())
     }
+}
+
+/// Whether the SGPR operand `op` covers `code`.
+fn in_operand(op: &Operand, code: u8) -> bool {
+    matches!(*op, Operand::Scalar { code: c, dwords }
+        if (c..c.saturating_add(dwords.max(1))).contains(&code))
 }
 
 /// A lane select given as a constant.
@@ -3260,5 +3539,58 @@ pub(crate) mod tests {
         let p = crate::ir::build(&code, false, 256).unwrap();
         let err = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
         assert!(format!("{err}").contains("an address"), "{err}");
+    }
+
+    /// A branch loads a table descriptor that an access after the join
+    /// reads; on the branch's other edge the registers hold entry values of
+    /// SGPRs that carry no root parameter (undefined there).
+    const LOADED_IN_A_BRANCH: [u32; 8] = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBF06_8000, // s_cmp_eq_u32 s0, 0
+        0xBF85_0002, // s_cbranch_scc1 +2
+        0xF408_0202,
+        0xFA00_0040, // s_load_dwordx4 s[8:11], s[4:5], 0x40
+        0xF420_0404,
+        0xFA00_0000, // s_buffer_load_dword s16, s[8:11], null
+        S_ENDPGM,
+    ];
+
+    #[test]
+    fn a_descriptor_loaded_in_a_branch_ignores_the_undefined_edge() {
+        let r = track_words(&LOADED_IN_A_BRANCH, &[param(Table, 4, 1)], HwStage::Cs);
+        assert_eq!(
+            r.descriptors[0].source,
+            Source::Loaded {
+                load: (1, 0),
+                first: 0
+            }
+        );
+    }
+
+    #[test]
+    fn a_root_parameter_on_the_other_edge_is_no_undefined_edge() {
+        let code: Vec<u8> = LOADED_IN_A_BRANCH.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let layout = [param(Table, 4, 1), param(Descriptor, 8, 2)];
+        assert!(track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).is_err());
+    }
+
+    #[test]
+    fn a_high_half_set_in_a_branch_ignores_the_undefined_edge() {
+        let r = track_words(
+            &[
+                0xBF06_8000, // s_cmp_eq_u32 s0, 0
+                0xBF85_0001, // s_cbranch_scc1 +1
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0040, // s_load_dwordx4 s[8:11], s[4:5], 0x40
+                0xF420_0404,
+                0xFA00_0000, // s_buffer_load_dword s16, s[8:11], null
+                S_ENDPGM,
+            ],
+            &[param(Table, 4, 1)],
+            HwStage::Cs,
+        );
+        assert_eq!(r.scalar, [((2, 0), at(0, 0x40))]);
     }
 }

@@ -3131,3 +3131,129 @@ fn tbuffer_store_format_refuses_what_it_does_not_convert() {
         }
     }
 }
+
+/// SMEM `s_buffer_load_dword sdst, s[base:base+3], offset` (soffset = null).
+const fn s_buffer_load_dword(dst: u8, base: u8, offset: u32) -> [u32; 2] {
+    [
+        0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+        125 << 25 | offset,
+    ]
+}
+
+/// A constant buffer's descriptor spilled to VGPR lanes beside a number
+/// (the console compiler's SGPR spills), read back and used only as a
+/// descriptor: its words have no host value, but the number spilled in
+/// another lane of the same VGPR still reads back (descriptor_spills).
+fn build_spilled_cbv_cs(read_word_as_data: bool) -> Result<HostShader, String> {
+    let mut words = vec![s_mov_b32(5, 0x80)]; // s_mov_b32 s5, 0
+    words.extend_from_slice(&s_load_dwordx4(8, 4)); // UAV, table slot 0
+    let mut cbv = s_load_dwordx4(12, 4);
+    cbv[1] |= 32; // CBV, table slot 1
+    words.extend_from_slice(&cbv);
+    for k in 0..4u8 {
+        // v_writelane_b32 v1, s[12 + k], k
+        words.extend_from_slice(&vop3(0x361, 1, sgpr(12 + k), 128 + u16::from(k), 0));
+    }
+    words.extend_from_slice(&vop3(0x361, 1, sgpr(0), 128 + 4, 0)); // v_writelane_b32 v1, s0, 4
+    for k in 0..4u8 {
+        words.push(s_mov_b32(12 + k, 1)); // the SGPRs get reused
+    }
+    for k in 0..4u8 {
+        // v_readlane_b32 s[12 + k], v1, k
+        words.extend_from_slice(&vop3(0x360, 12 + k, vgpr(1), 128 + u16::from(k), 0));
+    }
+    words.extend_from_slice(&vop3(0x360, 20, vgpr(1), 128 + 4, 0)); // v_readlane_b32 s20, v1, 4
+    words.extend_from_slice(&s_buffer_load_dword(21, 12, 4)); // CBV dword 1
+    words.push(vop1(0x001, 0, sgpr(20))); // v_mov_b32 v0, s20
+    words.push(vop2(0x25, 0, sgpr(21), 0)); // v_add_nc_u32 v0, s21, v0
+    if read_word_as_data {
+        words.push(vop2(0x25, 0, sgpr(13), 0)); // v_add_nc_u32 v0, s13, v0
+    }
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.push(S_ENDPGM);
+    let table = |kind, table_offset_dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![table(ResourceType::Uav, 0), table(ResourceType::Cbv, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [32, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    try_lower_compute(&native)
+}
+
+#[test]
+fn a_spilled_constant_buffer_descriptor_keeps_its_vgpr_readable() {
+    let refused = build_spilled_cbv_cs(true).expect_err("a descriptor word read as a number");
+    assert!(refused.contains("descriptor read as data"), "{refused}");
+    let shader = build_spilled_cbv_cs(false).expect("lower");
+    let input: Vec<u32> = (0..16).map(|i| 1000 + i).collect();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    // Hardware only: the lane reads need the console's 32-lane waves, which
+    // WARP does not run (as lane_read_loop_tests).
+    for (label, warp) in [("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match (u.root, u.dword) {
+                (RootType::Constants, 0) => 7,
+                (RootType::Constants, _) => 0,
+                (RootType::Table, _) => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(4), View::Cbv(&input)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        assert_eq!(out[0][0], 7 + 1001, "{label}: spilled number + constant buffer dword 1");
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
