@@ -372,7 +372,11 @@ fn at_submission(
     let into = made.clone();
     list.defer_host(move || {
         let started = std::time::Instant::now();
-        let out = make();
+        // A builder bug must not take the submitting thread down.
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&make)).unwrap_or_else(|_| {
+            failed(C::Failed, || format!("the builder panicked on the structure at {dest:#x}"));
+            None
+        });
         add(C::Micros, started.elapsed().as_micros() as u64);
         *into.lock().unwrap_or_else(|e| e.into_inner()) = out;
     });
@@ -449,6 +453,11 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
         }
         (g.iter().map(|g| g.triangles() as usize).sum(), g)
     };
+    // Elements alone past the room: refused before the tree is counted.
+    if count as u64 * if top { 128 } else { 64 } > room {
+        failed(C::TooBig, || format!("{count} elements (top {top}) at {dest:#x}: the title has {room} bytes"));
+        return false;
+    }
     let Some(l) = xdxr::Layout::new(count, top) else {
         failed(C::TooBig, || format!("{count} elements at {dest:#x}: past the format"));
         return false;

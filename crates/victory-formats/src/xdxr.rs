@@ -1000,7 +1000,8 @@ fn write_box_groups(
             for slot in 0..4 {
                 if slot < kids {
                     let p = children[slot];
-                    if ptr_offset(p) + 64 > dst.len() {
+                    let size = if p & 7 == BOX32 { 128 } else { 64 };
+                    if ptr_offset(p) + size > dst.len() {
                         return Err("a child past the structure");
                     }
                     let b = node_bounds(dst, p);
