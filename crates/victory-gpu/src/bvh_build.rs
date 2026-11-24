@@ -61,14 +61,19 @@ enum C {
     InstancesWithout,
     Triangles,
     Micros,
+    BottomUs,
+    TopUs,
+    RehydrateUs,
+    LongestUs,
 }
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 15] = [
     "bottom", "top", "rehydrated", "copied", "too_big", "unsupported", "failed", "instances",
-    "instances_without_structure", "triangles", "cpu_us",
+    "instances_without_structure", "triangles", "cpu_us", "bottom_us", "top_us", "rehydrate_us",
+    "longest_us",
 ];
 
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 fn add(c: C, n: u64) {
     COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
@@ -401,6 +406,7 @@ fn instances(n: u32, layout: u32, at: u64) -> Option<Vec<(Instance, Option<BlasI
 /// lies in front of its header).
 fn at_submission(
     list: &Arc<HostList>,
+    kind: C,
     dest: u64,
     len: usize,
     window: (u64, u64),
@@ -415,7 +421,10 @@ fn at_submission(
             failed(C::Failed, || format!("the builder panicked on the structure at {dest:#x}"));
             None
         });
-        add(C::Micros, started.elapsed().as_micros() as u64);
+        let us = started.elapsed().as_micros() as u64;
+        add(C::Micros, us);
+        add(kind, us);
+        COUNTS[C::LongestUs as usize].fetch_max(us, Ordering::Relaxed);
         *into.lock().unwrap_or_else(|e| e.into_inner()) = out;
     });
     list.defer(dest as usize, len, move || {
@@ -505,7 +514,7 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
     }
     let size = l.size;
     if top {
-        at_submission(&hl, dest, size, (dest, size as u64), move || {
+        at_submission(&hl, C::TopUs, dest, size, (dest, size as u64), move || {
             let Some(list) = instances(n, layout, descs) else {
                 failed(C::Failed, || format!("top level at {dest:#x}: instance descriptions not mapped"));
                 return None;
@@ -518,7 +527,7 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
             out
         });
     } else {
-        at_submission(&hl, dest, size, (dest, size as u64), move || match triangles(&geoms) {
+        at_submission(&hl, C::BottomUs, dest, size, (dest, size as u64), move || match triangles(&geoms) {
             Ok(tris) => {
                 add(C::Triangles, tris.len() as u64);
                 let out = xdxr::build_blas(&tris);
@@ -572,7 +581,7 @@ pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
     let window = crate::bvh_window::header_range(source)
         .and_then(|(start, len)| Some((dest.checked_sub(source - start)?, len)))
         .unwrap_or((dest, total as u64));
-    at_submission(&hl, dest, total, window, move || {
+    at_submission(&hl, C::RehydrateUs, dest, total, window, move || {
         let src = title(source, total)?;
         if Header::read(&src)?.flags & xdxr::FLAG_DEHYDRATED == 0 {
             // Done already (a list submitted again).
