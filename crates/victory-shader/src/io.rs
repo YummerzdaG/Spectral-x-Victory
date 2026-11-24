@@ -328,7 +328,11 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 // Only interpolation has an attribute as a VALU source.
                 Fields::Valu(v) if matches!(v.src.first(), Some(Operand::Attr { .. })) => {
                     match inst.name() {
-                        "v_interp_p1ll_f16" => {}
+                        // First halves: `v_interp_p2_f16` pairs with them
+                        // below. `v_interp_p1lv_f16`'s P0 comes from a lane
+                        // VGPR (`v.src[2]`) instead of the local data share, but
+                        // the pair only needs its site, attribute and I.
+                        "v_interp_p1ll_f16" | "v_interp_p1lv_f16" => {}
                         "v_interp_p2_f16" => {
                             let attribute = attribute(inst, &v.src[0])?;
                             let read = |k: usize| match v.src.get(k) {
@@ -490,10 +494,14 @@ impl<'a> Halves<'a> {
                     attr,
                     ..
                 } if inst.name() == "v_interp_p1_f32" => (*attr, inst.read(Reg::V(*reg))),
-                Fields::Valu(v) if inst.name() == "v_interp_p1ll_f16" => match v.src.get(1) {
-                    Some(&Operand::Vector { reg, .. }) => (v.src[0], inst.read(Reg::V(reg))),
-                    _ => return Err("an interpolation without its first half"),
-                },
+                Fields::Valu(v)
+                    if inst.name() == "v_interp_p1ll_f16" || inst.name() == "v_interp_p1lv_f16" =>
+                {
+                    match v.src.get(1) {
+                        Some(&Operand::Vector { reg, .. }) => (v.src[0], inst.read(Reg::V(reg))),
+                        _ => return Err("an interpolation without its first half"),
+                    }
+                }
                 _ => return Err("an interpolation without its first half"),
             };
             if a != *attr {
@@ -625,6 +633,38 @@ mod tests {
     }
 
     #[test]
+    fn lane_value_first_half_pairs_with_f16_second() {
+        // v_interp_p1lv_f16 v4, v0, attr0.x, v3 — the I coordinate in v0
+        // (the perspective-center i), the lane's P0 in v3 — then
+        // v_interp_p2_f16 v5, v1, attr0.x, v4 — the j in v1, the first
+        // half's result in v4.
+        let p = program(&[
+            0xD743_0004,
+            0x040E_0000, // v_interp_p1lv_f16 v4, v0, attr0.x, v3
+            0xD75A_0005,
+            0x0412_0200, // v_interp_p2_f16 v5, v1, attr0.x, v4
+            S_ENDPGM,
+        ]);
+        let io = raise(&p, &pixel(vec![TEXCOORD], 2)).unwrap();
+        assert_eq!(
+            io.interps,
+            [(
+                (0, 1),
+                Interp::Interpolated {
+                    attribute: Attribute {
+                        usage: Usage::Generic,
+                        row: 1,
+                        channel: 0,
+                        high: false
+                    },
+                    barycentric: Barycentric::PerspectiveCenter,
+                    first: vec![(0, 0)],
+                }
+            )]
+        );
+    }
+
+    #[test]
     fn unpaired_or_unknown_interpolation_fails() {
         // p2 alone: its old dst is no p1's result.
         let lone = program(&[0xC809_0001, S_ENDPGM]); // v_interp_p2_f32 v2, v1, attr0.x
@@ -707,14 +747,9 @@ mod tests {
             )]
         );
 
+        // #456: v_interp_p1lv_f16 is a first half too; alone it pairs with nothing.
         let p = program(&[0xD743_0002, 0x0402_0000, S_ENDPGM]); // v_interp_p1lv_f16
-        assert_eq!(
-            raise(&p, &native),
-            Err(ShaderError::Unsupported {
-                offset: 0,
-                what: "an interpolation form",
-            })
-        );
+        assert!(raise(&p, &native).unwrap().interps.is_empty());
     }
 
     #[test]
