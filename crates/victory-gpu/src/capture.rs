@@ -431,7 +431,7 @@ pub(crate) fn snap_hash(hashes: &[String]) -> Option<String> {
             .filter(|h| !h.is_empty())
             .collect()
     });
-    if list.is_empty() || folder().is_none() || !listed(crate::queue::presented() + 1) {
+    if list.is_empty() || folder().is_none() || !snap_frame() {
         return None;
     }
     // The first run of each named shader in the frame only.
@@ -441,7 +441,60 @@ pub(crate) fn snap_hash(hashes: &[String]) -> Option<String> {
         return None;
     }
     done.push(hash.clone());
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame)
+        && let Some((gap, _)) = snap_every()
+    {
+        // The next frame `VICTORY_SNAP_EVERY` allows (the others of this
+        // frame's named shaders still get theirs: SNAPPED is per frame).
+        let next = NEXT_SNAP.load(std::sync::atomic::Ordering::Relaxed);
+        if next <= frame {
+            NEXT_SNAP.store(frame + gap, std::sync::atomic::Ordering::Relaxed);
+            SNAP_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     Some(hash.clone())
+}
+
+/// `VICTORY_SNAP_EVERY=<gap>[,<from>]`: [`snap_hash`]'s passes are copied in
+/// any frame from frame `<from>` on, at most once every `<gap>` frames (not
+/// only in frames listed for capture), for passes that run in some frames
+/// only; saved at that frame's present.
+fn snap_every() -> Option<(u64, u64)> {
+    static EVERY: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let v = std::env::var("VICTORY_SNAP_EVERY").ok()?;
+        let mut it = v.split(',').map(|x| x.trim().parse::<u64>().ok());
+        Some((it.next()??.max(1), it.next().flatten().unwrap_or(0)))
+    })
+}
+static NEXT_SNAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The frame a `VICTORY_SNAP_EVERY` snapshot is being taken in.
+static SNAP_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the frame being built takes snapshots: listed for capture, or
+/// allowed by `VICTORY_SNAP_EVERY`.
+pub(crate) fn snap_frame() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::queue::presented() + 1;
+    listed(frame)
+        || snap_every().is_some_and(|(_, from)| {
+            frame >= from && (NEXT_SNAP.load(Relaxed) <= frame || SNAP_FRAME.load(Relaxed) == frame)
+        })
+}
+
+/// At every present: saves snapshots taken outside listed frames.
+pub(crate) fn save_pending(frame: u64) {
+    if listed(frame) {
+        return;
+    }
+    let any = !SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        || !BUF_SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if any {
+        save_snaps();
+    } else {
+        SNAPPED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// The shaders [`snap_hash`] took a snapshot for since the last present.

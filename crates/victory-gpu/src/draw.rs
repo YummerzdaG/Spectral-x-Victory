@@ -1039,7 +1039,7 @@ impl State {
     fn snap(&mut self, list: &HostList, compute: bool) {
         let _ = list;
         self.snapping = None;
-        if std::env::var_os("VICTORY_SNAP_AT").is_none() || !crate::capture::listed(crate::queue::presented() + 1) {
+        if std::env::var_os("VICTORY_SNAP_AT").is_none() || !crate::capture::snap_frame() {
             return;
         }
         let used = crate::pipeline::native_used(self.pipeline as This);

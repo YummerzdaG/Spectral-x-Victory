@@ -308,6 +308,8 @@ extern "system" fn present(
         crate::capture::dump_targets(frame);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
+    crate::capture::save_pending(frame);
+    #[cfg(all(windows, feature = "diagnostics"))]
     if let (Some(copy), Some(host)) = (&shown, crate::host::host()) {
         let state = crate::host::legal_state(&copy.texture, copy.state.load(Ordering::Relaxed));
         if host.present(&[(&copy.texture, state)], frame).is_some() {
