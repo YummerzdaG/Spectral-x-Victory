@@ -294,6 +294,23 @@ extern "system" fn present(
             }
             // SAFETY: the plane lists `count` resources.
             let resource = unsafe { *plane.resources };
+            #[cfg(feature = "diagnostics")]
+            if frame.is_power_of_two() || crate::capture::listed(frame) {
+                let host = crate::resource::host_resource(resource);
+                tracing::info!(
+                    frame,
+                    planes,
+                    count = plane.count,
+                    resource = ?resource,
+                    host = host.is_some(),
+                    desc = ?host.map(|t| {
+                        // SAFETY: a live resource.
+                        let d = unsafe { t.GetDesc() };
+                        (d.Width, d.Height, d.Format.0, d.Flags.0)
+                    }),
+                    "present plane"
+                );
+            }
             if let Some(texture) = crate::resource::host_resource(resource) {
                 let state = crate::resource::host_transition(resource, COPY_SOURCE)
                     .map_or(COPY_SOURCE, |(_, before)| before);
