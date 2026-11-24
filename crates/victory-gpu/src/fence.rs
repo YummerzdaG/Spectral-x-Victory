@@ -66,6 +66,33 @@ fn live() -> MutexGuard<'static, BTreeMap<usize, usize>> {
 /// saying it is stuck.
 const RECHECK: Duration = Duration::from_millis(100);
 const STALL: Duration = Duration::from_secs(5);
+
+/// `VICTORY_MEMORY_WAITS=0`: command lists' 64-bit memory waits (#700) are
+/// skipped as before #1023: no list is split at a wait and no queue holds
+/// back for one. For A/B runs against hangs a wait may cause.
+pub(crate) fn memory_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MEMORY_WAITS").map_or(true, |v| v.trim() != "0");
+        if !on {
+            tracing::warn!("VICTORY_MEMORY_WAITS=0: command-list memory waits skipped");
+        }
+        on
+    })
+}
+
+/// How long a queue waits for a list's memory wait before it says so, with
+/// the address, the comparison and the value there
+/// (`VICTORY_MEMORY_WAIT_LOG_MS`, default 1000: below the GPU watchdog).
+fn memory_stall() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_WAIT_LOG_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(1000)
+    }))
+}
 /// How often the background watcher re-checks live fences while at least one
 /// event or queue wait is pending (for direct CPU/shader memory writes).
 const WATCH_POLL: Duration = Duration::from_millis(10);
@@ -156,6 +183,32 @@ impl Predicate {
             6 => max != 0 || self.reference != 0,
             7 => max >= self.reference,
             _ => unreachable!("comparison validated at record time"),
+        }
+    }
+
+    /// The value at the address now, for the stall message (as `reached`
+    /// reads it; None where it cannot be read).
+    fn value(self, fences: &MutexGuard<'_, BTreeMap<usize, usize>>) -> Option<u64> {
+        let base = self.address & !(size_of::<u64>() - 1);
+        if let Some(&ptr) = fences.get(&base) {
+            // SAFETY: the registry guard covers the entire load.
+            let word = unsafe { &*(ptr as *const Fence) }
+                .value
+                .load(Ordering::Acquire);
+            return Some(word >> (8 * (self.address - base)));
+        }
+        #[cfg(windows)]
+        {
+            let mut bytes = [0; 8];
+            crate::host::read_into(
+                self.address as *const u8,
+                &mut bytes[..self.operand.bytes()],
+            )
+            .then(|| u64::from_le_bytes(bytes))
+        }
+        #[cfg(not(windows))]
+        {
+            None
         }
     }
 
@@ -297,8 +350,18 @@ fn scan_memory(
             ready.push(queue.clone());
             return false;
         }
-        if range.is_none() && !entry.warned && entry.since.elapsed() >= STALL {
-            tracing::warn!(?wait, elapsed = ?entry.since.elapsed(), "GPU queue still waiting for memory");
+        if range.is_none() && !entry.warned && entry.since.elapsed() >= memory_stall() {
+            let value = wait.value(fences);
+            tracing::warn!(
+                address = format_args!("{:#x}", wait.address),
+                operand = ?wait.operand,
+                comparison = wait.comparison,
+                reference = format_args!("{:#x}", wait.reference),
+                value = ?value.map(|v| format!("{v:#x}")),
+                reachable = matches!(entry.queue, WaitingQueue::Reachable(_)),
+                elapsed = ?entry.since.elapsed(),
+                "GPU queue still waiting for memory"
+            );
             entry.warned = true;
         }
         true
