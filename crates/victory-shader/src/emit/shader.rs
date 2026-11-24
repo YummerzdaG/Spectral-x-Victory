@@ -22,6 +22,7 @@ pub(crate) mod flags {
     pub const ATOMIC_INT64_ON_TYPED_RESOURCE: u64 = 1 << 27;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+    pub const ATOMIC_INT64_ON_HEAP_RESOURCE: u64 = 1 << 32;
 }
 
 pub(crate) struct Types {
@@ -568,6 +569,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_INT64_ON_TYPED_RESOURCE != 0 {
             features |= 0x40_0000;
+        }
+        if self.flags & flags::ATOMIC_INT64_ON_HEAP_RESOURCE != 0 {
+            features |= 0x1000_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
