@@ -73,7 +73,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = place(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -99,7 +99,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (style, x, y, width, height) = place(parent, style, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -108,6 +108,39 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// Where the title's window goes: borderless covering the primary monitor
+/// when the user chose it (`[graphics].window`), else [`fit`].
+fn place(
+    parent: HWND,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, i32, i32, i32, i32) {
+    use victory_gpu::settings::{Window, window};
+    if !parent.is_null() || style & wm::WS_CHILD != 0 || window() == Window::Windowed {
+        let (x, y, width, height) = fit(parent, x, y, width, height);
+        return (style, x, y, width, height);
+    }
+    // SAFETY: no preconditions.
+    let (w, h) = unsafe {
+        (
+            wm::GetSystemMetrics(wm::SM_CXSCREEN),
+            wm::GetSystemMetrics(wm::SM_CYSCREEN),
+        )
+    };
+    if w <= 0 || h <= 0 {
+        let (x, y, width, height) = fit(parent, x, y, width, height);
+        return (style, x, y, width, height);
+    }
+    let frame = wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_SYSMENU | wm::WS_MINIMIZEBOX
+        | wm::WS_MAXIMIZEBOX;
+    let style = (style & !frame) | wm::WS_POPUP;
+    tracing::info!(width, height, to = ?(w, h), "title window borderless on the monitor");
+    (style, 0, 0, w, h)
 }
 
 /// A console title sizes its window to its render target (

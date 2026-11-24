@@ -6060,7 +6060,9 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let presented = if p.tearing {
+            let presented = if crate::settings::vsync() {
+                p.swap_chain.Present(1, DXGI_PRESENT(0))
+            } else if p.tearing {
                 let hr = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
                 if hr.is_err() {
                     p.swap_chain.Present(0, DXGI_PRESENT(0))

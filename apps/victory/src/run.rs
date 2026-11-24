@@ -10,7 +10,7 @@ pub fn run(
     unimplemented: Unimplemented,
     strict: bool,
     execute: bool,
-    console: Console,
+    console: Option<Console>,
     fps: Option<u32>,
 ) -> Result<()> {
     use std::sync::Arc;
@@ -20,6 +20,9 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // Before anything builds the import table: the FidelityFX shim is one of
+    // its modules only when wanted.
+    graphics_settings(&cfg.graphics);
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -75,9 +78,15 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     victory_hle::modules::files::mount_at('T', &temp);
     victory_hle::runtime::set_title(victory_hle::runtime::Title { storage, ..title });
-    victory_hle::console::set(match console {
-        Console::SeriesX => victory_hle::console::Console::SeriesX,
-        Console::SeriesS => victory_hle::console::Console::SeriesS,
+    use victory_core::ConsoleModel;
+    let series_s = match console {
+        Some(c) => matches!(c, Console::SeriesS),
+        None => cfg.graphics.console == Some(ConsoleModel::SeriesS),
+    };
+    victory_hle::console::set(if series_s {
+        victory_hle::console::Console::SeriesS
+    } else {
+        victory_hle::console::Console::SeriesX
     });
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
@@ -347,7 +356,55 @@ mod tests {
     }
 }
 
+/// Hands the `[graphics]` settings to the GPU and HLE sides.
+#[cfg(windows)]
+fn graphics_settings(g: &victory_core::GraphicsConfig) {
+    use victory_core::{DisplayMode, Hdr, Upscaler};
+    use victory_hle::settings;
+    if let Some(size) = g.output {
+        settings::set_output(size);
+    }
+    let (w, h) = settings::output();
+    println!("output         {w}x{h}");
+    settings::set_vsync(g.vsync);
+    if g.vsync {
+        println!("vsync          on");
+    }
+    settings::set_window(match g.display_mode {
+        DisplayMode::Windowed => settings::Window::Windowed,
+        DisplayMode::Borderless | DisplayMode::Fullscreen => settings::Window::Borderless,
+    });
+    println!("display        {:?}", g.display_mode);
+    let trace = std::env::var_os("VICTORY_FFX_TRACE").is_some_and(|v| !v.is_empty() && v != "0");
+    let scale = match g.upscaler {
+        Upscaler::Native => Some(1.0),
+        _ => g.render_scale,
+    };
+    if g.upscaler == Upscaler::Dlss {
+        // shortcut: stage 2 (DESIGN_pc_settings.md); the title's FSR runs.
+        println!("upscaler       DLSS is not built yet: the title's FidelityFX upscaler runs");
+    }
+    if g.hdr == Hdr::Auto {
+        // shortcut: needs upstream #212 (host HDR luminance + colour space).
+        println!("hdr            not built yet: the title renders SDR");
+    }
+    if trace || scale.is_some() {
+        victory_hle::modules::ffx::install(trace, scale);
+        match scale {
+            Some(s) => println!("render scale   {:.0}% of the output (title's upscaler query)", s * 100.0),
+            None => println!("render scale   title's choice (FidelityFX traced)"),
+        }
+    }
+}
+
 #[cfg(not(windows))]
-pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console, _: Option<u32>) -> Result<()> {
+pub fn run(
+    _: &Path,
+    _: Unimplemented,
+    _: bool,
+    _: bool,
+    _: Option<Console>,
+    _: Option<u32>,
+) -> Result<()> {
     anyhow::bail!("running titles requires Windows")
 }
