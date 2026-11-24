@@ -488,47 +488,88 @@ extern "system-unwind" fn rehydrate(
     let hr = f(this, list, n, descs, extra);
     let cpu = CPU.load(Ordering::Relaxed);
     if cpu_rehydrate() && cpu != 0 {
-        // SAFETY: the export's signature, spelled out by its mangled name.
-        let g: extern "system-unwind" fn(This, *mut u8, *const u8) -> i32 =
-            unsafe { std::mem::transmute(cpu) };
-        let device = DEVICE.load(Ordering::Relaxed) as *mut u8;
+        // The console does this on the GPU when the list runs: the source
+        // may not be mapped yet now. Copy the descriptions (and the geometry
+        // descriptions they point to, which the title may reuse) and run the
+        // CPU rehydration at submission.
+        let mut jobs: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n as usize);
         for k in 0..n as usize {
             let d = descs.wrapping_add(0x30 * k);
-            // SAFETY: the title's description; its destination is title
-            // memory holding the dehydrated structure (in place).
-            let dst = unsafe { u64_at(d, 0) } as *const u8;
-            // SAFETY: the title's description.
-            if let Some(what) = unsafe { rehydrate_inputs_unreadable(d) } {
-                let total = CPU_RESULTS[3].fetch_add(1, Ordering::Relaxed) + 1;
+            // SAFETY: the title passes `n` 0x30-byte descriptions.
+            let mut desc = unsafe { std::slice::from_raw_parts(d, 0x30) }.to_vec();
+            // SAFETY: as above.
+            let (count, layout, ptr) = unsafe { (u32_at(d, 16), u32_at(d, 20), u64_at(d, 24)) };
+            let mut geoms = Vec::with_capacity(56 * count as usize);
+            let mut ok = readable(ptr, if layout == 0 { 56 } else { 8 } * u64::from(count));
+            for g in 0..u64::from(count) {
+                if !ok {
+                    break;
+                }
+                let at = if layout == 0 {
+                    ptr + 56 * g
+                } else {
+                    // SAFETY: readable, checked above.
+                    unsafe { (ptr as *const u64).add(g as usize).read_unaligned() }
+                };
+                ok = readable(at, 56);
+                if ok {
+                    // SAFETY: just checked.
+                    geoms.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(at as *const u8, 56)
+                    });
+                }
+            }
+            if !ok {
+                CPU_RESULTS[3].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            desc[20..24].copy_from_slice(&0u32.to_le_bytes());
+            jobs.push((desc, geoms));
+        }
+        let (builder, device) = (this as usize, DEVICE.load(Ordering::Relaxed));
+        let work = move || {
+            // SAFETY: the export's signature, spelled out by its mangled name.
+            let g: extern "system-unwind" fn(This, *mut u8, *const u8) -> i32 =
+                unsafe { std::mem::transmute(cpu) };
+            for (desc, geoms) in &jobs {
+                let mut d = desc.clone();
+                d[24..32].copy_from_slice(&(geoms.as_ptr() as u64).to_le_bytes());
+                let dst = u64::from_le_bytes(d[0..8].try_into().unwrap()) as *const u8;
+                // SAFETY: our copy of the title's description.
+                let unreadable = unsafe { rehydrate_inputs_unreadable(d.as_ptr()) };
+                let (slot, r, before, after) = match unreadable {
+                    Some(_) => (3, 0, 0, 0),
+                    None => {
+                        // SAFETY: readable, checked above.
+                        let before = unsafe { u32_at(dst, 0) };
+                        if before & 0x0100_0000 == 0 {
+                            // Already rehydrated (a list submitted again).
+                            (2, 0, before, before)
+                        } else {
+                            let r = g(builder as This, device as *mut u8, d.as_ptr());
+                            // SAFETY: as above.
+                            let after = unsafe { u32_at(dst, 0) };
+                            (usize::from(r < 0), r, before, after)
+                        }
+                    }
+                };
+                let total = CPU_RESULTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
                 if total <= 16 || total.is_power_of_two() {
                     tracing::info!(
                         target: "bvh",
-                        "bvh cpu rehydrate dest {dst:?} skipped: {what} not readable yet ({total} skipped)"
+                        "bvh cpu rehydrate at submission dest {dst:?} {}: {r:#x} flags {before:#x} -> {after:#x}; \
+                         totals ok {} failed {} not dehydrated {} skipped {}",
+                        unreadable.map_or("ran".to_owned(), |w| format!("skipped ({w} not readable)")),
+                        CPU_RESULTS[0].load(Ordering::Relaxed),
+                        CPU_RESULTS[1].load(Ordering::Relaxed),
+                        CPU_RESULTS[2].load(Ordering::Relaxed),
+                        CPU_RESULTS[3].load(Ordering::Relaxed)
                     );
                 }
-                continue;
             }
-            let before = unsafe { u32_at(dst, 0) };
-            let r = g(this, device, d);
-            let after = unsafe { u32_at(dst, 0) };
-            let slot = if r < 0 {
-                1
-            } else if before & 0x0100_0000 == 0 {
-                2
-            } else {
-                0
-            };
-            let total = CPU_RESULTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
-            if total <= 16 || total.is_power_of_two() {
-                tracing::info!(
-                    target: "bvh",
-                    "bvh cpu rehydrate dest {dst:?} -> {r:#x}: flags {before:#x} -> {after:#x};                      totals ok {} failed {} not dehydrated {} skipped {}",
-                    CPU_RESULTS[0].load(Ordering::Relaxed),
-                    CPU_RESULTS[1].load(Ordering::Relaxed),
-                    CPU_RESULTS[2].load(Ordering::Relaxed),
-                    CPU_RESULTS[3].load(Ordering::Relaxed)
-                );
-            }
+        };
+        if !victory_gpu::list::defer_on_submit(list.cast(), work) {
+            tracing::info!(target: "bvh", "bvh cpu rehydrate: no host list, skipped");
         }
     }
     if detail {

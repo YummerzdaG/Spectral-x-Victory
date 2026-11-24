@@ -133,6 +133,21 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+/// Runs `work` on the CPU when the title list `this` is submitted, in order
+/// with what was recorded before it (it may write title memory); false
+/// without a host GPU. For HLE code that does a console GPU job on the CPU
+/// (the BVH builder's rehydration).
+#[cfg(windows)]
+pub fn defer_on_submit(this: *mut std::ffi::c_void, work: impl Fn() + Send + 'static) -> bool {
+    match host_list(this.cast()) {
+        Some(list) => {
+            list.defer(work);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The host list behind a title list, if there is a host GPU.
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
