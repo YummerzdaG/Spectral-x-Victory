@@ -1471,10 +1471,8 @@ mod tests {
         let x = b.atom(Atom::Uniform(Value(100)), 100);
         let never = [(x, true), (x, false)];
         assert!(!b.meet(&never));
-        // The search over the large condition first gives up: yes.
-        let mut with = vec![(large, true)];
-        with.extend(never);
-        assert!(b.meet(&with));
+        // (Upstream's search gives up on the large condition first and says
+        // yes; the train's settles it, so `meet` alone may already say no.)
         assert!(!b.meet_beside((large, true), &never));
         // Conditions that do meet still do.
         assert!(b.meet_beside((large, true), &[(x, true)]));
