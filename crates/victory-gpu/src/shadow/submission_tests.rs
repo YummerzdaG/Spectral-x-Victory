@@ -27,7 +27,9 @@ fn repeated_gpu_writes_keep_their_first_copy_back_order() {
         // SAFETY: the title array lives through both synchronous submissions.
         unsafe { (start as *mut u8).add(2).write(33) };
     });
-    second.defer_refresh(&a, start + 2, 1);
+    // Meets the repeated declaration below, which flushes only refreshes it
+    // meets; its declared bytes stay the shaders', the byte after is copied.
+    second.defer_refresh(&a, start + 1, 2);
     second.defer_gpu_write(&a, start, 2);
     second.defer_host(move || {
         assert_eq!(
