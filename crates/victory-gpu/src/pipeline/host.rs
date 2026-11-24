@@ -273,6 +273,10 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root parameter of the runtime stride table (`t0`, [`STRIDE_SPACE`]).
     pub(crate) stride_table: Option<u32>,
+    /// Root parameters of the BVH window (`t0`, the range table, and the
+    /// next one `t1`, the acceleration-structure address table, in
+    /// `BVH_WINDOW_SPACE`).
+    pub(crate) bvh_window: Option<u32>,
 }
 
 impl Stage {
@@ -344,14 +348,15 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        // shortcut: ray-tracing programs that read BVHs at addresses they
-        // compute need the BVH window table, which the host does not bind
-        // yet (PORTPort/DESIGN_raytracing.md, stage 2 slice 3): dropped.
-        if stages
-            .iter()
-            .any(|(sh, _)| sh.translated().is_some_and(|t| t.host.bvh_window))
+        // Ray-tracing programs that read BVHs at addresses they compute
+        // need the BVH window (PORTPort/DESIGN_raytracing.md, stage 2):
+        // dropped when it is off.
+        if !crate::bvh_window::enabled()
+            && stages
+                .iter()
+                .any(|(sh, _)| sh.translated().is_some_and(|t| t.host.bvh_window))
         {
-            return refuse("a BVH window (no host table yet)", shaders);
+            return refuse("a BVH window (VICTORY_BVH_WINDOW=0)", shaders);
         }
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse(
@@ -380,6 +385,7 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 stride_table: None,
+                bvh_window: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -439,6 +445,22 @@ impl HostPipeline {
                     },
                     ShaderVisibility: visibility,
                 });
+            }
+            if t.bvh_window {
+                stage.bvh_window = Some(params.len() as u32);
+                for register in 0..2 {
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                ShaderRegister: register,
+                                RegisterSpace: victory_shader::emit::BVH_WINDOW_SPACE,
+                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -1059,6 +1081,7 @@ mod tests_pr644 {
         }
         Stage {
             stride_table: None,
+            bvh_window: None,
             shader: dummy_shader(name),
             user_data,
             root_cbvs,
