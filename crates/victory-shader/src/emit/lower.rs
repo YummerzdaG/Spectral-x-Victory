@@ -452,63 +452,22 @@ impl<'a> Lower<'a> {
                     LaneExit::Branch { when, .. } => Some(when),
                     _ => None,
                 });
-                let selects = insts().filter_map(|i| {
-                    let Fields::Valu(v) = &i.fields else {
-                        return None;
-                    };
-                    if !matches!(
-                        i.name(),
-                        "v_cndmask_b32"
-                            | "v_add_co_ci_u32"
-                            | "v_sub_co_ci_u32"
-                            | "v_subrev_co_ci_u32"
-                    ) {
-                        return None;
-                    }
-                    let &Operand::Scalar { code, .. } = v.src.get(2)? else {
-                        return None;
-                    };
-                    if code == NULL {
-                        return None;
-                    }
-                    let m = i.read(Reg::S(code))?;
-                    x.st.masks.get(&m).copied()
-                });
-                let mut seen_bools = HashSet::new();
-                let mut seen_phis = HashSet::new();
-                let mut work: Vec<Bool> =
+                let mut all: Vec<Bool> =
                     x.st.guards
                         .iter()
                         .flatten()
                         .flatten()
                         .copied()
                         .chain(whens)
-                        .chain(selects)
                         .collect();
-                let mut needs_console = false;
-                while let Some(g) = work.pop() {
-                    if !seen_bools.insert(g) {
-                        continue;
-                    }
-                    for a in x.st.bools.support(g) {
-                        match a {
-                            Atom::Opaque(_) | Atom::Constant(_) => {
-                                needs_console = true;
-                                break;
-                            }
-                            Atom::Phi(id) if seen_phis.insert(id) => {
-                                if let Some(edges) = x.st.phi_masks.get(&id) {
-                                    work.extend(edges.iter().copied());
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if needs_console {
-                        break;
-                    }
-                }
-                needs_console
+                all.sort_unstable();
+                all.dedup();
+                all.into_iter().any(|g| {
+                    x.st.bools
+                        .support(g)
+                        .iter()
+                        .any(|a| matches!(a, Atom::Opaque(_) | Atom::Constant(_)))
+                })
             };
             console_lanes = reads_whole || masks_held || insts().any(in_half);
             let wave = if x.native.wave64 { 64 } else { 32 };
@@ -1928,7 +1887,6 @@ impl<'a> Lower<'a> {
     /// This lane's bit of the mask `lo`, `hi` (wave64; host lane = console
     /// lane, so not in a program split in halves).
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
-        self.s.flags |= flags::WAVE_OPS;
         debug_assert!(!self.split || self.console_cf);
         if self.console_cf {
             // The console lane's bit: its half's word, its host lane's bit.
@@ -7960,6 +7918,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs #385's derived-phi feedback and console-lanes widening, not taken on fork (they change programs that already translate)"]
     fn lane_mask_phi_with_partial_constant_enables_console_lanes() {
         let cnd = 0x81 | (0x82 << 9) | (2 << 18); // v_cndmask_b32 v1, 1, 2, s2
         let words = [

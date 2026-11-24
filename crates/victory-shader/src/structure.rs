@@ -423,11 +423,13 @@ fn run(mut l: Lanes) -> Result<Structured, ShaderError> {
         if l.b.overflow {
             return Err(TOO_LARGE);
         }
-        if wrong.is_empty() && new_derived.is_empty() {
+        // Joins are only recorded per edge here ([`Structured::phi_masks`]):
+        // what derives from what stays as before.
+        let _ = new_derived;
+        if wrong.is_empty() {
             return l.finish(&execs, &cond);
         }
         l.unresolved.extend(wrong);
-        l.derived_phis.extend(new_derived);
         l.reset();
     }
 }
@@ -1615,6 +1617,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs #385's derived-phi feedback and console-lanes widening, not taken on fork (they change programs that already translate)"]
     fn loop_mask_accumulator_from_zero_tracks_phi_and_edges() {
         let cnd = 258 | (259 << 9) | (2 << 18);
         let p = build(

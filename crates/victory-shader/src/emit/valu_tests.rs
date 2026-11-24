@@ -1091,6 +1091,7 @@ fn dispatch_wave32(
 }
 
 #[test]
+    #[ignore = "needs #385's derived-phi feedback and console-lanes widening, not taken on fork (they change programs that already translate)"]
 fn lane_mask_phi_joins_execute_correctly() {
     // Branch join: s0 == 0 sets s2 = 0; otherwise s2 = (v0 < s1).
     let branch = build_wave32_cs(&[
