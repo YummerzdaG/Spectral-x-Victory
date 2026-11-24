@@ -270,7 +270,7 @@ fn lower_synthetic_compute(native: &NativeProgram) -> HostShader {
 }
 
 /// [`lower_compute`], with the lowering's refusal as an error (#707).
-fn try_lower_compute(native: &NativeProgram) -> Result<HostShader, String> {
+pub(super) fn try_lower_compute(native: &NativeProgram) -> Result<HostShader, String> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res =

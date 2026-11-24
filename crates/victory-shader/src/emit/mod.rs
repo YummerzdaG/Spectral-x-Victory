@@ -91,6 +91,8 @@ mod diff_tests;
 pub mod host;
 #[cfg(all(test, windows))]
 mod lane_read_loop_tests;
+#[cfg(all(test, windows))]
+mod lds_tests;
 mod lower;
 pub use lower::with_mesh_pos_guard;
 #[cfg(test)]
