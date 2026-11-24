@@ -3456,7 +3456,11 @@ impl<'a> Lower<'a> {
                 Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
                 None => {
                     if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(OTHER));
+                        let why = crate::why::with(OTHER, || {
+                            let kind = if image.is_some() { "image" } else { "buffer" };
+                            format!("{kind} word {rel}")
+                        });
+                        self.vals.insert(v, Val::Missing(why));
                     }
                 }
             }
@@ -7870,11 +7874,8 @@ impl<'a> Lower<'a> {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(why)), false)
                         if has_data
-                            && matches!(
-                                why,
-                                "a descriptor's address or format read as data"
-                                    | "a descriptor read only as data"
-                            ) =>
+                            && (why.starts_with("a descriptor's address or format read as data")
+                                || why == "a descriptor read only as data") =>
                     {
                         self.s.m.i32(0)
                     }
