@@ -54,7 +54,11 @@ pub(crate) struct IndexView {
 /// What one title list has set, and what its host list was last given.
 /// The bytes of a root UAV the host brings up to date, lets the shaders
 /// write and copies back: a root view has no size of its own.
-const ROOT_UAV_BYTES: u64 = 1 << 20;
+/// How much of a root UAV's buffer its view, refresh and copy back cover:
+/// all that is left of it (fxceless; 1 MiB before), or `VICTORY_ROOT_UAV_MB`.
+fn root_uav_bytes() -> u64 {
+    limit_mb("VICTORY_ROOT_UAV_MB")
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -192,7 +196,11 @@ pub(crate) fn dispatched() -> u64 {
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB,
-/// other views as 1 MiB (both cut at their buffer's end).
+/// other views as the rest of their buffer (both cut at its end). Taken
+/// as 1 MiB before: fxceless measured 1,452 of 2,021 mesh vertex streams
+/// of a frame reaching past that, and the part past the first megabyte was
+/// never brought up to date (meshes without bodies). `VICTORY_ROOT_VIEW_MB`
+/// sets a limit again.
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if address == 0 {
         return None;
@@ -220,7 +228,23 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
 fn root_view_len(shadow: &crate::shadow::Shadow, address: u64, srv: bool) -> u64 {
     shadow
         .left(address)
-        .min(if srv { 1 << 20 } else { 1 << 16 })
+        .min(if srv { limit_mb("VICTORY_ROOT_VIEW_MB") } else { 1 << 16 })
+}
+
+/// A size limit in MiB from the environment variable `name`; none (all of
+/// a buffer) when unset.
+fn limit_mb(name: &'static str) -> u64 {
+    static LIMITS: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut limits = LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, v)) = limits.iter().find(|(n, _)| *n == name) {
+        return v;
+    }
+    let v = std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(u64::MAX, |mb| mb << 20);
+    limits.push((name, v));
+    v
 }
 
 macro_rules! once {
@@ -907,7 +931,7 @@ impl State {
 
     /// Binds a root UAV as a one-view table: a raw view with unordered
     /// access of the title buffer's host copy from `address`, at most
-    /// [`ROOT_UAV_BYTES`] long (a root view has no size; what the shaders
+    /// [`root_uav_bytes`] long (a root view has no size; what the shaders
     /// write there goes back to title memory after the submission, and a
     /// write past it is dropped), or a null view (no address, or no host
     /// copy). One slot per address per list. False if no dynamic slot could
@@ -944,7 +968,7 @@ impl State {
                         let base = unsafe { s.buffer.GetGPUVirtualAddress() };
                         let offset = s.gpu(*a) - base;
                         if offset.is_multiple_of(16) {
-                            let len = s.left(*a).min(ROOT_UAV_BYTES);
+                            let len = s.left(*a).min(root_uav_bytes());
                             host.raw_uav_at(index, &s.buffer, offset, len);
                         } else {
                             // Raw views start on 16 bytes; one from the
@@ -970,7 +994,7 @@ impl State {
             }
         };
         if let Some((a, s)) = &shadow {
-            let len = s.left(*a).min(ROOT_UAV_BYTES);
+            let len = s.left(*a).min(root_uav_bytes());
             s.refresh(list, *a, len);
             s.gpu_writes(list, *a, len);
         }
