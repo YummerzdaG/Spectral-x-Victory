@@ -1654,6 +1654,9 @@ struct Deferred {
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Work to run once the list has run (each submission), after its read
+    /// backs ([`HostList::defer_after`]).
+    after: Vec<Box<dyn Fn() + Send>>,
 }
 
 impl Deferred {
@@ -3682,6 +3685,10 @@ impl Host {
             return;
         };
         let told = !sent.writes.is_empty();
+        // shortcut: work deferred to after a list (`HostList::defer_after`,
+        // frame generation's inputs) is not run for submissions sent ahead
+        // (late waits, off by default); frame generation then has no inputs
+        // and generates nothing.
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -4186,6 +4193,9 @@ impl Host {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
             read_backs(list);
+            for work in &list.deferred().after {
+                work();
+            }
             for &(at, what, bytes) in &list.deferred().writes {
                 what.write(at as *mut u8, bytes);
             }
@@ -4541,6 +4551,20 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if let Some(barrier) = self.move_texture(copy, wanted) {
+            // SAFETY: an open list and a live texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
+    }
+
+    /// Host texture `copy` (one of ours, or a title resource's host copy)
+    /// to `wanted` in this list: the barrier to record, if one is needed. A
+    /// first use in the list is the prelude's to prepare.
+    pub(crate) fn move_texture(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
         let wanted = legal_state(&copy.texture, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
@@ -4552,17 +4576,12 @@ impl HostList {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 (before != wanted).then_some(before)
             }
-        };
-        drop(states);
-        if let Some(before) = before {
-            let barrier = transition(
-                &copy.texture,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATES(wanted as i32),
-            );
-            // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
-        }
+        }?;
+        Some(transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(wanted as i32),
+        ))
     }
 
     /// A use of title texture `resource` about to be recorded, if it is a
@@ -4973,6 +4992,12 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Runs `work` once the list has run (each submission), before its
+    /// bottom-of-pipe writes.
+    pub(crate) fn defer_after(&self, work: impl Fn() + Send + 'static) {
+        self.deferred().after.push(Box::new(work));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -5693,6 +5718,10 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// AMD frame generation, when on: `swap_chain` is then its proxy
+    /// (`crate::framegen`).
+    #[cfg(feature = "diagnostics")]
+    framegen: Option<crate::framegen::Presentation>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -5972,6 +6001,10 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            #[cfg(feature = "diagnostics")]
+            if let Some(fg) = &mut p.framegen {
+                fg.disable(&p.swap_chain);
+            }
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             let flags = if p.tearing {
@@ -6048,6 +6081,15 @@ impl Host {
                     D3D12_RESOURCE_STATE_PRESENT,
                 ),
             ]);
+            // Frame generation reads the last submitted upscale's depth and
+            // motion in this list, before the present inserts its frames.
+            #[cfg(feature = "diagnostics")]
+            let generated = match &mut p.framegen {
+                Some(fg) => fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame),
+                None => false,
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let generated = false;
             copy.close();
             match slot {
                 Some(i) => {
@@ -6060,7 +6102,9 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let presented = if crate::settings::vsync() {
+            // With frame generation the proxy paces generated frames against
+            // the display; otherwise vsync or tearing as chosen.
+            let presented = if generated || crate::settings::vsync() {
                 p.swap_chain.Present(1, DXGI_PRESENT(0))
             } else if p.tearing {
                 let hr = p.swap_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING);
@@ -6072,6 +6116,15 @@ impl Host {
             } else {
                 p.swap_chain.Present(0, DXGI_PRESENT(0))
             };
+            #[cfg(feature = "diagnostics")]
+            if generated && let Some(fg) = &mut p.framegen {
+                if presented.is_ok() {
+                    fg.presented(&p.swap_chain, frame);
+                } else {
+                    tracing::warn!(?presented, frame, "FidelityFX frame generation: present failed; off");
+                    fg.disable(&p.swap_chain);
+                }
+            }
             let _ = presented;
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
@@ -6114,22 +6167,40 @@ impl Host {
                 },
                 ..Default::default()
             };
-            let swap_chain = match factory.CreateSwapChainForHwnd(
-                &self.queue,
-                hwnd,
-                &desc,
-                None,
-                None,
-            ) {
-                Ok(sc) => sc,
-                Err(_) if tearing => {
+            // AMD frame generation presents through its proxy swap chain (made
+            // without tearing); else the plain one.
+            #[cfg(feature = "diagnostics")]
+            let mut framegen = None;
+            #[cfg(feature = "diagnostics")]
+            let proxy = if crate::framegen::enabled() {
+                let mut plain = desc;
+                plain.Flags = 0;
+                crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &plain)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let proxy: Option<(IDXGISwapChain3, ())> = None;
+            let swap_chain = match proxy {
+                Some((sc, _fg)) => {
                     tearing = false;
-                    desc.Flags = 0;
-                    factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        framegen = Some(_fg);
+                    }
+                    sc
                 }
-                Err(e) => return Err(e),
-            }
-            .cast::<IDXGISwapChain3>()?;
+                None => match factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None) {
+                    Ok(sc) => sc,
+                    Err(_) if tearing => {
+                        tearing = false;
+                        desc.Flags = 0;
+                        factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    }
+                    Err(e) => return Err(e),
+                }
+                .cast::<IDXGISwapChain3>()?,
+            };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -6150,6 +6221,8 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                #[cfg(feature = "diagnostics")]
+                framegen,
             })
         }
     }
