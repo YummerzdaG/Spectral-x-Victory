@@ -96,6 +96,7 @@ fn build(kind: ResourceType) -> HostShader {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        crumbs: None,
         per_lane_only: false,
         console_cf: false,
         target: crate::emit::Target::ANY,

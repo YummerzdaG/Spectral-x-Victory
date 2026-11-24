@@ -106,6 +106,7 @@ fn build(wide: bool) -> HostShader {
     let io = io::raise(&p, &native).expect("io::raise");
     let st = structure::structure(&p).expect("structure");
     let lowered = lower::lower(&lower::Parts {
+        crumbs: None,
         native: &native,
         p: &p,
         st: &st,
@@ -670,6 +671,7 @@ fn build_window() -> HostShader {
         resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
     let io = io::raise(&p, &native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
+        crumbs: None,
         native: &native,
         p: &p,
         st: &st,
