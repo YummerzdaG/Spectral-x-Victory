@@ -882,9 +882,9 @@ impl State {
                     continue;
                 };
                 let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
+                // Buffers: their first 256 bytes (all of a small one).
                 if let Some((at, len)) = view.as_ref().and_then(crate::descriptor::host::buffer_range)
                     && len > 0
-                    && len <= 256
                 {
                     crate::capture::snapshot_buffer(list, &hash, at, len);
                     continue;
