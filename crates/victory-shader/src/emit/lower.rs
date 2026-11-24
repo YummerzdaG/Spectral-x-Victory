@@ -6422,9 +6422,10 @@ impl<'a> Lower<'a> {
             "v_readlane_b32" => {
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 let mask = if self.x.native.wave64 { 63 } else { 31 };
-                let lane = match lane {
-                    V::Const(k) => self.s.m.i32(k & mask),
-                    _ => {
+                // `V::Const` names a constant-table entry, not its value.
+                let lane = match self.s.m.as_i32(lane) {
+                    Some(k) => self.s.m.i32(k as u32 & mask),
+                    None => {
                         let m = self.s.m.i32(mask);
                         self.s.m.bin(c, Bin::And, lane, m)
                     }
@@ -6446,12 +6447,13 @@ impl<'a> Lower<'a> {
             "v_writelane_b32" => {
                 // The lane given takes the scalar; the others keep their value.
                 // RDNA2 ignores EXEC for v_writelane_b32 so compilers can spill
-                // SGPRs into inactive lanes.
+                // SGPRs into inactive lanes (see the write below).
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 let mask = if self.x.native.wave64 { 63 } else { 31 };
-                let lane = match lane {
-                    V::Const(k) => self.s.m.i32(k & mask),
-                    _ => {
+                // `V::Const` names a constant-table entry, not its value.
+                let lane = match self.s.m.as_i32(lane) {
+                    Some(k) => self.s.m.i32(k as u32 & mask),
+                    None => {
                         let m = self.s.m.i32(mask);
                         self.s.m.bin(c, Bin::And, lane, m)
                     }
