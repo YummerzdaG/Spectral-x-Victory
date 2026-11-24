@@ -235,16 +235,28 @@ impl Staging {
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
+        self.refresh_with(&mut || {});
+    }
+
+    /// [`Staging::refresh`], calling `before_write` before the staging
+    /// buffer is written (a submission sent ahead may still upload from it,
+    /// `crate::host::late`).
+    pub(crate) fn refresh_with(&self, before_write: &mut dyn FnMut()) {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
-        let read = self.refresh_now();
+        let read = self.refresh_now(before_write);
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
     /// Returns the bytes of title memory read.
-    fn refresh_now(&self) -> usize {
+    /// The title memory the texture is read from.
+    pub(crate) fn memory_range(&self) -> (usize, usize) {
+        (self.memory as usize, self.layout.size as usize)
+    }
+
+    fn refresh_now(&self, before_write: &mut dyn FnMut()) -> usize {
         let size = self.layout.size as usize;
         let start = self.memory as usize;
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
@@ -267,6 +279,7 @@ impl Staging {
             last.unwatched = Unwatched::default();
             read.resize(size, 0);
             crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            before_write();
             self.detile(&read);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -292,6 +305,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         }
         if update != UnwatchedUpdate::Reuse {
+            before_write();
             self.detile(tiled);
             #[cfg(feature = "diagnostics")]
             {

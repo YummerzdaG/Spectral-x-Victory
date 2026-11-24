@@ -698,7 +698,7 @@ fn prepare_footprint_upload(
             widened.row_pitch as usize,
         );
         let (src_at, dst_at) = (data as usize, staging as usize);
-        list.defer_host(move || {
+        list.defer_host_reading(src_at, src_len, move || {
             let mut packed = vec![0u8; src_len];
             crate::host::copy_mapped(packed.as_mut_ptr(), src_at as *const u8, src_len, false);
             // SAFETY: `staging` is the persistent mapping of `buffer`, kept
@@ -1023,7 +1023,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && src != 0
     {
         let len = len as usize;
-        list.defer(dst as usize, len, move || {
+        list.defer_reading(dst as usize, len, (src as usize, len), move || {
             if crate::texture::committed(src as *const u8, len)
                 && crate::texture::committed(dst as *const u8, len)
             {

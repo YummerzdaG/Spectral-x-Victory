@@ -57,3 +57,41 @@ fn repeated_gpu_writes_keep_their_first_copy_back_order() {
         );
     }
 }
+
+/// `VICTORY_LATE_WAIT`: a submission sent ahead lands before a later one
+/// reads what its shaders wrote (here a title copy of the range), and a
+/// list sent again while it may still be in the air waits for it.
+#[test]
+fn results_of_a_submission_sent_ahead_reach_later_reads() {
+    let Some(host) = host() else { return };
+    let mut title = vec![0u8; 64];
+    let mut copied = vec![0u8; 16];
+    let start = title.as_mut_ptr() as usize;
+    let dst = copied.as_mut_ptr() as usize;
+    let (buffer, data) = host.shared_buffer(64).unwrap();
+    let shadow = Arc::new(Shadow::new(buffer, data, 0, start as u64, 64));
+    let data = data as usize;
+    let first = Arc::new(host.new_list().unwrap());
+    first.defer_refresh(&shadow, start, 64);
+    first.defer_gpu_write(&shadow, start, 16);
+    // Stands in for the shaders: the copy's bytes change after the range
+    // was declared.
+    first.defer_host(move || {
+        // SAFETY: the shadow's 64 mapped bytes.
+        unsafe { std::ptr::write_bytes(data as *mut u8, 7, 16) };
+    });
+    first.close();
+    host.execute_late(vec![first.clone()], Vec::new());
+    let second = Arc::new(host.new_list().unwrap());
+    second.defer_copy(dst as *mut u8, start as *const u8, 16);
+    second.close();
+    host.execute_late(vec![second], Vec::new());
+    host.execute_late(vec![first.clone()], Vec::new());
+    // A synchronous submission lands everything before it.
+    let sync = host.new_list().unwrap();
+    sync.close();
+    host.execute(&[&sync]);
+    assert_eq!(copied, [7; 16], "the copy read the landed results");
+    assert_eq!(title[..16], [7; 16]);
+    assert_eq!(title[16..], [0; 48]);
+}

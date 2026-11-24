@@ -1022,19 +1022,31 @@ impl Resource {
     fn host(&self) -> Option<&std::sync::Arc<HostTexture>> {
         self.host
             .get_or_init(|| {
-                let (state, clear) = self.made_with;
-                let clear = clear
-                    .as_ref()
-                    .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-                let texture = host_texture(&self.desc, state, clear)?;
-                let state =
-                    crate::host::legal_state(&texture, crate::host::texture_state(state));
-                Some(std::sync::Arc::new(HostTexture {
-                    texture,
-                    state: state.into(),
-                }))
+                let started = std::time::Instant::now();
+                let made = self.make_host();
+                use crate::switches::{TEXTURE_US, TEXTURES_MADE, TEXTURES_OUTSIDE, count};
+                count(TEXTURES_MADE, 1);
+                count(TEXTURE_US, started.elapsed().as_micros() as u64);
+                if !crate::switches::submitting() {
+                    count(TEXTURES_OUTSIDE, 1);
+                }
+                made
             })
             .as_ref()
+    }
+
+    /// Makes the host copy (on first use, [`Resource::host`]).
+    fn make_host(&self) -> Option<std::sync::Arc<HostTexture>> {
+        let (state, clear) = self.made_with;
+        let clear = clear
+            .as_ref()
+            .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
+        let texture = host_texture(&self.desc, state, clear)?;
+        let state = crate::host::legal_state(&texture, crate::host::texture_state(state));
+        Some(std::sync::Arc::new(HostTexture {
+            texture,
+            state: state.into(),
+        }))
     }
 }
 

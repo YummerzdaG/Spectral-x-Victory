@@ -694,8 +694,17 @@ impl Held {
         fence(self.0.get()).value.load(Ordering::Acquire) >= value
     }
 
+    #[cfg(any(test, not(windows)))]
     pub(crate) fn signal(&self, value: u64) {
         signal(self.0.get(), value);
+    }
+
+    /// [`Held::signal`], handing back the queues it woke instead of
+    /// running them (for callers that hold locks).
+    pub(crate) fn signal_collect(&self, value: u64) -> Woken {
+        let fence = fence(self.0.get());
+        let at = fence.value.as_ptr() as usize;
+        write_and_collect(at, size_of::<u64>(), || fence.value.store(value, Ordering::Release))
     }
 
     /// Whether the value is reached; if not, `queue` is woken once it is.

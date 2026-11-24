@@ -194,6 +194,13 @@ fn run_lists(
 ) -> Op {
     Op::Run(Box::new(move || {
         if let Some(host) = crate::host::host() {
+            // Sent ahead of the wait for the card (`VICTORY_LATE_WAIT`):
+            // the relay thread lands them, finishes the leases and lets the
+            // lists go.
+            if crate::switches::LATE_WAIT.on() && !crate::host::timing() {
+                host.execute_late(lists, leases);
+                return;
+            }
             let runs: Vec<_> = lists.iter().map(|l| &**l).collect();
             host.execute(&runs);
             // fork (#688): after the lists ran their slots may be taken back.
@@ -244,6 +251,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let fence = Held::new(fence);
+    // Behind submissions still in the air (`VICTORY_LATE_WAIT`): the title
+    // is told once they have landed.
+    #[cfg(windows)]
+    queue(this).timeline.submit(Op::Run(Box::new(move || {
+        crate::host::after_flights(Box::new(move || fence.signal_collect(value)))
+    })));
+    #[cfg(not(windows))]
     queue(this)
         .timeline
         .submit(Op::Run(Box::new(move || fence.signal(value))));
@@ -608,6 +622,9 @@ extern "system" fn copy_page_mappings(
         }
     }
     queue(this).timeline.submit(Op::Run(Box::new(move || {
+        // Copy-backs of submissions in the air write title memory at these
+        // addresses: they land under the old mappings first.
+        crate::host::settle_now(crate::host::SettleWhy::Mapping);
         apply_page_mappings(map, pool, &ops)
     })));
     S_OK

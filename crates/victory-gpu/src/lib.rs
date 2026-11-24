@@ -54,6 +54,8 @@ pub mod shader_cache;
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
+mod switches;
+#[cfg(windows)]
 mod texture;
 mod timeline;
 #[cfg(windows)]

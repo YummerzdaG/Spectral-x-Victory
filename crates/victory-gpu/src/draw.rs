@@ -1625,7 +1625,7 @@ impl State {
         if is_u16 {
             let cut = (strip_cut == D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF).then_some(u16::MAX);
             let pad = fallback_pad.min(u32::from(u16::MAX)) as u16;
-            list.defer_host(move || {
+            list.defer_host_reading(src_addr as usize, src_bytes, move || {
                 let mut src = vec![0u16; count as usize];
                 crate::host::copy_mapped(
                     src.as_mut_ptr().cast::<u8>(),
@@ -1642,7 +1642,7 @@ impl State {
         } else {
             let cut =
                 (strip_cut == D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF).then_some(u32::MAX);
-            list.defer_host(move || {
+            list.defer_host_reading(src_addr as usize, src_bytes, move || {
                 let mut src = vec![0u32; count as usize];
                 crate::host::copy_mapped(
                     src.as_mut_ptr().cast::<u8>(),
@@ -1710,7 +1710,7 @@ impl State {
             };
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
-            list.defer_host(move || {
+            list.defer_host_reading(from, n * 3 * stride, move || {
                 // SAFETY: the vertices lie in a title buffer (checked when
                 // recorded) and the scratch memory is the list's.
                 let (src, dst) = unsafe {
