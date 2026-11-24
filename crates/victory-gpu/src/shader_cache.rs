@@ -69,6 +69,15 @@ fn pos_guarded(container: &[u8]) -> bool {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        // Diagnostics: A/B builds that do not change translation can share
+        // one warm cache (`VICTORY_SHADER_CACHE_BUILD=<any name>`).
+        #[cfg(feature = "diagnostics")]
+        if let Some(name) = std::env::var_os("VICTORY_SHADER_CACHE_BUILD") {
+            tracing::warn!(?name, "VICTORY_SHADER_CACHE_BUILD: the shader cache is keyed by name, not by this build");
+            let mut bytes = name.as_encoded_bytes().to_vec();
+            bytes.extend_from_slice(&victory_shader::emit::loop_limit().to_le_bytes());
+            return *blake3::hash(&bytes).as_bytes();
+        }
         let exe = std::env::current_exe().and_then(std::fs::read);
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
