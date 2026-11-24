@@ -490,6 +490,7 @@ fn half_outputs(io: &StageIo, outputs: &[SigElement]) -> HashMap<u8, (bool, Opti
 /// first).
 fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     let StageIo::Ps {
+        rsrc2: 0,
         inputs: entries, ..
     } = io
     else {
@@ -10484,6 +10485,7 @@ mod tests {
         // Rows 0 and 3 pack and leave their second row out; 5 names its
         // own (6). Unnamed 16-bit rows: 1, 4, 6, 7.
         let io = StageIo::Ps {
+            rsrc2: 0,
             inputs: vec![entry(0, 0, true), entry(3, 3, true), entry(5, 6, true)],
             input_addr: 0,
             db_shader_control: 0,
@@ -10708,6 +10710,7 @@ mod tests {
             layout: vec![],
             used: vec![],
             io: StageIo::Ps {
+                rsrc2: 0,
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
@@ -12004,6 +12007,7 @@ mod tests {
             layout: vec![],
             used: vec![],
             io: StageIo::Ps {
+                rsrc2: 0,
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
@@ -12071,6 +12075,7 @@ mod tests {
             layout: vec![],
             used: vec![],
             io: StageIo::Ps {
+                rsrc2: 0,
                 inputs: vec![],
                 input_addr: 1 << 14,
                 db_shader_control: 0,
