@@ -784,6 +784,12 @@ impl Host {
         };
         let prepared = std::time::Instant::now();
         victory_profile::record!("gpu", "submission prepare", runs.len(), prepared - started);
+        #[cfg(feature = "diagnostics")]
+        if fill_each() {
+            victory_profile::record!("gpu", "prepare, fills one by one", runs.len(), prepared - started);
+        } else {
+            victory_profile::record!("gpu", "prepare, fills clustered", runs.len(), prepared - started);
+        }
         // Slicing: each list (prelude + list) submitted on its own with fence sync.
         // This resets the Windows WDDM 2.0-second TDR watchdog between lists,
         // preventing DXGI_ERROR_DEVICE_RESET / HUNG on large submissions.
@@ -1848,8 +1854,18 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let bytes: usize = self.fills.iter().map(|f| f.2).sum();
+        #[cfg(feature = "diagnostics")]
+        let each = fill_each();
+        let n = self.fills.len();
         fill_clustered(&mut self.fills, &mut self.fill_scratch);
         self.fills.clear();
+        #[cfg(feature = "diagnostics")]
+        if each {
+            victory_profile::record!("gpu", "fills one by one", n, started.elapsed());
+        } else {
+            victory_profile::record!("gpu", "fills clustered", n, started.elapsed());
+        }
+        let _ = n;
         victory_profile::record!("gpu", "fill step", bytes, started.elapsed());
         PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
@@ -1872,6 +1888,22 @@ impl Batch {
     }
 }
 
+/// Diagnostics: whether fills are read one by one (the old way):
+/// `VICTORY_FILL_EACH=1` always, `VICTORY_FILL_ALTERNATE=<s>` in every other
+/// `<s>`-second window of the run (an A/B within one run).
+#[cfg(feature = "diagnostics")]
+fn fill_each() -> bool {
+    static MODE: OnceLock<(bool, u64, std::time::Instant)> = OnceLock::new();
+    let &(each, every, start) = MODE.get_or_init(|| {
+        let every = std::env::var("VICTORY_FILL_ALTERNATE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (std::env::var_os("VICTORY_FILL_EACH").is_some(), every, std::time::Instant::now())
+    });
+    each || every > 0 && (start.elapsed().as_secs() / every) % 2 == 1
+}
+
 /// Sources further apart than this start a new cluster (reading the gap
 /// costs about what a kernel call does).
 const FILL_GAP: usize = 64 << 10;
@@ -1887,10 +1919,7 @@ fn fill_clustered(fills: &mut [(usize, usize, usize)], scratch: &mut Vec<u8>) {
     // Diagnostics: `VICTORY_FILL_EACH=1` reads each fill on its own (the
     // old way), for A/B runs of one build.
     #[cfg(feature = "diagnostics")]
-    if crate::copystat::mode() != 0 || {
-        static EACH: OnceLock<bool> = OnceLock::new();
-        *EACH.get_or_init(|| std::env::var_os("VICTORY_FILL_EACH").is_some())
-    } {
+    if crate::copystat::mode() != 0 || fill_each() {
         for &(dst, src, len) in fills.iter() {
             copy_mapped(dst as *mut u8, src as *const u8, len, false);
         }
