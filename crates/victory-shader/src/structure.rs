@@ -723,6 +723,16 @@ impl<'a> Lanes<'a> {
             return (m, false);
         }
         let p = self.p;
+        // A mask the compiler spilled to a VGPR lane and read back: the mask
+        // it saved there.
+        if let (Some(lo), Some(hi)) = (self.spilled(k.0), self.spilled(k.1))
+            && (lo, hi) != k
+        {
+            let r = self.mask((lo, hi));
+            let cache = if r.1 { &mut self.masks } else { &mut self.other };
+            cache.insert(k, r.0);
+            return r;
+        }
         let (m, derived) = match self.join(k) {
             Some(join) => join,
             None => {
@@ -756,6 +766,52 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    /// The scalar `v` copies when it is `v_readlane_b32` of a constant lane
+    /// that a chain of `v_writelane_b32` filled (the compiler's SGPR spill
+    /// slots): the scalar written to that lane, the writes to other lanes
+    /// skipped. `v` itself when it is no such read; `None` when the chain
+    /// ends elsewhere (a phi, another write to the register).
+    fn spilled(&self, v: Value) -> Option<Value> {
+        let lane = |op: Option<&Operand>| match op? {
+            &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            &Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let def = |v: Value| {
+            let &(b, i) = self.defs.get(&v)?;
+            Some(&self.p.blocks[b].insts[i])
+        };
+        let Some(read) = def(v).filter(|i| i.name() == "v_readlane_b32") else {
+            return Some(v);
+        };
+        let Fields::Valu(f) = &read.fields else {
+            return Some(v);
+        };
+        let (Some(&Operand::Vector { reg, .. }), Some(want)) = (f.src.first(), lane(f.src.get(1))) else {
+            return Some(v);
+        };
+        let mut slot = read.read(crate::ir::Reg::V(reg))?;
+        // Bounded: a spill slot's chain is the writes since the register was
+        // last written whole.
+        for _ in 0..256 {
+            let write = def(slot).filter(|i| i.name() == "v_writelane_b32")?;
+            let Fields::Valu(w) = &write.fields else {
+                return None;
+            };
+            let Some(&Operand::Vector { reg: to, .. }) = w.dst.as_ref() else {
+                return None;
+            };
+            if lane(w.src.get(1))? == want {
+                let Some(&Operand::Scalar { code, .. }) = w.src.first() else {
+                    return None;
+                };
+                return write.read(crate::ir::Reg::S(code));
+            }
+            slot = write.read(crate::ir::Reg::V(to))?;
+        }
+        None
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
