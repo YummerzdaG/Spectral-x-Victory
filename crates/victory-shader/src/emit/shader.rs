@@ -29,6 +29,7 @@ pub const BVH_WINDOW_STEPS: u32 = 14;
 pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    pub const DOUBLE_EXTENSIONS: u64 = 1 << 6;
     pub const STENCIL_REF: u64 = 1 << 11;
     /// `CheckAccessFullyMapped` (texel residency).
     pub const TILED_RESOURCES: u64 = 1 << 12;
@@ -758,6 +759,9 @@ impl Shader {
         }
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
+        }
+        if self.flags & flags::DOUBLE_EXTENSIONS != 0 {
+            features |= 0x20;
         }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;

@@ -21,6 +21,7 @@ use crate::resource::{Address, CODE, RAW, Resources, Role, Site, Source};
 use crate::structure::{Atom, BallotSite, Bool, LaneExit, Structured};
 
 mod bvh;
+mod double;
 mod mesh_alloc;
 mod window;
 
@@ -6998,6 +6999,9 @@ impl<'a> Lower<'a> {
         if let Some(r) = self.valu16(inst, name, guard) {
             return r;
         }
+        if let Some(r) = self.valu_f64(inst, name, guard) {
+            return r;
+        }
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
         }
@@ -7432,7 +7436,7 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f32_f64" => {
-                let a = self.double_src(inst)?;
+                let a = self.fsrc64(inst, 0)?;
                 let r = self.s.m.cast(c, Cast::FPTrunc, a, self.s.t.f32);
                 float(self, r)
             }
@@ -7894,63 +7898,6 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
         }
-    }
-
-    /// Decode the source of a double-to-float conversion by its FP64 layout.
-    fn double_src(&mut self, inst: &Inst) -> Result<V, Why> {
-        let Fields::Valu(v) = &inst.fields else {
-            unreachable!()
-        };
-        if v.sdwa.is_some() || v.dpp.is_some() {
-            return Err("64-bit operand modifiers");
-        }
-        let op = *v.src.first().ok_or("a missing operand")?;
-        let (lo, mut hi) = match op {
-            Operand::Vector { reg, .. } => self.read_pair(inst, Reg::V(reg), Reg::V(reg + 1))?,
-            Operand::Scalar { code, .. } if code != NULL => {
-                self.read_pair(inst, Reg::S(code), Reg::S(code + 1))?
-            }
-            Operand::Const(code @ 240..=248) => {
-                let constants = [
-                    0.5,
-                    -0.5,
-                    1.0,
-                    -1.0,
-                    2.0,
-                    -2.0,
-                    4.0,
-                    -4.0,
-                    f64::from_bits(0x3fc4_5f30_6dc9_c882), // AMD's inline 1/(2π)
-                ];
-                let bits = constants[usize::from(code - 240)].to_bits();
-                (self.s.m.i32(bits as u32), self.s.m.i32((bits >> 32) as u32))
-            }
-            // A floating double literal occupies the high dword.
-            Operand::Literal(bits) => (self.s.m.i32(0), self.s.m.i32(bits)),
-            _ => {
-                let lo = self.operand(inst, &op)?;
-                let hi = if matches!(op, Operand::Const(193..=208)) {
-                    u32::MAX
-                } else {
-                    0
-                };
-                (lo, self.s.m.i32(hi))
-            }
-        };
-        let block = self.cur;
-        if v.abs & 1 != 0 {
-            let mask = self.s.m.i32(0x7fff_ffff);
-            hi = self.s.m.bin(block, Bin::And, hi, mask);
-        }
-        if v.neg & 1 != 0 {
-            let sign = self.s.m.i32(0x8000_0000);
-            hi = self.s.m.bin(block, Bin::Xor, hi, sign);
-        }
-        self.s.flags |= flags::DOUBLES;
-        let ty = self.s.m.double();
-        Ok(self
-            .s
-            .op(block, "makeDouble.f64", Attr::ReadNone, ty, 101, &[lo, hi]))
     }
 
     fn read_pair(&mut self, inst: &Inst, lo: Reg, hi: Reg) -> Result<(V, V), Why> {
@@ -9054,6 +9001,40 @@ impl<'a> Lower<'a> {
                 let bit = self.s.m.bin(c, Bin::LShr, mask, t);
                 let bit = self.s.m.bin(c, Bin::And, bit, one);
                 self.s.m.cmp(c, pred::NE, bit, zero)
+            }
+            // #1262: doubles compare in DXIL directly (no NaN-from-bits
+            // driver workaround for them yet).
+            "f64" => {
+                if matches!(op, "f" | "tru") {
+                    // Constant, so no doubles are built (WARP loses the device on a
+                    // double `fcmp false`).
+                    self.lane(inst, Some(op == "tru"));
+                    return Ok(());
+                }
+                let (a, b) = (self.fsrc64(inst, 0)?, self.fsrc64(inst, 1)?);
+                if op == "lg" {
+                    let lt = self.s.m.cmp(c, pred::OLT, a, b);
+                    let gt = self.s.m.cmp(c, pred::OGT, a, b);
+                    self.s.m.bin(c, Bin::Or, lt, gt)
+                } else {
+                    let p = match op {
+                        "lt" => pred::OLT,
+                        "eq" => pred::OEQ,
+                        "le" => pred::OLE,
+                        "gt" => pred::OGT,
+                        "ge" => pred::OGE,
+                        "o" => pred::ORD,
+                        "u" => pred::UNO,
+                        "nge" => pred::ULT,
+                        "nlg" => pred::UEQ,
+                        "ngt" => pred::ULE,
+                        "nle" => pred::UGT,
+                        "neq" => pred::UNE,
+                        "nlt" => pred::UGE,
+                        _ => return Err(inst.name()),
+                    };
+                    self.s.m.cmp(c, p, a, b)
+                }
             }
             "f32" | "f16" => {
                 // Always false or true, NaNs included: constants, as for the
