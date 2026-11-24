@@ -275,6 +275,12 @@ extern "system" fn present(
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
         }
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::draw::drawn() + crate::draw::dispatched();
+        crate::capture::note_busy(frame, now - LAST.swap(now, Ordering::Relaxed));
+    }
     // Show mode (diagnostics builds) picks its target before a dump takes
     // the frame's list.
     #[cfg(all(windows, feature = "diagnostics"))]
