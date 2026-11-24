@@ -126,8 +126,28 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
-    let (tick, wait) = next_tick(kind);
+    let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    // `VICTORY_FRAME_CATCHUP=1` (ported from fxceless/victory-port,
+    // GPL-3.0): a blocking wait for an event that has happened since the
+    // last wait for it ended (the frame took longer than a tick) ends at
+    // once, on the tick that passed; sleeping on to the next one cost them
+    // 17 ms of every 730 ms frame. Polls (a time-out shorter than a tick)
+    // answer as before.
+    #[cfg(windows)]
+    if crate::switches::FRAME_CATCHUP.on()
+        && limit >= wait
+        && tick > last(kind).load(Ordering::Relaxed) + 1
+    {
+        tick -= 1;
+        wait = Duration::ZERO;
+    }
+    #[cfg(windows)]
+    {
+        use crate::switches::{PACE_US, PACE_WAITS, count};
+        count(PACE_WAITS, 1);
+        count(PACE_US, wait.min(limit).as_micros() as u64);
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT

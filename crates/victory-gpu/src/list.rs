@@ -276,7 +276,13 @@ pub(crate) extern "system" fn create_list_x(
     new_list(desc.kind, allocator, pipeline, iid, out)
 }
 
-fn new_list(kind: u32, allocator: This, pipeline: This, iid: *const Iid, out: *mut This) -> HRESULT {
+fn new_list(
+    kind: u32,
+    allocator: This,
+    pipeline: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -948,7 +954,10 @@ extern "system" fn clear_rtv(
         });
         #[cfg(feature = "diagnostics")]
         crate::draw::op_note(|| {
-            format!("clear rtv {:#x} to {color:?} rects {count}", record.resource as usize)
+            format!(
+                "clear rtv {:#x} to {color:?} rects {count}",
+                record.resource as usize
+            )
         });
         const RENDER_TARGET: u32 = 0x4;
         let desc = record.desc();

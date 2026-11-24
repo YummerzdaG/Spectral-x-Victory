@@ -129,7 +129,9 @@ impl Air {
     fn merge(&mut self) {
         self.merged.clear();
         for (&start, ends) in &self.ranges {
-            let Some(&end) = ends.iter().max() else { continue };
+            let Some(&end) = ends.iter().max() else {
+                continue;
+            };
             match self.merged.last_mut() {
                 Some(last) if start <= last.1 => last.1 = last.1.max(end),
                 _ => self.merged.push((start, end)),
@@ -196,7 +198,11 @@ pub(crate) fn staging_in_air(staging: usize) -> bool {
 fn most_lists() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(128)
+            .max(1)
     })
 }
 
@@ -210,7 +216,10 @@ pub(crate) fn send(flight: Flight) {
     ensure_relay();
     let mut air = air();
     for (_, at, len) in &flight.back {
-        air.ranges.entry(*at).or_default().push(at.saturating_add(*len));
+        air.ranges
+            .entry(*at)
+            .or_default()
+            .push(at.saturating_add(*len));
     }
     air.merge();
     for &s in &flight.stagings {
@@ -369,7 +378,9 @@ fn wait_for(fence: &ID3D12Fence, value: u64) {
         if fence.GetCompletedValue() >= value {
             return;
         }
-        if let Err(e) = fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) {
+        if let Err(e) =
+            fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())
+        {
             tracing::warn!(error = %e, "a submission sent ahead was not waited for");
         }
     }
@@ -417,7 +428,13 @@ pub(crate) fn stats_line(frames: f64) -> Option<String> {
     let settles: Vec<(usize, f64, f64)> = SETTLES
         .iter()
         .enumerate()
-        .map(|(i, s)| (i, s[0].swap(0, Ordering::Relaxed) as f64, s[1].swap(0, Ordering::Relaxed) as f64))
+        .map(|(i, s)| {
+            (
+                i,
+                s[0].swap(0, Ordering::Relaxed) as f64,
+                s[1].swap(0, Ordering::Relaxed) as f64,
+            )
+        })
         .filter(|s| s.1 > 0.0)
         .collect();
     if relay[0] == 0.0 && settles.is_empty() {
@@ -430,7 +447,12 @@ pub(crate) fn stats_line(frames: f64) -> Option<String> {
         relay[2] / 1e3 / frames
     );
     for (why, n, us) in settles {
-        line.push_str(&format!(" {} {:.1} ({:.1} ms),", WHYS[why], n / frames, us / 1e3 / frames));
+        line.push_str(&format!(
+            " {} {:.1} ({:.1} ms),",
+            WHYS[why],
+            n / frames,
+            us / 1e3 / frames
+        ));
     }
     Some(line)
 }

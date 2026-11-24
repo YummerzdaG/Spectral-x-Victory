@@ -68,7 +68,11 @@ pub(crate) fn note_busy(frame: u64, ran: u64) {
         NEXT_BUSY.store(frame + 1, Relaxed);
         LAST.store(frame + 1, Relaxed);
         DONE.fetch_add(1, Relaxed);
-        tracing::info!(frame = frame + 1, ran, "VICTORY_CAPTURE_BUSY: capturing the next frame");
+        tracing::info!(
+            frame = frame + 1,
+            ran,
+            "VICTORY_CAPTURE_BUSY: capturing the next frame"
+        );
     }
 }
 
@@ -325,7 +329,10 @@ pub(crate) fn show_index() -> Option<Show> {
         } else {
             Show::Index(v.parse().ok()?)
         };
-        tracing::warn!(target = v, "VICTORY_SHOW_TARGET: showing a render target instead of the title's picture");
+        tracing::warn!(
+            target = v,
+            "VICTORY_SHOW_TARGET: showing a render target instead of the title's picture"
+        );
         Some(show)
     })
 }
@@ -489,7 +496,10 @@ pub(crate) fn save_pending(frame: u64) {
         return;
     }
     let any = !SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
-        || !BUF_SNAPS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        || !BUF_SNAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
     if any {
         save_snaps();
     } else {
@@ -507,7 +517,9 @@ static SNAPS: std::sync::Mutex<Vec<Snap>> = std::sync::Mutex::new(Vec::new());
 /// [`snap_hash`]'s pass running shader `hash`.
 pub(crate) fn snapshot(list: &crate::host::HostList, hash: &str, resource: crate::object::This) {
     const COPY_SOURCE: u32 = 0x800;
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     let Some(texture) = crate::resource::host_resource(resource) else {
         return;
     };
@@ -584,7 +596,10 @@ pub(crate) fn stats_begin(list: &crate::host::HostList, hash: &str) -> Option<u3
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
             ..Default::default()
         };
@@ -597,7 +612,14 @@ pub(crate) fn stats_begin(list: &crate::host::HostList, hash: &str) -> Option<u3
         unsafe {
             host.device.CreateQueryHeap(&desc, &mut heap).ok()?;
             host.device
-                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+                .CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &rdesc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
                 .ok()?;
         }
         *stats = Some(Stats {
@@ -681,17 +703,24 @@ static BUF_SNAPS: std::sync::Mutex<Vec<BufSnap>> = std::sync::Mutex::new(Vec::ne
 /// floats at the present, next to what title memory held when the pass was
 /// recorded.
 pub(crate) fn snapshot_buffer(list: &crate::host::HostList, hash: &str, address: u64, len: u64) {
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     let len = len.min(256);
     let Some(shadow) = crate::shadow::find(address, len) else {
         return;
     };
     let floats = |b: &[u8]| -> Vec<f32> {
-        b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
     };
     // SAFETY: the range lies in a title buffer (found above).
     let title = unsafe { std::slice::from_raw_parts(address as *const u8, len as usize) };
-    let name = format!("bufsnap-{}-{hash}-{address:#x}+{len:#x}", crate::queue::presented() + 1);
+    let name = format!(
+        "bufsnap-{}-{hash}-{address:#x}+{len:#x}",
+        crate::queue::presented() + 1
+    );
     tracing::info!(name, title = ?floats(title), "buffer snapshot: title memory at record time");
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -699,7 +728,10 @@ pub(crate) fn snapshot_buffer(list: &crate::host::HostList, hash: &str, address:
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
         ..Default::default()
     };
@@ -712,7 +744,14 @@ pub(crate) fn snapshot_buffer(list: &crate::host::HostList, hash: &str, address:
     unsafe {
         if host
             .device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+            .CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut buffer,
+            )
             .is_err()
         {
             return;
@@ -732,7 +771,9 @@ pub(crate) fn snapshot_buffer(list: &crate::host::HostList, hash: &str, address:
 /// At a present: saves the snapshots recorded since the last one.
 fn save_snaps() {
     save_stats();
-    for (name, buffer, len) in std::mem::take(&mut *BUF_SNAPS.lock().unwrap_or_else(|e| e.into_inner())) {
+    for (name, buffer, len) in
+        std::mem::take(&mut *BUF_SNAPS.lock().unwrap_or_else(|e| e.into_inner()))
+    {
         let mut data = std::ptr::null_mut();
         // SAFETY: every submission has run; the buffer holds `len` bytes.
         unsafe {
@@ -760,7 +801,13 @@ fn save_snaps() {
             }
             let pitch = f.RowPitch as usize;
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
-            match to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+            match to_rgba(
+                f.Format.0 as u32,
+                f.Width as usize,
+                f.Height as usize,
+                pitch,
+                rows,
+            ) {
                 Some(rgba) => save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba),
                 None => tracing::info!(format = f.Format.0, name, "snapshot not saved: format"),
             }
@@ -774,7 +821,9 @@ pub(crate) fn dump_targets(frame: u64) {
     save_snaps();
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
-    let Some(host) = crate::host::host() else { return };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
         // SAFETY: a live resource.
@@ -784,7 +833,15 @@ pub(crate) fn dump_targets(frame: u64) {
         }
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+        dump_one(
+            host,
+            texture,
+            state,
+            frame,
+            i,
+            *resource as crate::object::This,
+            &d,
+        );
     }
 }
 
@@ -815,7 +872,9 @@ fn dump_one(
     };
     list.close();
     host.execute(&[&list]);
-    let Some((buffer, footprint)) = read else { return };
+    let Some((buffer, footprint)) = read else {
+        return;
+    };
     let f = footprint.Footprint;
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished; the mapping spans the footprint's rows.
@@ -825,7 +884,13 @@ fn dump_one(
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), buffer.GetDesc().Width as usize);
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        if let Some(rgba) = to_rgba(
+            f.Format.0 as u32,
+            f.Width as usize,
+            f.Height as usize,
+            pitch,
+            rows,
+        ) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
                 d.Width, d.Height, d.Format.0
@@ -839,7 +904,11 @@ fn dump_one(
 }
 
 fn half(h: u16) -> f32 {
-    let (sign, exp, man) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as i32, (h & 0x3ff) as f32);
+    let (sign, exp, man) = (
+        (h >> 15) as u32,
+        ((h >> 10) & 0x1f) as i32,
+        (h & 0x3ff) as f32,
+    );
     let v = match exp {
         0 => man * 2f32.powi(-24),
         31 => f32::INFINITY,
@@ -867,7 +936,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
     let mut out = Vec::with_capacity(w * h * 4);
     let px = |x: usize, y: usize, n: usize| &rows[y * pitch + x * n..][..n];
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
-    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap_or([0; 4]));
+    let u32_at =
+        |b: &[u8], i: usize| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap_or([0; 4]));
     // Channel values as floats, then scaled.
     type Decode = Box<dyn Fn(&[u8]) -> [f32; 3]>;
     let (n, decode): (usize, Decode) = match format {
@@ -890,23 +960,62 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             }
             return Some(out);
         }
-        23..=25 | 89 => (4, Box::new(move |b| {
-            let v = u32_at(b, 0);
-            [(v & 0x3ff) as f32, (v >> 10 & 0x3ff) as f32, (v >> 20 & 0x3ff) as f32]
-        })),
-        26 => (4, Box::new(move |b| {
-            let v = u32_at(b, 0);
-            [small_float(v & 0x7ff, 6), small_float(v >> 11 & 0x7ff, 6), small_float(v >> 22, 5)]
-        })),
-        9..=10 => (8, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), half(u16_at(b, 2))])),
-        11..=14 => (8, Box::new(move |b| [0, 1, 2].map(|i| f32::from(u16_at(b, i))))),
-        33..=34 => (4, Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), 0.0])),
-        1..=2 => (16, Box::new(move |b| {
-            [0, 1, 2].map(|i| f32::from_bits(u32_at(b, i)))
-        })),
-        15..=16 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)), f32::from_bits(u32_at(b, 1)), 0.0])),
-        35..=38 => (4, Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0])),
-        48..=52 => (2, Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0])),
+        23..=25 | 89 => (
+            4,
+            Box::new(move |b| {
+                let v = u32_at(b, 0);
+                [
+                    (v & 0x3ff) as f32,
+                    (v >> 10 & 0x3ff) as f32,
+                    (v >> 20 & 0x3ff) as f32,
+                ]
+            }),
+        ),
+        26 => (
+            4,
+            Box::new(move |b| {
+                let v = u32_at(b, 0);
+                [
+                    small_float(v & 0x7ff, 6),
+                    small_float(v >> 11 & 0x7ff, 6),
+                    small_float(v >> 22, 5),
+                ]
+            }),
+        ),
+        9..=10 => (
+            8,
+            Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), half(u16_at(b, 2))]),
+        ),
+        11..=14 => (
+            8,
+            Box::new(move |b| [0, 1, 2].map(|i| f32::from(u16_at(b, i)))),
+        ),
+        33..=34 => (
+            4,
+            Box::new(move |b| [half(u16_at(b, 0)), half(u16_at(b, 1)), 0.0]),
+        ),
+        1..=2 => (
+            16,
+            Box::new(move |b| [0, 1, 2].map(|i| f32::from_bits(u32_at(b, i)))),
+        ),
+        15..=16 => (
+            8,
+            Box::new(move |b| {
+                [
+                    f32::from_bits(u32_at(b, 0)),
+                    f32::from_bits(u32_at(b, 1)),
+                    0.0,
+                ]
+            }),
+        ),
+        35..=38 => (
+            4,
+            Box::new(move |b| [f32::from(u16_at(b, 0)), f32::from(u16_at(b, 1)), 0.0]),
+        ),
+        48..=52 => (
+            2,
+            Box::new(move |b| [f32::from(b[0]), f32::from(b[1]), 0.0]),
+        ),
         // Single channels (and depth planes): shown as grey.
         39..=43 => (4, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
         19..=22 => (8, Box::new(move |b| [f32::from_bits(u32_at(b, 0)); 3])),
@@ -921,7 +1030,8 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         .map(|(x, y)| decode(px(x, y, n)))
         .collect();
     // Tiny targets (exposure, luminance): their values, as floats.
-    if w * h <= 16 && matches!(format, 1..=2 | 9..=11 | 15..=16 | 26 | 33..=34 | 39..=41 | 53..=54) {
+    if w * h <= 16 && matches!(format, 1..=2 | 9..=11 | 15..=16 | 26 | 33..=34 | 39..=41 | 53..=54)
+    {
         let raw: Vec<[f32; 4]> = (0..h)
             .flat_map(|y| (0..w).map(move |x| (x, y)))
             .map(|(x, y)| {
@@ -1106,7 +1216,10 @@ mod tests {
             Dimension: super::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             MipLevels: 1,
             DepthOrArraySize: 1,
-            SampleDesc: super::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: super::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             ..Default::default()
         };
         assert!(super::presentable(&d));
@@ -1129,11 +1242,20 @@ mod tests {
     fn unorm16_and_xr_bias_targets_decode_as_their_formats() {
         // Red 0x8000 (a half-float -0), green 0x4000, blue 0.
         let unorm16 = [0x00, 0x80, 0x00, 0x40, 0, 0, 0xff, 0xff];
-        assert_eq!(super::to_rgba(11, 1, 1, 8, &unorm16), Some(vec![255, 127, 0, 255]));
+        assert_eq!(
+            super::to_rgba(11, 1, 1, 8, &unorm16),
+            Some(vec![255, 127, 0, 255])
+        );
         // Red 0x3ff, green 0x1ff, blue 0, alpha 3.
         let xr = (0x3ffu32 | 0x1ff << 10 | 3 << 30).to_le_bytes();
-        assert_eq!(super::to_rgba(89, 1, 1, 4, &xr), Some(vec![255, 127, 0, 255]));
+        assert_eq!(
+            super::to_rgba(89, 1, 1, 4, &xr),
+            Some(vec![255, 127, 0, 255])
+        );
         // B8G8R8A8 still swaps to RGBA.
-        assert_eq!(super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]), Some(vec![3, 2, 1, 255]));
+        assert_eq!(
+            super::to_rgba(87, 1, 1, 4, &[1, 2, 3, 4]),
+            Some(vec![3, 2, 1, 255])
+        );
     }
 }

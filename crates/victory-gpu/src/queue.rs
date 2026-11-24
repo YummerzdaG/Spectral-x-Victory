@@ -163,7 +163,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 // Host::execute prepares CPU copies for its entire batch before
                 // publishing bottom-of-pipe writes. Finish the suffix before a
                 // following list can sample the memory it writes.
-                ops.push(run_lists(std::mem::take(&mut batch), std::mem::take(&mut leases)));
+                ops.push(run_lists(
+                    std::mem::take(&mut batch),
+                    std::mem::take(&mut leases),
+                ));
             }
         }
         if !batch.is_empty() || !leases.is_empty() {
@@ -644,7 +647,9 @@ fn apply_page_mappings(map: crate::resource::PageMapper, pool: u64, ops: &[PageO
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
     }
 }
 

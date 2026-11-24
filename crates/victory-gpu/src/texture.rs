@@ -497,8 +497,8 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::UnwatchedUpdate::*;
+    use super::*;
     use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
 
     #[test]

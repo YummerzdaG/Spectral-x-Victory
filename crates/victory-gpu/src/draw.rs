@@ -196,7 +196,8 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
         let wanted = if srv {
-            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) as u32
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0) as u32
         } else {
             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32
         };
@@ -406,7 +407,12 @@ impl State {
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
+        for slot in self
+            .vertex
+            .iter_mut()
+            .skip(start as usize)
+            .take(count as usize)
+        {
             *slot = VertexView::default();
         }
     }
@@ -595,7 +601,10 @@ impl State {
                 continue;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
-            list.transition_buffer(&shadow, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32);
+            list.transition_buffer(
+                &shadow,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+            );
             *view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: v.size,
@@ -1028,7 +1037,8 @@ impl State {
                 .iter()
                 .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
             {
-                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
+                else {
                     continue;
                 };
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -1062,13 +1072,16 @@ impl State {
         for (stage, hash, used) in crate::pipeline::native_used(self.pipeline as This) {
             stages.push(format!("{stage} {hash}"));
             for u in used.iter().filter(|u| u.root == RootType::Table) {
-                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
+                else {
                     reads.push(format!("s{}: unset", u.slot));
                     continue;
                 };
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
                 let view = crate::descriptor::view(handle);
-                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                let placed = view
+                    .as_ref()
+                    .and_then(crate::descriptor::host::placed_texture);
                 // Where in title memory the view reads or writes: buffer
                 // ranges, and textures' first byte.
                 if let Some(v) = view.as_ref() {
@@ -1083,7 +1096,8 @@ impl State {
                             _ => String::new(),
                         };
                         mem.push(format!("{tag} buf {at:#x}+{len:#x}{d}"));
-                    } else if let Some(View::Shader(r, _) | View::Unordered(r, ..)) = placed.as_ref().or(Some(v))
+                    } else if let Some(View::Shader(r, _) | View::Unordered(r, ..)) =
+                        placed.as_ref().or(Some(v))
                         && let Some((data, _)) = crate::resource::texture_memory(*r as This)
                     {
                         mem.push(format!("{tag} tex {r:#x} at {:#x}", data as usize));
@@ -1101,7 +1115,10 @@ impl State {
                     }
                     Some(View::Placed(true, ..)) => writes.push("placed".into()),
                     None if u.kind != ResourceType::Sampler => {
-                        reads.push(format!("{:?} s{}+{}: none", u.kind, u.slot, u.table_offset_dwords));
+                        reads.push(format!(
+                            "{:?} s{}+{}: none",
+                            u.kind, u.slot, u.table_offset_dwords
+                        ));
                     }
                     _ => {}
                 }
@@ -1131,7 +1148,10 @@ impl State {
             return;
         }
         let used = crate::pipeline::native_used(self.pipeline as This);
-        let hashes: Vec<String> = used.iter().map(|(_, h, _)| h.to_ascii_lowercase()).collect();
+        let hashes: Vec<String> = used
+            .iter()
+            .map(|(_, h, _)| h.to_ascii_lowercase())
+            .collect();
         let Some(hash) = crate::capture::snap_hash(&hashes) else {
             return;
         };
@@ -1139,29 +1159,34 @@ impl State {
         let mut writes = Vec::new();
         let mut buffers = Vec::new();
         for (_, _, used) in &used {
-            for u in used
-                .iter()
-                .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
-            {
-                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+            for u in used.iter().filter(|u| {
+                u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav)
+            }) {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot))
+                else {
                     continue;
                 };
                 let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
                 // Buffers: their first 256 bytes (all of a small one).
-                if let Some((at, len)) = view.as_ref().and_then(crate::descriptor::host::buffer_range)
+                if let Some((at, len)) = view
+                    .as_ref()
+                    .and_then(crate::descriptor::host::buffer_range)
                     && len > 0
                 {
                     buffers.push((at, len));
                     continue;
                 }
-                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                let placed = view
+                    .as_ref()
+                    .and_then(crate::descriptor::host::placed_texture);
                 if let Some(View::Unordered(r, ..)) = placed.as_ref().or(view.as_ref())
                     && *r != 0
                     && !writes.contains(r)
                 {
                     writes.push(*r);
                 }
-                if let Some(View::Shader(r, _) | View::Unordered(r, ..)) = placed.as_ref().or(view.as_ref())
+                if let Some(View::Shader(r, _) | View::Unordered(r, ..)) =
+                    placed.as_ref().or(view.as_ref())
                     && *r != 0
                     && !seen.contains(r)
                 {
@@ -1170,7 +1195,12 @@ impl State {
             }
         }
         if !compute {
-            for &t in self.targets.iter().map(|t| &t.0).chain(self.depth.as_ref().map(|d| &d.0)) {
+            for &t in self
+                .targets
+                .iter()
+                .map(|t| &t.0)
+                .chain(self.depth.as_ref().map(|d| &d.0))
+            {
                 if !seen.contains(&t) {
                     seen.push(t);
                 }
@@ -1461,7 +1491,8 @@ impl State {
         self.snap(list, false);
         let rects = self.topology == RECTANGLES;
         let expanded = crate::primitive::ExpandedTopology::from_console(self.topology);
-        let mut ran = self.prepare(list, false) && (!rects || self.rectangles(list, vertices, first));
+        let mut ran =
+            self.prepare(list, false) && (!rects || self.rectangles(list, vertices, first));
         if ran {
             // No early return: the diagnostics below see every draw (fork), and a
             // topology that fails to expand (#690) counts as dropped.
@@ -1477,8 +1508,13 @@ impl State {
                             });
                             // SAFETY: an open list with expanded scratch index buffer bound.
                             unsafe {
-                                list.list
-                                    .DrawIndexedInstanced(count, instances, 0, base, first_instance)
+                                list.list.DrawIndexedInstanced(
+                                    count,
+                                    instances,
+                                    0,
+                                    base,
+                                    first_instance,
+                                )
                             };
                             DRAWN.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1547,7 +1583,8 @@ impl State {
             let size_bytes = u32::try_from(bytes).ok()?;
             let (gpu, to) = list.scratch(bytes)?;
             // SAFETY: `to` points to `out_count` writable `u16` elements in scratch upload memory.
-            let dst = unsafe { std::slice::from_raw_parts_mut(to.cast::<u16>(), out_count as usize) };
+            let dst =
+                unsafe { std::slice::from_raw_parts_mut(to.cast::<u16>(), out_count as usize) };
             kind.expand_non_indexed_u16(vertices, 0, dst);
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: gpu,
@@ -1599,7 +1636,10 @@ impl State {
             R16_UINT => true,
             R32_UINT => false,
             _ => {
-                once!(format = v.format, "unsupported index format for console topology");
+                once!(
+                    format = v.format,
+                    "unsupported index format for console topology"
+                );
                 return None;
             }
         };
@@ -1613,7 +1653,9 @@ impl State {
         if max_out == 0 {
             return Some(0);
         }
-        let src_addr = v.address.checked_add(u64::from(first).checked_mul(elem_bytes)?)?;
+        let src_addr = v
+            .address
+            .checked_add(u64::from(first).checked_mul(elem_bytes)?)?;
         let src_bytes = usize::try_from(u64::from(count).checked_mul(elem_bytes)?).ok()?;
         let out_bytes = u64::from(max_out).checked_mul(elem_bytes)?;
         let out_bytes_u32 = u32::try_from(out_bytes).ok()?;
@@ -1765,8 +1807,13 @@ impl State {
                             });
                             // SAFETY: an open list with expanded scratch index buffer bound.
                             unsafe {
-                                list.list
-                                    .DrawIndexedInstanced(count, instances, 0, base, first_instance)
+                                list.list.DrawIndexedInstanced(
+                                    count,
+                                    instances,
+                                    0,
+                                    base,
+                                    first_instance,
+                                )
                             };
                             DRAWN.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1820,7 +1867,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.snap_after(list);
         #[cfg(feature = "diagnostics")]
-        self.op_log(&format!("indirect kind {} max {}", shape.0, shape.2), shape.0 == 2, ran);
+        self.op_log(
+            &format!("indirect kind {} max {}", shape.0, shape.2),
+            shape.0 == 2,
+            ran,
+        );
         ran
     }
 
@@ -1981,7 +2032,8 @@ impl State {
         // The clamped arguments (and count), copied while the title buffer
         // can still be read: binding the draw may move that buffer to
         // unordered access for its own shaders (see `HostList::indirect_copy`).
-        let Some((arg_buffer, arg_offset)) = list.indirect_copy(&args.buffer, args.offset(arguments), len)
+        let Some((arg_buffer, arg_offset)) =
+            list.indirect_copy(&args.buffer, args.offset(arguments), len)
         else {
             why("indirect arguments not copied");
             return false;
@@ -2115,7 +2167,10 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
             shadow.gpu_writes(list, address, len);
             list.transition_buffer(&shadow, UNORDERED_ACCESS);
         } else if u.kind == ResourceType::Cbv {
-            list.transition_buffer(&shadow, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32);
+            list.transition_buffer(
+                &shadow,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32,
+            );
         } else if u.kind == ResourceType::Srv {
             list.transition_buffer(&shadow, SHADER_RESOURCE);
         }
@@ -2128,7 +2183,9 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
             if crate::texture::title_written(t) {
                 crate::texture::upload(list, *resource as This, t);
             }
-            let mips = desc.as_ref().and_then(|d| crate::descriptor::host::srv_mips(t, d));
+            let mips = desc
+                .as_ref()
+                .and_then(|d| crate::descriptor::host::srv_mips(t, d));
             crate::list::ensure_mips(list, *resource as This, SHADER_RESOURCE, mips);
             #[cfg(feature = "diagnostics")]
             {
@@ -2739,7 +2796,8 @@ mod tests_pr644 {
             slots: 0,
             inputs: Vec::new(),
             name: "spilled-user-data-test".to_owned(),
-            strip_cut: windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+            strip_cut:
+                windows::Win32::Graphics::Direct3D12::D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
         };
 
         let (out_buf, out_ptr) = host.shared_buffer(256).expect("shared buffer");
