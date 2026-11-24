@@ -731,6 +731,31 @@ fn raw_start_fits(first: u64) -> bool {
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
 
+/// A structured view (`first`, `count` elements of `stride` bytes) of a
+/// host copy, `offset` bytes in, as a raw view of the same bytes: its first
+/// dword and its number of dwords, if the bytes start on 16 (the host's raw
+/// view alignment) and are whole dwords.
+///
+/// Translated shaders read untyped buffers as raw bytes (scalar loads at a
+/// byte address, raw loads at `element * stride + offset`). Through a
+/// structured view such a read gives zeros on NVIDIA (an RTX 5090: byte 20
+/// of a 16-byte-stride view read 0), while structured reads through a raw
+/// view are right; so the host's view is raw wherever it can be.
+/// Ported from the fxceless/victory-port fork (GPL-3.0, commit 578d459c,
+/// `raw_window` in descriptor/host.rs), which renders the title lit on an
+/// RTX 4070 with it.
+fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32)> {
+    if stride == 0 {
+        return None;
+    }
+    let start = first.checked_mul(u64::from(stride))?.checked_add(offset)?;
+    let bytes = u64::from(count) * u64::from(stride);
+    if start % 16 != 0 || bytes % 4 != 0 {
+        return None;
+    }
+    Some((start / 4, u32::try_from(bytes / 4).ok()?))
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -738,19 +763,36 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    let offset = shadow.offset(address);
+    // A structured view as a raw view of the same bytes (see `raw_window`).
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
+        .then(|| raw_window(offset, b.FirstElement, b.NumElements, b.StructureByteStride))
+        .flatten();
+    if let Some((first, count)) = window {
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            FirstElement: first,
+            NumElements: count,
+            StructureByteStride: 0,
+            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+        };
+    }
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    let offset = shadow.offset(address);
-    if element == 0 || offset % element != 0 {
-        once!(
-            offset,
-            element,
-            "buffer view not on an element of its host copy"
-        );
-        return None;
+    if window.is_none() {
+        if element == 0 || offset % element != 0 {
+            once!(
+                offset,
+                element,
+                "buffer view not on an element of its host copy"
+            );
+            return None;
+        }
+        buffer.FirstElement += offset / element;
     }
-    buffer.FirstElement += offset / element;
     // A view past its host copy's end is an invalid call (the debug layer
     // removes the device; drivers may fault): none past the end, the rest
     // cut to fit.
@@ -813,15 +855,29 @@ fn buffer_uav(
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
     let offset = shadow.offset(address);
-    if element == 0 || offset % element != 0 {
-        once!(
-            offset,
-            element,
-            "unordered buffer view not on an element of its host copy"
-        );
-        return None;
-    }
-    buffer.FirstElement += offset / element;
+    // A structured view as a raw view of the same bytes (see `raw_window`).
+    let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
+        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
+        .flatten();
+    let element = if let Some((first, count)) = window {
+        buffer.FirstElement = first;
+        buffer.NumElements = count;
+        buffer.StructureByteStride = 0;
+        buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        desc.Format = DXGI_FORMAT_R32_TYPELESS;
+        4
+    } else {
+        if element == 0 || offset % element != 0 {
+            once!(
+                offset,
+                element,
+                "unordered buffer view not on an element of its host copy"
+            );
+            return None;
+        }
+        buffer.FirstElement += offset / element;
+        element
+    };
     // A view past its host copy's end is an invalid call (the debug layer
     // removes the device; drivers may fault): none past the end, the rest
     // cut to fit.
