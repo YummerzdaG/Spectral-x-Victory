@@ -250,7 +250,7 @@ fn dump_on() -> bool {
 /// rendered to or wrote (first-use order, the `<i>` of a target dump's file
 /// names) instead of what the title presents; frames with fewer targets show
 /// the title's own picture. `VICTORY_SHOW_TARGET=busiest`: the displayable
-/// target (8-bit, 10-bit or 16-bit float colour, at least 1280 wide) the
+/// target (8-bit, 10-bit or 16-bit float colour, 16:9, at least 1280 wide) the
 /// most draws wrote, which in a world frame is a G-buffer layer. A debugging
 /// view: it shows a buffer as it is (a G-buffer layer unlit, say), not a
 /// finished picture.
@@ -304,7 +304,10 @@ pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTe
             .filter(|(_, c)| {
                 // SAFETY: a live resource.
                 let d = unsafe { c.texture.GetDesc() };
-                d.Width >= 1280 && matches!(d.Format.0, 9..=14 | 23..=25 | 27..=32 | 87 | 90 | 91)
+                d.Width >= 1280
+                    // Screen-shaped (16:9): not a shadow map, which more draws write.
+                    && d.Width * 9 == u64::from(d.Height) * 16
+                    && matches!(d.Format.0, 9..=14 | 23..=25 | 27..=32 | 87 | 90 | 91)
             })
             .max_by_key(|(r, _)| hits.iter().find(|h| h.0 == *r).map_or(0, |h| h.1))
             .map(|(_, c)| c.clone()),
