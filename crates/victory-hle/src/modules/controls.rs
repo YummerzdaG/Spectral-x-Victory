@@ -1,7 +1,7 @@
 //! Keyboard and mouse played the way PC games are: keys to pad buttons and
 //! sticks, the mouse to the right stick, mouse buttons to the triggers.
 //!
-//! the title reads gamepads and keyboards only (it registers no
+//! The title reads gamepads and keyboards only (it registers no
 //! mouse), and turns its right stick into a turn rate. Mouse counts are a
 //! distance, so they become a rate when the title reads the pad: the counts
 //! since its last read over the time since then. The camera then turns the
@@ -233,8 +233,9 @@ impl Layout {
     }
 }
 
-/// On foot: the game's usual PC keys, each on the pad button that does the same
-/// on a console (the title V's console layout; VI's is unverified).
+/// On foot: the series' usual PC keys, each on the pad button that does the
+/// same on a console (the previous game's console layout; this title's is
+/// unverified).
 const ON_FOOT: &[(&str, &[&str])] = &[
     ("W", &["LeftUp"]),
     ("S", &["LeftDown"]),
