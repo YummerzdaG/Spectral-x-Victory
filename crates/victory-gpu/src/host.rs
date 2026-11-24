@@ -1939,6 +1939,19 @@ fn fill_clustered(fills: &mut [(usize, usize, usize)], scratch: &mut Vec<u8>) {
     }
 }
 
+/// Diagnostics: `VICTORY_TITLE_COPY_ASK=1` asks for a title destination's
+/// region before each copy and copies back through `WriteProcessMemory`
+/// (the old way), for A/B runs of one build.
+fn ask_first() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static ASK: OnceLock<bool> = OnceLock::new();
+        *ASK.get_or_init(|| std::env::var_os("VICTORY_TITLE_COPY_ASK").is_some())
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    false
+}
+
 /// Copies title memory at submission. The ranges were checked against their
 /// resources when recorded, but the title may since have unmapped pages of
 /// them (tiled memory, page mappings), which read as zeros here; a title
@@ -1963,7 +1976,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         2 => return,
         _ => {}
     }
-    if len == 0 {
+    if len == 0 || title_dst && ask_first() && !crate::texture::committed(dst, len) {
         return;
     }
     if title_dst {
@@ -2032,7 +2045,20 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// [`copy_mapped`]): 0.35 ms for each piece of the world's copy-back, 39 ms
 /// per frame.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    let write = |at: usize, n: usize| read(src.wrapping_add(at - dst as usize), at as *mut u8, n);
+    let write = |at: usize, n: usize| {
+        if ask_first() {
+            use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let from = src.wrapping_add(at - dst as usize);
+            let mut done = 0;
+            // SAFETY: the source is our mapped host copy; the kernel checks
+            // the destination.
+            return unsafe {
+                WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0
+            };
+        }
+        read(src.wrapping_add(at - dst as usize), at as *mut u8, n)
+    };
     if len == 0 || write(dst as usize, len) {
         return;
     }
