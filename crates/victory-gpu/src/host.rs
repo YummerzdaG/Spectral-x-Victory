@@ -590,16 +590,19 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
-        for list in runs {
-            list.run_deferred(&mut batch);
-            firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
-                lists.push(Some(prelude));
+        let back = {
+            let mut batch = Batch::default();
+            for list in runs {
+                list.run_deferred(&mut batch);
+                firsts.push(lists.len());
+                if let Some(prelude) = list.prelude() {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
             }
-            lists.push(list.list.cast().ok());
-        }
-        batch.flush();
+            batch.flush();
+            batch.copy_back
+        };
         let prepared = std::time::Instant::now();
         // Slicing: each list (prelude + list) submitted on its own with fence sync.
         // This resets the Windows WDDM 2.0-second TDR watchdog between lists,
@@ -672,23 +675,8 @@ impl Host {
             ));
         }
         // What shaders wrote goes back before the bottom-of-pipe writes,
-        // which tell the title the GPU is done; each range once per
-        // submission, however many dispatches declared it (the world's
-        // passes declare the same big ranges dozens of times).
+        // which tell the title the GPU is done.
         let copying = std::time::Instant::now();
-        // One list's lock at a time: a submission may name a list twice.
-        let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && !back
-                        .iter()
-                        .any(|(s, a, l)| std::sync::Arc::ptr_eq(s, shadow) && (*a, *l) == (*address, *len))
-                {
-                    back.push((shadow.clone(), *address, *len));
-                }
-            }
-        }
         if !back.is_empty() {
             let mut title = vec![0; crate::watch::PAGE];
             for (shadow, address, len) in &back {
@@ -1370,9 +1358,7 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
-                    // The shaders start from the title's data.
-                    batch.flush();
-                    shadow.writing(*address, *len);
+                    batch.gpu_write(shadow, *address, *len);
                     continue;
                 }
                 Step::Texture(staging) => {
@@ -1405,6 +1391,10 @@ struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, Ranges)>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// Write ranges already declared in this submission (shadow identity, address, bytes).
+    write_ranges: std::collections::HashSet<(usize, usize, usize)>,
+    /// The same ranges, holding the shadows in first-declaration order for copy-back.
+    copy_back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
 }
 
 /// `[from, to)` ranges of title memory.
@@ -1445,6 +1435,21 @@ impl Batch {
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+    }
+
+    fn gpu_write(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        // Even a repeated declaration comes after the preceding refreshes.
+        self.flush();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.write_ranges.insert(key) {
+            shadow.writing(address, len);
+            self.copy_back.push((shadow.clone(), address, len));
+        }
     }
 
     /// Before a step that writes title memory: pending refreshes are done
