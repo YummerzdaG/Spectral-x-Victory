@@ -183,6 +183,12 @@ pub(crate) fn clamp_uav(
     // Transition shadow buffer to UAV for the clamp compute pass.
     list.transition_buffer(shadow, 0x8);
 
+    // Its own DRED markers, apart from the execution that follows: a device
+    // stalled in the clamp's dispatch names the clamp, not the title's work.
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| {
+        format!("indirect clamp of {records} records of kind {kind}, stride {stride}, at {gpu:#x}")
+    });
     let l = &list.list;
     let constants = [kind, stride, records, 0];
     // SAFETY: an open list; our root signature, pipeline and a live buffer
@@ -196,6 +202,8 @@ pub(crate) fn clamp_uav(
         l.Dispatch(records.div_ceil(64), 1, 1);
         l.ResourceBarrier(&[uav_barrier()]);
     }
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| "indirect clamp done".into());
     true
 }
 
