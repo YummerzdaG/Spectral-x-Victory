@@ -808,7 +808,7 @@ struct TwinUse {
 ///
 /// A 16-bit twin holds whole steps of 1/65535, and the depth written is
 /// the step times the float nearest 1/65535 (0x37800080). That is how
-/// the title's tiled lighting computes the depth of the
+/// The title's tiled lighting computes the depth of the
 /// rectangles it then draws with the test "equal", one class of materials
 /// a draw (all six of its vertex shaders multiply the class number by that
 /// constant), so the pass and the draw give the host the same float, and

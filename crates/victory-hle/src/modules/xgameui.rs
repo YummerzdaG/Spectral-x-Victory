@@ -49,7 +49,7 @@ extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESU
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
 }
 
-/// the title treats `E_ABORT` as cancelled and goes on; any
+/// The title treats `E_ABORT` as cancelled and goes on; any
 /// other failure as an error.
 extern "system" fn text_entry_async(
     _: This,

@@ -330,7 +330,7 @@ impl View {
 /// Views without a resource object have nothing that releases them, and a
 /// title copies descriptors as bytes, so nothing says when the last
 /// descriptor naming an entry is gone: such entries were kept for the run.
-/// the title writes some 14,000 constant buffer views a frame,
+/// The title writes some 14,000 constant buffer views a frame,
 /// each at the address its constants have that frame: 2,450,139 entries
 /// after four minutes of play, 1,047 MB with the index, and 11,000 more
 /// every second (run 65). So the two kinds that carry an address are not
@@ -1157,7 +1157,7 @@ mod tests {
         assert_ne!(old, new, "a new generation");
     }
 
-    /// the title places its shader-visible heap in its own memory
+    /// The title places its shader-visible heap in its own memory
     /// and checks that the heap starts there.
     #[test]
     fn placed_heaps_start_at_the_title_memory() {

@@ -256,7 +256,7 @@ extern "system" fn mount_result(
 
 /// Titles enumerate content packages (kind 1); there are none.
 // shortcut: the game kind (0) also lists nothing, not this installation;
-// the title enumerates only content (kind 1, title+0x2937bf0).
+// The title enumerates only content (kind 1, title+0x2937bf0).
 extern "system" fn enumerate(
     _: This,
     kind: u32,
