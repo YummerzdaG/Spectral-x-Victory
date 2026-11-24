@@ -56,6 +56,9 @@ pub(crate) struct Host {
     messages: Option<ID3D12InfoQueue>,
     next_rtv: AtomicU32,
     presenter: Mutex<Option<Presenter>>,
+    /// A zeroed 64 KiB buffer bound where a root CBV/SRV is unset or null
+    /// (#583), so a bound root signature never leaves one undefined.
+    null_root: OnceLock<Option<(ID3D12Resource, u64)>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -303,6 +306,7 @@ fn create() -> windows::core::Result<Host> {
             messages,
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
+            null_root: OnceLock::new(),
         })
     }
 }
@@ -2490,6 +2494,23 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    /// The GPU address of the zeroed buffer for unset or null root CBVs and
+    /// SRVs (64 KiB, 256-byte aligned) (#583).
+    pub(crate) fn null_root_view(&self) -> Option<u64> {
+        self.null_root
+            .get_or_init(|| {
+                let (buffer, data) = self.shared_buffer(1 << 16)?;
+                name(&buffer, || "null root view".into());
+                // SAFETY: `shared_buffer(1 << 16)` maps 64 KiB.
+                unsafe {
+                    data.write_bytes(0, 1 << 16);
+                    Some((buffer.clone(), buffer.GetGPUVirtualAddress()))
+                }
+            })
+            .as_ref()
+            .map(|(_, gpu)| *gpu)
+    }
+
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
