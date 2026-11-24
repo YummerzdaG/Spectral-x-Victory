@@ -683,6 +683,7 @@ impl Host {
                 }
                 lists.push(list.list.cast().ok());
             }
+            batch.fill_now();
             batch.flush();
             batch.copy_back
         };
@@ -1540,8 +1541,10 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    len
+                    // Read with its neighbours before the next step that
+                    // writes title memory (`Batch::fill_now`).
+                    batch.fills.push((dst, src, len));
+                    continue;
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -1555,6 +1558,8 @@ impl HostList {
                 Step::Run(work) | Step::Host(work) => {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                    } else {
+                        batch.fill_now();
                     }
                     work();
                     #[cfg(feature = "diagnostics")]
@@ -1602,6 +1607,14 @@ struct Batch {
     write_ranges: std::collections::HashSet<(usize, usize, usize)>,
     /// The same ranges, holding the shadows in first-declaration order for copy-back.
     copy_back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Fills (destination, title source, bytes) not done yet: constant data
+    /// the world's draws copy by the thousand, a few KB each, mostly from
+    /// one ring. Read one kernel call per cluster of sources instead of one
+    /// per fill (each call costs about 10 us), before the next step that
+    /// writes title memory.
+    fills: Vec<(usize, usize, usize)>,
+    /// Room for a cluster of fill sources.
+    fill_scratch: Vec<u8>,
 }
 
 /// `[from, to)` ranges of title memory.
@@ -1662,8 +1675,22 @@ impl Batch {
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
+        self.fill_now();
         self.flush();
         self.textures.clear();
+    }
+
+    /// Does the pending fills.
+    fn fill_now(&mut self) {
+        if self.fills.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let bytes: usize = self.fills.iter().map(|f| f.2).sum();
+        fill_clustered(&mut self.fills, &mut self.fill_scratch);
+        self.fills.clear();
+        PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     fn flush(&mut self) {
@@ -1677,6 +1704,75 @@ impl Batch {
                 crate::copystat::range(from, to - from, us, 0);
                 PREPARING[0].fetch_add(us, Ordering::Relaxed);
                 PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Sources further apart than this start a new cluster (reading the gap
+/// costs about what a kernel call does).
+const FILL_GAP: usize = 64 << 10;
+/// The most one cluster spans.
+const FILL_SPAN: usize = 4 << 20;
+
+/// Does `fills` (destination, title source, bytes; destinations are host
+/// memory), as [`copy_mapped`] does each: sorted by source, sources close
+/// together are read in one kernel call into `scratch` and handed out from
+/// there. A cluster that is not all readable is copied fill by fill, so an
+/// unmapped page still reads as zeros in just the fills it lies in.
+fn fill_clustered(fills: &mut [(usize, usize, usize)], scratch: &mut Vec<u8>) {
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 {
+        for &(dst, src, len) in fills.iter() {
+            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        }
+        return;
+    }
+    fills.sort_unstable_by_key(|f| f.1);
+    let mut first = 0;
+    while first < fills.len() {
+        let lo = fills[first].1;
+        let mut hi = lo + fills[first].2;
+        let mut end = first + 1;
+        while end < fills.len() {
+            let (_, src, len) = fills[end];
+            if src > hi + FILL_GAP || (src + len).max(hi) - lo > FILL_SPAN {
+                break;
+            }
+            hi = hi.max(src + len);
+            end += 1;
+        }
+        let cluster = &fills[first..end];
+        first = end;
+        if cluster.len() == 1 {
+            let (dst, src, len) = cluster[0];
+            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            continue;
+        }
+        scratch.clear();
+        scratch.reserve(hi - lo);
+        #[cfg(feature = "diagnostics")]
+        let moved = std::time::Instant::now();
+        let whole = read(lo as *const u8, scratch.as_mut_ptr(), hi - lo);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::MoveUs,
+            moved.elapsed().as_micros() as u64,
+        );
+        for &(dst, src, len) in cluster {
+            if whole {
+                // SAFETY: the kernel wrote `hi - lo` bytes of the scratch's
+                // capacity; `[src, src + len)` lies in `[lo, hi)`; the
+                // destination is host memory of `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        scratch.as_ptr().add(src - lo),
+                        dst as *mut u8,
+                        len,
+                    );
+                }
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         }
     }
@@ -2850,6 +2946,114 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod fills {
+    use super::fill_clustered;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    const PAGE: usize = 64 << 10;
+
+    /// Four reserved pages, all committed but page `hole` (if any), filled
+    /// with a pattern; the fills read from it.
+    struct Source(*mut u8);
+
+    impl Source {
+        fn new(hole: Option<usize>) -> Source {
+            // SAFETY: plain reservations and commits of our own pages.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE)
+                    .cast::<u8>();
+                assert!(!base.is_null());
+                for page in (0..4).filter(|&p| Some(p) != hole) {
+                    let at = base.add(page * PAGE);
+                    assert!(!VirtualAlloc(at.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+                    for i in 0..PAGE {
+                        *at.add(i) = (page * 7 + i * 13) as u8;
+                    }
+                }
+                Source(base)
+            }
+        }
+
+        fn byte(&self, offset: usize, hole: Option<usize>) -> u8 {
+            let page = offset / PAGE;
+            if Some(page) == hole {
+                0
+            } else {
+                (page * 7 + (offset % PAGE) * 13) as u8
+            }
+        }
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            // SAFETY: reserved in `new`.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Fills of (source offset, bytes), in this order, each to its own
+    /// destination: every destination holds its source, zeros where a
+    /// source page is not committed.
+    fn check(hole: Option<usize>, fills: &[(usize, usize)]) {
+        let source = Source::new(hole);
+        let mut dsts: Vec<Vec<u8>> = fills.iter().map(|&(_, len)| vec![0xAA; len]).collect();
+        let mut list: Vec<(usize, usize, usize)> = fills
+            .iter()
+            .zip(dsts.iter_mut())
+            .map(|(&(offset, len), dst)| {
+                (dst.as_mut_ptr() as usize, source.0 as usize + offset, len)
+            })
+            .collect();
+        let mut scratch = Vec::new();
+        fill_clustered(&mut list, &mut scratch);
+        for (&(offset, len), dst) in fills.iter().zip(&dsts) {
+            let want: Vec<u8> = (offset..offset + len)
+                .map(|o| source.byte(o, hole))
+                .collect();
+            assert!(dst == &want, "fill at {offset:#x}+{len:#x}");
+        }
+    }
+
+    #[test]
+    fn clustered_fills_copy_what_each_fill_would() {
+        // Unordered, overlapping, touching, a lone one and a far one.
+        check(
+            None,
+            &[
+                (0x300, 0x100),
+                (0x100, 0x200),
+                (0x200, 0x80),
+                (0x400, 0x40),
+                (3 * PAGE + 5, 700),
+                (0x10, 1),
+            ],
+        );
+        // One cluster crossing pages.
+        check(
+            None,
+            &[(PAGE - 100, 300), (PAGE + 400, 64), (2 * PAGE - 8, 16)],
+        );
+    }
+
+    #[test]
+    fn a_cluster_over_an_unmapped_page_reads_zeros_only_there() {
+        // Page 1 is not committed: the cluster read fails and each fill is
+        // copied on its own.
+        check(
+            Some(1),
+            &[
+                (PAGE - 64, 32),
+                (PAGE + 64, 32),
+                (2 * PAGE + 8, 32),
+                (PAGE - 16, 32),
+            ],
+        );
     }
 }
 
