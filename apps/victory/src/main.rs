@@ -109,9 +109,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory); else
+        /// VICTORY_CONSOLE / [graphics].console, else Series X.
+        #[arg(long, value_enum)]
+        console: Option<Console>,
         /// Override the frame-rate limit in FPS (0 = uncapped; overrides
         /// VICTORY_FPS_LIMIT and [graphics].fps_limit).
         #[arg(long)]
@@ -224,6 +225,23 @@ fn show_config() -> Result<()> {
         }
     );
     println!("tearing     : {}", cfg.graphics.allow_tearing);
+    let g = &cfg.graphics;
+    println!("console     : {:?}", g.console.unwrap_or(victory_core::ConsoleModel::SeriesX));
+    println!("display     : {:?}", g.display_mode);
+    match g.output {
+        Some((w, h)) => println!("output      : {w}x{h}"),
+        None => println!("output      : 3840x2160 (console)"),
+    }
+    match g.render_scale {
+        Some(s) => println!("render scale: {:.0}%", s * 100.0),
+        None => println!("render scale: (title's choice)"),
+    }
+    println!("upscaler    : {:?}", g.upscaler);
+    println!("vsync       : {}", g.vsync);
+    println!("hdr         : {:?}", g.hdr);
+    if let Some(dll) = &g.dlss_dll {
+        println!("dlss dll    : {}", dll.display());
+    }
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }

@@ -26,3 +26,34 @@ test_titles = []
 # Allow DXGI flip-model tearing when supported (default: true).
 # env: VICTORY_ALLOW_TEARING
 # allow_tearing = true
+#
+# The console model the title sees (device type, memory): series-x or
+# series-s. --console wins.   env: VICTORY_CONSOLE
+# console = "series-x"
+#
+# windowed (framed, fitted to the screen), borderless or fullscreen (both a
+# frameless window covering the monitor).   env: VICTORY_DISPLAY_MODE
+# display_mode = "windowed"
+#
+# The display mode the title is told about: WIDTHxHEIGHT or auto (the
+# console's 3840x2160).   env: VICTORY_OUTPUT
+# output = "auto"
+#
+# The share of the output the title renders at, answered when it asks its
+# upscaler for a render size: 0.25 to 1.0 or auto.   env: VICTORY_RENDER_SCALE
+# render_scale = "auto"
+#
+# Who upscales: game (the title's FidelityFX), native (render at the output
+# size), dlss (not built yet).   env: VICTORY_UPSCALER
+# upscaler = "game"
+#
+# Wait for vertical blank on present.   env: VICTORY_VSYNC
+# vsync = false
+#
+# off or auto (HDR when the host display is in HDR mode; not built yet).
+# env: VICTORY_HDR
+# hdr = "off"
+#
+# NVIDIA's DLSS runtime, supplied by you (never shipped with Victory).
+# env: VICTORY_DLSS_DLL
+# dlss_dll = 'C:\path\to\nvngx_dlss.dll'

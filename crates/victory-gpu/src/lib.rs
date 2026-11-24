@@ -44,6 +44,7 @@ pub mod queue;
 mod rectangles;
 pub mod resource;
 pub mod root;
+pub mod settings;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]

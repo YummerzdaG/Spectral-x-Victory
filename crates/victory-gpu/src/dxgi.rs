@@ -251,11 +251,12 @@ fn build_modes(format: u32, host_hz: Option<u32>) -> Vec<Mode> {
         rates.push(hz);
         rates.sort_unstable();
     }
+    let (width, height) = crate::settings::output();
     rates
         .into_iter()
         .map(|hz| Mode {
-            width: 3840,
-            height: 2160,
+            width,
+            height,
             refresh: [hz, 1],
             format,
             scanlines: 1, // progressive
