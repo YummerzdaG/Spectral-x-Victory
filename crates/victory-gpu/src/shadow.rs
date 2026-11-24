@@ -24,6 +24,9 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+mod card;
+pub(crate) use card::*;
+
 #[cfg(test)]
 mod submission_tests;
 
@@ -48,6 +51,10 @@ pub(crate) struct Shadow {
     /// The copy's bytes before the submission ran, by title page, covering
     /// the ranges its shaders write: what the GPU wrote differs.
     before: Mutex<Before>,
+    /// With [`cards`], for a big title buffer: `buffer` is in the card's
+    /// own memory, and this is the rest of the copy (`data` maps its CPU
+    /// side).
+    card: Option<Card>,
 }
 
 /// A copy's bytes before a submission ran.
@@ -138,6 +145,7 @@ impl Shadow {
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             before: Mutex::default(),
+            card: None,
         }
     }
 
@@ -173,6 +181,11 @@ impl Shadow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((address, address + len));
+        // In the card's memory: no snapshot. What shaders wrote is found on
+        // the card (`Host::card_back`).
+        if self.card.is_some() {
+            return;
+        }
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
         // In-page offsets `[a, b)` of `page`, from the copy.
@@ -235,7 +248,9 @@ impl Shadow {
         let mut written = 0;
         let (from, to) = self.inside(address, len);
         let start = self.start as usize;
-        if from < to {
+        // In the card's memory the merge was done (`Host::card_back`): only
+        // the range's end is noted below.
+        if from < to && self.card.is_none() {
             // By title page: the copy compared with its bytes before the
             // submission, title memory read only where the GPU wrote.
             let mut synced = Vec::new();
@@ -268,21 +283,7 @@ impl Shadow {
                 }
                 at += n;
             }
-            // Pages made equal to title memory are current in the copy, so
-            // our own write is not taken for the title's; others keep what
-            // they had (a title write there shows at the next refresh).
-            let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
-            if first < last
-                && !synced.is_empty()
-                && self.watched.load(Ordering::Relaxed) != NOT_WATCHED
-                && let Some((now, _)) = crate::watch::writes(first * PAGE, last * PAGE, true)
-            {
-                let base = start / PAGE;
-                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                for page in synced.into_iter().filter(|p| (first..last).contains(p)) {
-                    copied[page - base] = now;
-                }
-            }
+            self.note_synced(from, to, synced);
         }
         // Every submitted step that declared the range is done with it (one
         // submission runs at a time), and the snapshot with the last range.
@@ -293,6 +294,31 @@ impl Shadow {
             give_back(taken.pages.into_values().map(|s| s.bytes));
         }
         written
+    }
+
+    /// Title pages `synced` of offsets `[from, to)` were made equal to title
+    /// memory in the copy: they are current in it, so our own write is not
+    /// taken for the title's; others keep what they had (a title write there
+    /// shows at the next refresh).
+    pub(crate) fn note_synced(&self, from: usize, to: usize, synced: Vec<usize>) {
+        let start = self.start as usize;
+        let (first, last) = ((start + from).div_ceil(PAGE), (start + to) / PAGE);
+        if first < last
+            && !synced.is_empty()
+            && self.watched.load(Ordering::Relaxed) != NOT_WATCHED
+            && let Some((now, _)) = crate::watch::writes(first * PAGE, last * PAGE, true)
+        {
+            let base = start / PAGE;
+            let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for page in synced.into_iter().filter(|p| (first..last).contains(p)) {
+                copied[page - base] = now;
+            }
+        }
+    }
+
+    /// The title page that holds offset `at` of the copy.
+    pub(crate) fn page_of(&self, at: usize) -> usize {
+        (self.start as usize + at) / PAGE
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -420,6 +446,8 @@ impl Shadow {
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
+        // The card's side takes them before the next submission.
+        self.card_changed(from - start, to - start);
         to - from
     }
 }
@@ -504,8 +532,23 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
         let len = entry.end - key.0;
         // Rounded up so that views ending in the buffer's last 256 bytes fit.
         // Shaders write some buffers (unordered access), so not upload memory.
-        let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(1 << 16))?;
+        let size = len.next_multiple_of(1 << 16);
+        let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        // A big one, with `cards`: shaders get a buffer in the card's own
+        // memory, and the one just made is the CPU's side.
+        let (buffer, card) = match card_for(size) {
+            Some(on_card) => {
+                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    "a buffer's host copy is in the card's memory"
+                );
+                (on_card, Some(Card::new(buffer, size)))
+            }
+            None => (buffer, None),
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         if len >= 16 << 20 {
@@ -521,7 +564,13 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
                 "buffer copied to the host"
             );
         }
-        entry.shadow = Some(Arc::new(Shadow::new(buffer, data, gpu, key.0, len)));
+        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+        shadow.card = card;
+        let shadow = Arc::new(shadow);
+        if shadow.card.is_some() {
+            card::carded(&shadow);
+        }
+        entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
 }

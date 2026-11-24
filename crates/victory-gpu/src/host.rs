@@ -342,6 +342,8 @@ fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     }
 }
 
+mod card;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,19 +760,38 @@ impl Host {
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
         let mut woken = crate::fence::Woken::default();
+        // With copies in the card's memory, the preludes wait until what
+        // changed on the copies' CPU side has gone up (`card::card_before`
+        // reads the states the copies are in before the preludes move them).
+        let carding = crate::shadow::cards() || cfg!(test);
         let back = {
             let mut batch = Batch::default();
             for list in runs {
                 list.run_deferred(&mut batch, &mut woken);
+                if !carding {
+                    firsts.push(lists.len());
+                    if let Some(prelude) = list.prelude() {
+                        lists.push(Some(prelude));
+                    }
+                    lists.push(list.list.cast().ok());
+                }
+            }
+            batch.flush();
+            batch.copy_back
+        };
+        let card = carding.then(|| self.card_before(&back)).flatten();
+        if carding {
+            for list in runs {
                 firsts.push(lists.len());
                 if let Some(prelude) = list.prelude() {
                     lists.push(Some(prelude));
                 }
                 lists.push(list.list.cast().ok());
             }
-            batch.flush();
-            batch.copy_back
-        };
+        }
+        // Their compare runs right after the last list, in the states it
+        // leaves them in.
+        let check = card.as_ref().and_then(|plan| self.card_check(plan));
         let prepared = std::time::Instant::now();
         // Slicing: each list (prelude + list) submitted on its own with fence sync.
         // This resets the Windows WDDM 2.0-second TDR watchdog between lists,
@@ -780,12 +801,32 @@ impl Host {
             .zip(firsts.iter().skip(1).chain([&lists.len()]))
             .map(|(&a, &b)| &lists[a..b])
             .collect();
+        let last = groups.len().saturating_sub(1);
+        if groups.is_empty() && card.is_some() {
+            // Only our own work: run it and wait for it (its lists are reused
+            // by the next submission).
+            *submitted += 1;
+            // SAFETY: a closed list of ours; the fence and event are ours.
+            unsafe {
+                if let Some(check) = &check {
+                    self.queue.ExecuteCommandLists(&[Some(check.clone())]);
+                }
+                if self.queue.Signal(&self.fence, *submitted).and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event)).is_ok() {
+                    WaitForSingleObject(self.event, INFINITE);
+                }
+            }
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let list_started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                if i == last
+                    && let Some(check) = &check
+                {
+                    self.queue.ExecuteCommandLists(&[Some(check.clone())]);
+                }
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
@@ -845,6 +886,10 @@ impl Host {
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done.
         let copying = std::time::Instant::now();
+        if let Some(plan) = &card {
+            let written = self.card_back(plan, &mut submitted, &mut woken);
+            COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        }
         if !back.is_empty() {
             let mut title = vec![0; crate::watch::PAGE];
             for (shadow, address, len) in &back {
@@ -2227,6 +2272,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         self.frames += 1;
+        card::count_frame();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -2267,6 +2313,9 @@ impl Meter {
                  {indirect:.0} indirect",
                 making = crate::pipeline::making()
             );
+            if crate::shadow::cards() {
+                card::log_card_line();
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
