@@ -7899,6 +7899,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
+            per_lane_only: false,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -7977,6 +7978,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
+            per_lane_only: false,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -8061,6 +8063,7 @@ mod tests {
             let io = io::raise(&p, &native).unwrap();
             let st = structure::structure(&p).unwrap();
             lower(&Parts {
+                per_lane_only: false,
                 console_cf: false,
                 target: super::super::Target::ANY,
                 native: &native,
@@ -8159,6 +8162,7 @@ mod tests {
         let io = io::raise(&p, &native).unwrap();
         let st = structure::structure(&p).unwrap();
         let lowered = lower(&Parts {
+            per_lane_only: false,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,

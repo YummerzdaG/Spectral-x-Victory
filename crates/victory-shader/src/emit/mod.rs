@@ -1147,6 +1147,7 @@ mod tests {
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
         let l = super::lower::lower(&super::lower::Parts {
+            per_lane_only: false,
             console_cf: false,
             target: super::Target::ANY,
             native: &native,
