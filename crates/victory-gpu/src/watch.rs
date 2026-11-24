@@ -10,7 +10,11 @@
 //! copy leaves each 64 KiB block it took read-only, and our vectored handler
 //! takes the first write to it: it notes the block as written and gives the
 //! write access back. The runtime tells us when it maps or unmaps views
-//! ([`title_memory_remapped`]), which resets their protection.
+//! ([`title_memory_remapped`]), which resets their protection. Blocks found
+//! unmapped are not asked about again until it maps them: view memory
+//! comes from placeholders, which only the runtime's mapping fills.
+//! shortcut: so memory committed otherwise into such a block (a range
+//! reaching from a view into a plain reservation) is not seen.
 //!
 //! shortcut: writes into physical pages through another view (xmem's
 //! `write_physical`, DirectStorage's page destinations) are not seen at
@@ -54,11 +58,34 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
+    // Guarded blocks all still clean: nothing was written there, and the
+    // answer is the journal's. Asking the kernel would fail (views are not
+    // write-watched) and `guard`'s query walks the view's pages; for a big
+    // clean view both cost more than the copy they decide. Blocks are
+    // pages, so `first..last` are the blocks. `JOURNAL` is taken before
+    // `GUARDS` here as in `guard`; nothing takes them the other way round.
+    // Blocks known unmapped (`Guards::absent`) are not reported either.
+    if guarded && first < last && {
+        let g = guards();
+        g.clean.range(first..last).count() == last - first
+            || (first..last).all(|b| g.clean.contains(&b) || g.absent.contains(&b))
+    } {
+        j.asked += 1;
+        return Some((
+            j.asked,
+            j.written
+                .range(first..last)
+                .map(|(&p, &w)| (p, w))
+                .collect(),
+        ));
+    }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    #[cfg(test)]
+    tests::KERNEL_ASKED.with(|n| n.set(n.get() + 1));
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
         GetWriteWatch(
@@ -87,9 +114,15 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    let Journal { found, written, .. } = j;
+    // Several 4 KiB dirty addresses can refer to the same 64 KiB page.
+    // Repeated entries outside a run are harmless even if the kernel's
+    // list is not sorted.
+    let mut previous = None;
+    for page in found[..count].iter().map(|&at| at / PAGE).chain(guarded) {
+        if previous.replace(page) != Some(page) {
+            written.insert(page, now);
+        }
     }
     Some((
         now,
@@ -102,17 +135,32 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+// `writes` reads blocks as pages.
+const _: () = assert!(BLOCK == PAGE);
 
 struct Guards {
     /// Blocks we made read-only.
     protected: BTreeSet<usize>,
     /// Of those, the ones not written since a copy took them.
     clean: BTreeSet<usize>,
+    /// Blocks found unmapped (not committed) when a copy took them: the
+    /// copy holds their zeros until the runtime maps them
+    /// ([`title_memory_remapped`]). Without this, every asking found them
+    /// "written" again (they cannot be made read-only) and the copy read
+    /// them page by page through the kernel's failing reads, hundreds of
+    /// MB per world frame.
+    absent: BTreeSet<usize>,
+    /// Blocks found to be in a view when an asking began there, until the
+    /// runtime remaps them. Asking the system each time (`VirtualQuery`)
+    /// cost 100-230 ms per world frame, more than the rest of the guard.
+    views: BTreeSet<usize>,
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
     clean: BTreeSet::new(),
+    absent: BTreeSet::new(),
+    views: BTreeSet::new(),
 });
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -123,21 +171,20 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(start as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 || info.Type != MEM_MAPPED {
-        return None;
-    }
     install();
     let mut g = guards();
+    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    // Asked under the lock: a remap in between would leave a stale view.
+    if !g.views.contains(&first) {
+        if !view(start) {
+            return None;
+        }
+        g.views.insert(first);
+    }
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
-    let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     for block in first..=last {
-        let open = block < last && !g.clean.contains(&block);
+        let open = block < last && !g.clean.contains(&block) && !g.absent.contains(&block);
         if open {
             written.extend(block * BLOCK / PAGE..(block + 1) * BLOCK / PAGE);
             if g.protected.contains(&block) {
@@ -156,7 +203,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 }
 
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
-/// block by block if they span views, leaving out any that fail (unmapped).
+/// block by block if they span views, leaving out any that fail, and
+/// noting those not committed (unmapped) absent.
 fn protect(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
@@ -182,8 +230,32 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     for block in from..to {
         if set(block, block + 1) {
             note(g, block, block + 1);
+        } else if unmapped(block * BLOCK) {
+            g.absent.insert(block);
         }
     }
+}
+
+/// Whether `at` is in a view (of a section).
+fn view(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    #[cfg(test)]
+    tests::QUERIED.with(|n| n.set(n.get() + 1));
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0 && info.Type == MEM_MAPPED
+}
+
+/// Whether nothing is committed at `at` (a placeholder between views).
+fn unmapped(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0 && info.State != MEM_COMMIT
 }
 
 /// Gives write access back to the guarded blocks of `[start, end)` and
@@ -214,14 +286,20 @@ pub fn writing(at: usize, len: usize) {
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
-/// shows is new and read-write, so it is no longer guarded.
+/// shows is new and read-write, so it is no longer guarded (nor known
+/// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     let mut g = guards();
-    let blocks: Vec<usize> = g
-        .protected
-        .range(at / BLOCK..(at + len).div_ceil(BLOCK))
-        .copied()
-        .collect();
+    let range = at / BLOCK..(at + len).div_ceil(BLOCK);
+    let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
+    for block in absent {
+        g.absent.remove(&block);
+    }
+    let views: Vec<usize> = g.views.range(range.clone()).copied().collect();
+    for block in views {
+        g.views.remove(&block);
+    }
+    let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
         g.clean.remove(&block);
@@ -292,6 +370,189 @@ mod tests {
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+    thread_local! {
+        /// The view queries `guard` made on this thread (each test runs on
+        /// its own).
+        pub(super) static QUERIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn queried() -> usize {
+        QUERIED.with(|n| n.get())
+    }
+
+    /// A view is asked about once per block an asking starts in, again
+    /// only after the runtime remapped it; other memory every time.
+    #[test]
+    fn views_are_queried_once_until_remapped() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            UnmapViewOfFile,
+        };
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let at = queried();
+        assert!(guard(view, view + 2 * BLOCK).is_some());
+        assert!(guard(view + 8, view + BLOCK).is_some());
+        assert_eq!(queried(), at + 1);
+        // Another start block is asked about once.
+        assert!(guard(view + BLOCK, view + 2 * BLOCK).is_some());
+        assert!(guard(view + BLOCK, view + 2 * BLOCK).is_some());
+        assert_eq!(queried(), at + 2);
+        // The runtime remapped the first block: asked again.
+        title_memory_remapped(view, BLOCK);
+        assert!(guard(view, view + 2 * BLOCK).is_some());
+        assert_eq!(queried(), at + 3);
+        // Private memory is not a view, however often asked.
+        let plain = vec![0u8; 2 * BLOCK];
+        let p = plain.as_ptr() as usize;
+        assert!(guard(p, p + 16).is_none());
+        assert!(guard(p, p + 16).is_none());
+        assert_eq!(queried(), at + 5);
+        // SAFETY: our view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: view as *mut _,
+            })
+        };
+        title_memory_remapped(view, 2 * BLOCK);
+    }
+
+
+    thread_local! {
+        /// The kernel askings `writes` made on this thread (each test runs
+        /// on its own).
+        pub(super) static KERNEL_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn kernel_asked() -> usize {
+        KERNEL_ASKED.with(|n| n.get())
+    }
+
+    /// A pagefile section of `blocks` blocks, mapped read-write.
+    fn view(blocks: usize) -> usize {
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
+        // SAFETY: a fresh section; the view is ours.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (blocks * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, blocks * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        view
+    }
+
+    /// Unmaps a view from [`view`], first forgetting its pages' journal
+    /// entries: the next allocation there is not written.
+    fn unmap(view: usize, blocks: usize) {
+        use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+        let pages = view / PAGE..(view + blocks * BLOCK) / PAGE;
+        JOURNAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .written
+            .retain(|p, _| !pages.contains(p));
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        title_memory_remapped(view, blocks * BLOCK);
+    }
+
+    /// A clean guarded view is answered from the journal, without the
+    /// kernel; a write to it (by the title, or announced) is still seen.
+    #[test]
+    fn clean_guarded_views_are_answered_from_the_journal() {
+        let v = view(4);
+        let (start, end) = (v, v + 4 * BLOCK);
+        let first = v / PAGE;
+        let asked = kernel_asked();
+        // The first asking guards every block: all are written as far as
+        // anyone knows.
+        let (taken, all) = writes(start, end, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 1);
+        assert_eq!(all, (first..first + 4).map(|p| (p, taken)).collect::<Vec<_>>());
+        // Clean since: the kernel is not asked, the journal answers as before.
+        for _ in 0..3 {
+            let (now, same) = writes(start, end, true).expect("a view");
+            assert!(now > taken);
+            assert_eq!(same, all);
+        }
+        let (_, part) = writes(v + BLOCK + 10, v + 2 * BLOCK - 10, true).expect("a view");
+        assert_eq!(part, [(first + 1, taken)]);
+        assert_eq!(kernel_asked(), asked + 1);
+
+        // The title writes block 2: the handler opens it; the kernel is asked.
+        // SAFETY: our view, guarded read-only; the handler gives write access.
+        unsafe { ((v + 2 * BLOCK + 8) as *mut u8).write(7) };
+        let (written, after) = writes(start, end, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 2);
+        assert_eq!(after[2], (first + 2, written));
+        assert_eq!(after.iter().filter(|&&(_, w)| w == written).count(), 1);
+        // SAFETY: as above, readable.
+        assert_eq!(unsafe { ((v + 2 * BLOCK + 8) as *const u8).read() }, 7);
+        // Guarded again, and clean.
+        let (_, again) = writes(start, end, true).expect("a view");
+        assert_eq!(again, after);
+        assert_eq!(kernel_asked(), asked + 2);
+
+        // Our own write through the kernel, announced.
+        writing(v + 3 * BLOCK, 1);
+        let (announced, after) = writes(start, end, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 3);
+        assert_eq!(after[3], (first + 3, announced));
+
+        // The runtime remapped block 0.
+        title_memory_remapped(v, BLOCK);
+        let (remapped, after) = writes(start, end, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 4);
+        assert_eq!(after[0], (first, remapped));
+        let (_, settled) = writes(start, end, true).expect("a view");
+        assert_eq!(settled, after);
+        assert_eq!(kernel_asked(), asked + 4);
+
+        // An empty range is not answered from the guards.
+        let _ = writes(v, v, true);
+        assert_eq!(kernel_asked(), asked + 5);
+        unmap(v, 4);
+    }
+
+    /// A range only partly guarded and clean asks the kernel.
+    #[test]
+    fn partly_clean_ranges_ask_the_kernel() {
+        let v = view(2);
+        let asked = kernel_asked();
+        // Only block 0 is guarded.
+        let _ = writes(v, v + BLOCK, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 1);
+        let (now, both) = writes(v, v + 2 * BLOCK, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 2);
+        assert_eq!(both.last(), Some(&(v / PAGE + 1, now)));
+        // Both guarded and clean now.
+        let _ = writes(v, v + 2 * BLOCK, true).expect("a view");
+        assert_eq!(kernel_asked(), asked + 2);
+        // Not guarded askers (texture hashes) never take the journal's word.
+        assert!(writes(v, v + 2 * BLOCK, false).is_none());
+        assert_eq!(kernel_asked(), asked + 3);
+        unmap(v, 2);
+    }
+
     #[test]
     fn written_pages_are_reported_to_every_asker() {
         // SAFETY: a fresh write-watched allocation, freed at the end.
@@ -307,8 +568,12 @@ mod tests {
         let (start, end) = (p, p + 4 * PAGE);
         let (_, before) = writes(start, end, false).expect("watched");
         assert!(before.is_empty());
+        // Two kernel pages fall within the same title page.
         // SAFETY: committed pages of ours.
-        unsafe { ((p + PAGE + 8) as *mut u8).write(1) };
+        unsafe {
+            ((p + PAGE + 8) as *mut u8).write(1);
+            ((p + PAGE + KERNEL_PAGE + 8) as *mut u8).write(2);
+        }
         let (now, after) = writes(start, end, false).expect("watched");
         assert_eq!(after, [(p / PAGE + 1, now)]);
         // Another asker after the kernel's bit was cleared still sees it.
@@ -360,14 +625,111 @@ mod tests {
             let into = unsafe { std::slice::from_raw_parts_mut((view + 100) as *mut u8, 13) };
             file.read(into).is_ok_and(|n| n == 13)
         };
-        assert!(!read(&mut file), "the kernel does not fault into our handler");
+        assert!(
+            !read(&mut file),
+            "the kernel does not fault into our handler"
+        );
         writing(view + 100, 13);
         assert!(read(&mut file));
         // SAFETY: the bytes just read.
-        assert_eq!(unsafe { std::slice::from_raw_parts((view + 100) as *const u8, 13) }, b"from the disk");
-        assert_eq!(guard(view, view + 2 * BLOCK), Some((view / PAGE..view / PAGE + 1).collect()));
+        let landed = unsafe { std::slice::from_raw_parts((view + 100) as *const u8, 13) };
+        assert_eq!(landed, b"from the disk");
+        assert_eq!(
+            guard(view, view + 2 * BLOCK),
+            Some((view / PAGE..view / PAGE + 1).collect())
+        );
         // SAFETY: our view.
-        unsafe { UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        unsafe {
+            UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                },
+            )
+        };
         title_memory_remapped(view, 2 * BLOCK);
+    }
+
+    /// Blocks of a placeholder between views are reported once, then not
+    /// again (they cannot be guarded) until the runtime maps them.
+    #[test]
+    fn unmapped_blocks_are_reported_once_until_mapped() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_PRESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER,
+            MEM_RESERVE_PLACEHOLDER, MapViewOfFile3, PAGE_NOACCESS, UnmapViewOfFile2,
+            VirtualAlloc2,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: a fresh placeholder of three blocks and a pagefile
+        // section of two; block 0 shows the section's first block, as the
+        // runtime maps physical pages.
+        let (p, section) = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                3 * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            (p, section)
+        };
+        let map = |block: usize| {
+            // SAFETY: splits the placeholder at the block and maps the
+            // section's block there.
+            let view = unsafe {
+                VirtualFree(
+                    (p + block * BLOCK) as *mut _,
+                    BLOCK,
+                    MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+                );
+                MapViewOfFile3(
+                    section,
+                    GetCurrentProcess(),
+                    (p + block * BLOCK) as *const _,
+                    (block * BLOCK) as u64,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(view.Value as usize, p + block * BLOCK);
+            view
+        };
+        let first = map(0);
+        let pages = |block: usize| (p + block * BLOCK) / PAGE..(p + (block + 1) * BLOCK) / PAGE;
+        let all: Vec<usize> = (0..3).flat_map(pages).collect();
+        assert_eq!(guard(p, p + 3 * BLOCK), Some(all));
+        assert_eq!(
+            guard(p, p + 3 * BLOCK),
+            Some(Vec::new()),
+            "nothing written since"
+        );
+        let second = map(1);
+        title_memory_remapped(p + BLOCK, BLOCK);
+        assert_eq!(guard(p, p + 3 * BLOCK), Some(pages(1).collect()));
+        assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()));
+        // SAFETY: our views and placeholder.
+        unsafe {
+            UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
+            UnmapViewOfFile2(GetCurrentProcess(), second, MEM_PRESERVE_PLACEHOLDER);
+            for block in 0..3 {
+                VirtualFree((p + block * BLOCK) as *mut _, 0, MEM_RELEASE);
+            }
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+        title_memory_remapped(p, 3 * BLOCK);
     }
 }

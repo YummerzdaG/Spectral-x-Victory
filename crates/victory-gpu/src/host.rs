@@ -657,16 +657,19 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
-        for list in runs {
-            list.run_deferred(&mut batch);
-            firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
-                lists.push(Some(prelude));
+        let back = {
+            let mut batch = Batch::default();
+            for list in runs {
+                list.run_deferred(&mut batch);
+                firsts.push(lists.len());
+                if let Some(prelude) = list.prelude() {
+                    lists.push(Some(prelude));
+                }
+                lists.push(list.list.cast().ok());
             }
-            lists.push(list.list.cast().ok());
-        }
-        batch.flush();
+            batch.flush();
+            batch.copy_back
+        };
         let prepared = std::time::Instant::now();
         // Slicing: each list (prelude + list) submitted on its own with fence sync.
         // This resets the Windows WDDM 2.0-second TDR watchdog between lists,
@@ -739,27 +742,14 @@ impl Host {
             ));
         }
         // What shaders wrote goes back before the bottom-of-pipe writes,
-        // which tell the title the GPU is done; each range once per
-        // submission, however many dispatches declared it (the world's
-        // passes declare the same big ranges dozens of times).
+        // which tell the title the GPU is done.
         let copying = std::time::Instant::now();
-        // One list's lock at a time: a submission may name a list twice.
-        let mut back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-        for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && !back
-                        .iter()
-                        .any(|(s, a, l)| std::sync::Arc::ptr_eq(s, shadow) && (*a, *l) == (*address, *len))
-                {
-                    back.push((shadow.clone(), *address, *len));
-                }
+        if !back.is_empty() {
+            let mut title = vec![0; crate::watch::PAGE];
+            for (shadow, address, len) in &back {
+                let written = shadow.copy_back(*address, *len, &mut title);
+                COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             }
-        }
-        for (shadow, address, len) in &back {
-            let (address, len) = (*address, *len);
-            let written = shadow.copy_back(address, len);
-            COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         for list in runs {
@@ -1502,9 +1492,7 @@ impl HostList {
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
-                    // The shaders start from the title's data.
-                    batch.flush();
-                    shadow.writing(*address, *len);
+                    batch.gpu_write(shadow, *address, *len);
                     continue;
                 }
                 Step::Texture(staging) => {
@@ -1520,9 +1508,12 @@ impl HostList {
     }
 }
 
-/// A submission's refreshes not done yet, merged per buffer copy into the
-/// range that covers them: done before a step that writes title memory or
-/// gives a range to shaders, and before the lists run.
+/// A submission's refreshes not done yet, per buffer copy, merged where
+/// they share or touch a 64 KiB page: done before a step that writes title
+/// memory or gives a range to shaders, and before the lists run. Ranges
+/// pages apart stay apart: one range covering a big buffer's low and high
+/// ends would have its untouched middle checked (and its stale pages
+/// copied) too.
 ///
 /// Also the textures brought up to date in the submission so far: most
 /// lists of a world submission sample the same textures, and a texture in
@@ -1530,21 +1521,47 @@ impl HostList {
 /// once, it is checked again only after a step that writes title memory.
 #[derive(Default)]
 struct Batch {
-    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Per copy, `[from, to)` ranges in the order they came.
+    refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, Ranges)>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// Write ranges already declared in this submission (shadow identity, address, bytes).
+    write_ranges: std::collections::HashSet<(usize, usize, usize)>,
+    /// The same ranges, holding the shadows in first-declaration order for copy-back.
+    copy_back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+}
+
+/// `[from, to)` ranges of title memory.
+type Ranges = Vec<(usize, usize)>;
+
+/// Sorts `[from, to)` ranges and merges those whose `page`-sized pages
+/// overlap or touch; empty ranges go.
+fn coalesce_ranges(ranges: &mut Ranges, page: usize) {
+    ranges.retain(|&(from, to)| from < to);
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(from, to) in ranges.iter() {
+        match merged.last_mut() {
+            Some((_, end)) if from / page <= end.div_ceil(page) => *end = (*end).max(to),
+            _ => merged.push((from, to)),
+        }
+    }
+    *ranges = merged;
 }
 
 impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
-        let end = address + len;
+        if len == 0 {
+            return;
+        }
+        let range = (address, address.saturating_add(len));
         match self
             .refreshes
             .iter_mut()
-            .find(|(s, ..)| std::sync::Arc::ptr_eq(s, shadow))
+            .find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow))
         {
-            Some((_, from, to)) => (*from, *to) = ((*from).min(address), (*to).max(end)),
-            None => self.refreshes.push((shadow.clone(), address, end)),
+            Some((_, ranges)) => ranges.push(range),
+            None => self.refreshes.push((shadow.clone(), vec![range])),
         }
     }
 
@@ -1552,6 +1569,21 @@ impl Batch {
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+    }
+
+    fn gpu_write(
+        &mut self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        // Even a repeated declaration comes after the preceding refreshes.
+        self.flush();
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.write_ranges.insert(key) {
+            shadow.writing(address, len);
+            self.copy_back.push((shadow.clone(), address, len));
+        }
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -1562,14 +1594,17 @@ impl Batch {
     }
 
     fn flush(&mut self) {
-        for (shadow, from, to) in self.refreshes.drain(..) {
-            let started = std::time::Instant::now();
-            let copied = shadow.update(from, to - from);
-            let us = started.elapsed().as_micros() as u64;
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::range(from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        for (shadow, mut ranges) in self.refreshes.drain(..) {
+            coalesce_ranges(&mut ranges, crate::watch::PAGE);
+            for (from, to) in ranges {
+                let started = std::time::Instant::now();
+                let copied = shadow.update(from, to - from);
+                let us = started.elapsed().as_micros() as u64;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::range(from, to - from, us, 0);
+                PREPARING[0].fetch_add(us, Ordering::Relaxed);
+                PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1908,6 +1943,8 @@ struct Presenter {
     hwnd: HWND,
     meter: Meter,
     compositor: Option<Compositor>,
+    #[cfg(feature = "diagnostics")]
+    probe_readback: Option<ID3D12Resource>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -2095,7 +2132,7 @@ impl Host {
                     .then(|| crate::capture::read_back(&self.device, list, texture))
                     .flatten();
                 #[cfg(feature = "diagnostics")]
-                let probe = crate::capture::probe(&self.device, list, texture);
+                let probe = crate::capture::probe(&self.device, list, texture, &mut p.probe_readback);
                 #[cfg(not(feature = "diagnostics"))]
                 let (capture, probe) = {
                     let _ = frame;
@@ -2218,7 +2255,7 @@ impl Host {
                     let capture = crate::capture::wanted(frame)
                         .then(|| crate::capture::read_back(&self.device, list, &back))
                         .flatten();
-                    let probe = crate::capture::probe(&self.device, list, &back);
+                    let probe = crate::capture::probe(&self.device, list, &back, &mut p.probe_readback);
                     list.ResourceBarrier(&[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2261,7 +2298,7 @@ impl Host {
             let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            return Some(probe.is_some_and(crate::capture::black));
             #[cfg(not(feature = "diagnostics"))]
             {
                 let _ = (capture, probe);
@@ -2311,6 +2348,8 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 compositor: None,
+                #[cfg(feature = "diagnostics")]
+                probe_readback: None,
             })
         }
     }
@@ -2638,8 +2677,58 @@ fn pump() {
 
 #[cfg(test)]
 mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
-    use super::Batch;
+    use super::{Batch, coalesce_ranges};
     use std::sync::Arc;
+
+    const PAGE: usize = crate::watch::PAGE;
+
+    fn coalesced(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+        coalesce_ranges(&mut ranges, PAGE);
+        ranges
+    }
+
+    #[test]
+    fn empty_ranges_are_dropped() {
+        assert_eq!(coalesced(vec![]), []);
+        assert_eq!(coalesced(vec![(5, 5), (PAGE, PAGE)]), []);
+        assert_eq!(coalesced(vec![(10, 10), (20, 30)]), [(20, 30)]);
+    }
+
+    #[test]
+    fn ranges_in_one_page_merge() {
+        assert_eq!(coalesced(vec![(100, 200), (10, 20), (150, 400)]), [(10, 400)]);
+        // Nested and repeated.
+        assert_eq!(coalesced(vec![(0, PAGE), (8, 16), (0, PAGE)]), [(0, PAGE)]);
+    }
+
+    #[test]
+    fn ranges_in_touching_pages_merge() {
+        // Ends in page 0, starts in page 1.
+        assert_eq!(coalesced(vec![(PAGE + 8, PAGE + 16), (0, 8)]), [(0, PAGE + 16)]);
+        // Ends exactly at page 1's start, starts in page 1.
+        assert_eq!(coalesced(vec![(0, PAGE), (PAGE + 100, 2 * PAGE)]), [(0, 2 * PAGE)]);
+        // A chain of ranges each in the page after the last.
+        let chain: Vec<_> = (0..8).map(|p| (p * PAGE + 10, p * PAGE + 20)).collect();
+        assert_eq!(coalesced(chain), [(10, 7 * PAGE + 20)]);
+    }
+
+    #[test]
+    fn ranges_pages_apart_stay_apart() {
+        // A whole untouched page between them.
+        assert_eq!(coalesced(vec![(2 * PAGE, 2 * PAGE + 1), (0, 1)]), [(0, 1), (2 * PAGE, 2 * PAGE + 1)]);
+        // The low and high ends of a 256 MiB buffer.
+        let (low, high) = (1 << 30, (1 << 30) + (256 << 20) - 64);
+        assert_eq!(
+            coalesced(vec![(high, high + 64), (low, low + 64), (low + 32, low + 128)]),
+            [(low, low + 128), (high, high + 64)]
+        );
+    }
+
+    #[test]
+    fn ranges_at_the_top_of_the_address_space_do_not_overflow() {
+        let top = usize::MAX;
+        assert_eq!(coalesced(vec![(top - 8, top), (top - 100, top - 50)]), [(top - 100, top)]);
+    }
 
     #[test]
     fn a_texture_is_checked_once_per_submission() {
