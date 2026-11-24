@@ -379,6 +379,24 @@ pub fn emit(
                     },
                 }),
             };
+            // A join the console structure did not follow: once more with
+            // every join's edges recorded (only here, so programs that
+            // translated before keep their exact form).
+            let recorded;
+            let lowered = match lowered {
+                Err(ShaderError::Unsupported { what, offset }) if what == lower::UNTRACKED_JOIN => {
+                    recorded = structure::structure_console_recording_joins(p);
+                    match &recorded {
+                        Ok(r) => {
+                            parts.st = r;
+                            parts.console_cf = true;
+                            lower::lower(&parts)
+                        }
+                        Err(_) => Err(ShaderError::Unsupported { what, offset }),
+                    }
+                }
+                l => l,
+            };
             match lowered {
                 Ok(l) => l,
                 // What the console flow cannot lower keeps the per-lane form
@@ -403,23 +421,45 @@ pub fn emit(
                 && matches!(native.io, crate::native::StageIo::Cs(_)) =>
         {
             let first = ShaderError::Unsupported { what, offset };
-            match structure::structure_console(p) {
+            let console_st = structure::structure_console(p);
+            let joins_st;
+            let console = match &console_st {
                 Ok(console) => {
-                    parts.st = &console;
+                    parts.st = console;
                     parts.console_cf = true;
                     lower::lower(&parts).map_err(|e| {
                         if std::env::var_os("VICTORY_CF_WHY").is_some() {
                             eprintln!("console flow retry: {e}");
                         }
-                        first
-                    })?
+                        matches!(e, ShaderError::Unsupported { what, .. } if what == lower::UNTRACKED_JOIN)
+                    })
                 }
                 Err(e) => {
                     if std::env::var_os("VICTORY_CF_WHY").is_some() {
                         eprintln!("console structure: {e}");
                     }
-                    return Err(first);
+                    Err(false)
                 }
+            };
+            match console {
+                Ok(l) => l,
+                // Last: the console flow with every join's edges recorded,
+                // for a join it did not follow (see the arm above).
+                Err(true) => {
+                    joins_st = structure::structure_console_recording_joins(p);
+                    let Ok(joins) = &joins_st else {
+                        return Err(first);
+                    };
+                    parts.st = joins;
+                    parts.console_cf = true;
+                    lower::lower(&parts).map_err(|e| {
+                        if std::env::var_os("VICTORY_CF_WHY").is_some() {
+                            eprintln!("recorded-joins retry: {e}");
+                        }
+                        first
+                    })?
+                }
+                Err(false) => return Err(first),
             }
         }
         l => l?,

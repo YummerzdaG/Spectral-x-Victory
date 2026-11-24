@@ -415,17 +415,34 @@ pub fn structure_console(program: &Program) -> Result<Structured, ShaderError> {
     run(Lanes::new(program, true)?)
 }
 
+/// [`structure`] that also records each lane-mask join's mask per incoming
+/// edge ([`Structured::phi_masks`]), for a program whose joins the plain
+/// form cannot take (it changes nothing else, but is kept apart so every
+/// other program's form stays exactly as it was).
+pub fn structure_recording_joins(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.record = true;
+    run(l)
+}
+
+/// [`structure_console`] with each join's edges recorded the same way: every
+/// mask a join takes is then followed (as [`Structured::others`] where it is
+/// built from scalars), which the console flow's join takes.
+pub fn structure_console_recording_joins(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, true)?;
+    l.record = true;
+    run(l)
+}
+
 fn run(mut l: Lanes) -> Result<Structured, ShaderError> {
     loop {
         let execs = l.masks_in_order();
         let cond = l.paths()?;
-        let (wrong, new_derived) = l.check_joins(&cond);
-        if l.b.overflow {
-            return Err(TOO_LARGE);
-        }
-        // Joins are only recorded per edge here ([`Structured::phi_masks`]):
-        // what derives from what stays as before.
-        let _ = new_derived;
+        let wrong = if l.record {
+            l.check_joins(&cond).0
+        } else {
+            l.wrong_joins(&cond)
+        };
         if wrong.is_empty() {
             return l.finish(&execs, &cond);
         }
@@ -456,6 +473,8 @@ struct Lanes<'a> {
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
     derived_phis: HashSet<Value>,
+    /// See [`structure_recording_joins`].
+    record: bool,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -543,6 +562,7 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             derived_phis: HashSet::new(),
+            record: false,
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -638,6 +658,30 @@ impl<'a> Lanes<'a> {
 
     /// Joins whose constant fails on some edge, and joins that need another
     /// pass because a later edge turned out to derive from EXEC or VALU.
+    /// Joins whose constant fails on some edge, given what lanes know.
+    fn wrong_joins(&mut self, cond: &[Bool]) -> Vec<Value> {
+        let mut wrong = Vec::new();
+        let mut j = 0;
+        // Checking an argument can resolve another join; it is checked too.
+        while j < self.joins.len() {
+            let (block, id, value) = (self.joins[j].block, self.joins[j].id, self.joins[j].value);
+            for (n, a) in self.joins[j].args.clone().into_iter().enumerate() {
+                let (q, taken) = self.incoming[block][n];
+                let e = self.edge(cond[q], q, taken);
+                let mut m = self.mask(a).0;
+                if !value {
+                    m = self.b.not(m);
+                }
+                if !self.b.implies(e, m) {
+                    wrong.push(id);
+                    break;
+                }
+            }
+            j += 1;
+        }
+        wrong
+    }
+
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
@@ -897,7 +941,7 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
-        if self.phi_join_ids.insert(id) {
+        if self.record && self.phi_join_ids.insert(id) {
             self.phi_joins.push(PhiJoin {
                 block,
                 id,
@@ -1594,7 +1638,7 @@ mod tests {
             ],
             false,
         );
-        let s = structure(&p).unwrap();
+        let s = structure_recording_joins(&p).unwrap();
         let phi = p
             .blocks
             .iter()
@@ -1637,7 +1681,7 @@ mod tests {
             ],
             true,
         );
-        let s = structure(&p).unwrap();
+        let s = structure_recording_joins(&p).unwrap();
         let phi = p
             .blocks
             .iter()
@@ -1672,7 +1716,7 @@ mod tests {
             ],
             false,
         );
-        let s = structure(&p).unwrap();
+        let s = structure_recording_joins(&p).unwrap();
         let phi = p
             .blocks
             .iter()

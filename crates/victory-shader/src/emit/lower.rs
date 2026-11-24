@@ -83,6 +83,9 @@ pub(crate) struct Parts<'a> {
 ///   the scalars set inside. One host wave is the console wave here, so
 ///   nothing is exchanged. If the console flow cannot lower such a program
 ///   it keeps the per-lane form ([`Parts::per_lane_only`]).
+/// The reason a lane-mask join the structure did not follow stops with.
+pub(crate) const UNTRACKED_JOIN: &str = "a lane-mask join of an untracked mask";
+
 pub(crate) const CONSOLE_FLOW: &str = "a wave64 program whose halves exchange lanes (console flow)";
 
 enum Stop {
@@ -7781,7 +7784,7 @@ impl<'a> Lower<'a> {
                     // lane takes its own bit, as the hardware would. Not in
                     // halves, where the host lane is not the console's.
                     None if !self.split || self.console_cf => {
-                        let untracked = || unsupported(offset, "a lane-mask join of an untracked mask");
+                        let untracked = || unsupported(offset, UNTRACKED_JOIN);
                         let Some(&Val::I32(lo)) = self.vals.get(arg) else {
                             if std::env::var_os("VICTORY_CF_WHY").is_some() {
                                 eprintln!("join at {offset:#x}: value {}", match self.vals.get(arg) { Some(Val::Missing(w)) => w, Some(Val::Bit(_)) => "a bit", None => "none", _ => "?" });
@@ -7803,7 +7806,7 @@ impl<'a> Lower<'a> {
                         if std::env::var_os("VICTORY_CF_WHY").is_some() {
                             eprintln!("join at {offset:#x}: split {} console_cf {} val {:?}", self.split, self.console_cf, self.vals.get(arg).map(|v| matches!(v, Val::I32(_))));
                         }
-                        return Err(unsupported(offset, "a lane-mask join of an untracked mask"));
+                        return Err(unsupported(offset, UNTRACKED_JOIN));
                     }
                 };
                 incoming.push((x, qb));
