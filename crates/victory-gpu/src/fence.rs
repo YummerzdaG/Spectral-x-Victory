@@ -405,8 +405,7 @@ fn scan_memory_bounded(
             return false;
         }
         if let WaitingQueue::Reachable(queue) = &entry.queue
-            && overlaps
-            && wait.reached(fences)
+            && overlaps && wait.reached(fences)
         {
             entry.observed.store(true, Ordering::Release);
             ready.push(queue.clone());
@@ -705,9 +704,7 @@ impl Held {
     pub(crate) fn signal_collect(&self, value: u64) -> Woken {
         let fence = fence(self.0.get());
         let at = fence.value.as_ptr() as usize;
-        write_and_collect(at, size_of::<u64>(), || {
-            fence.value.store(value, Ordering::Release)
-        })
+        write_and_collect(at, size_of::<u64>(), || fence.value.store(value, Ordering::Release))
     }
 
     /// Whether the value is reached; if not, `queue` is woken once it is.
@@ -844,11 +841,7 @@ mod tests {
         drop(pending);
         isolated[0].since = Instant::now() - STALL;
         // Without bound (VICTORY_MEMORY_WAIT_MS=0).
-        assert!(
-            scan_memory_bounded(&live(), &mut isolated, None, None)
-                .0
-                .is_empty()
-        );
+        assert!(scan_memory_bounded(&live(), &mut isolated, None, None).0.is_empty());
         assert!(isolated[0].warned);
         assert!(!wait.register(&timeline, |_| {}));
         drop(timeline);

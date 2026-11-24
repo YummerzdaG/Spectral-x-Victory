@@ -15,13 +15,15 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
-#[cfg(windows)]
-pub mod bvh_window;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(windows)]
+pub mod bvh_window;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod producers;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -38,8 +40,6 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod primitive;
-#[cfg(all(windows, feature = "diagnostics"))]
-mod producers;
 pub mod query;
 pub mod queue;
 #[cfg(windows)]

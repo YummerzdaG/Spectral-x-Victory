@@ -180,11 +180,7 @@ impl HostHeap {
                     // shortcut: descriptors past the host's limit are left
                     // out; a title that reaches them needs remapping.
                     tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
-                    (
-                        make(PORTABLE_VIEWS).ok()?,
-                        PORTABLE_VIEWS - MIN_DYNAMIC,
-                        MIN_DYNAMIC,
-                    )
+                    (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - MIN_DYNAMIC, MIN_DYNAMIC)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
@@ -465,8 +461,7 @@ impl HostHeap {
             if !crate::bvh_window::make_arena_view(self.cpu(index)) {
                 return None;
             }
-            self.bvh_arena
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.bvh_arena.store(true, std::sync::atomic::Ordering::Release);
         }
         Some(index)
     }
@@ -687,9 +682,7 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
 /// RAYTRACING_ACCELERATION_STRUCTURE`) names: its `Location`; 0 for others.
 fn as_address(view: &View) -> u64 {
     match view {
-        View::Shader(_, Some(d))
-            if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 =>
-        {
+        View::Shader(_, Some(d)) if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 => {
             u64::from(d[4]) | u64::from(d[5]) << 32
         }
         _ => 0,
@@ -864,14 +857,7 @@ fn buffer_uav(
     let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| {
-            raw_window(
-                offset,
-                buffer.FirstElement,
-                buffer.NumElements,
-                buffer.StructureByteStride,
-            )
-        })
+        .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
         .flatten();
     let element = if let Some((first, count)) = window {
         buffer.FirstElement = first;

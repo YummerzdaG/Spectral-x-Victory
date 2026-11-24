@@ -478,12 +478,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// (the longest entry's length) below `end`. Big buffers hold many smaller
 /// ones (a heap's placed buffers), so the one holding an address past
 /// those can be any number of entries back.
-fn enclosing(
-    map: &BTreeMap<(u64, usize), Entry>,
-    span: u64,
-    address: u64,
-    end: u64,
-) -> Option<(u64, usize)> {
+fn enclosing(map: &BTreeMap<(u64, usize), Entry>, span: u64, address: u64, end: u64) -> Option<(u64, usize)> {
     let lowest = end.saturating_sub(span);
     if lowest > address {
         return None;
@@ -558,12 +553,7 @@ const LOWEST_MAPPED: u64 = 0x10000;
 
 /// The window copy holding `[address, end)` among `windows` (by start and
 /// length, none longer than `span`), the innermost if several do.
-fn enclosing_window<V>(
-    windows: &BTreeMap<(u64, u64), V>,
-    span: u64,
-    address: u64,
-    end: u64,
-) -> Option<&V> {
+fn enclosing_window<V>(windows: &BTreeMap<(u64, u64), V>, span: u64, address: u64, end: u64) -> Option<&V> {
     let lowest = end.saturating_sub(span);
     if lowest > address {
         return None;
@@ -812,22 +802,8 @@ mod tests {
             host(PAGE + 200).write(0xbb);
             title(30).write(0xcc);
         }
-        assert!(
-            shadow.copy_back(
-                base + 10,
-                PAGE + 10,
-                &mut vec![0; PAGE],
-                &mut crate::fence::Woken::default()
-            ) > 0
-        );
-        assert!(
-            shadow.copy_back(
-                base + PAGE + 50,
-                PAGE + 50,
-                &mut vec![0; PAGE],
-                &mut crate::fence::Woken::default()
-            ) > 0
-        );
+        assert!(shadow.copy_back(base + 10, PAGE + 10, &mut vec![0; PAGE], &mut crate::fence::Woken::default()) > 0);
+        assert!(shadow.copy_back(base + PAGE + 50, PAGE + 50, &mut vec![0; PAGE], &mut crate::fence::Woken::default()) > 0);
         // SAFETY: as above.
         unsafe {
             assert_eq!(title(20).read(), 0xaa);
@@ -862,18 +838,8 @@ mod tests {
             let at = base + 5;
             assert_eq!(before.pages[&(at / PAGE)].bytes[at % PAGE], 3);
         }
-        shadow.copy_back(
-            base,
-            2 * PAGE,
-            &mut vec![0; PAGE],
-            &mut crate::fence::Woken::default(),
-        );
-        shadow.copy_back(
-            base + 4,
-            100,
-            &mut vec![0; PAGE],
-            &mut crate::fence::Woken::default(),
-        );
+        shadow.copy_back(base, 2 * PAGE, &mut vec![0; PAGE], &mut crate::fence::Woken::default());
+        shadow.copy_back(base + 4, 100, &mut vec![0; PAGE], &mut crate::fence::Woken::default());
         // SAFETY: title memory of ours.
         assert_eq!(unsafe { (base as *const u8).add(5).read() }, 9);
         assert!(shadow.before.lock().unwrap().pages.is_empty());
@@ -895,10 +861,7 @@ mod tests {
         let mut map = BTreeMap::new();
         map.insert((base, 1), entry(base, 256 * MIB));
         for i in 0..children {
-            map.insert(
-                (base + i * 0x10000, 100 + i as usize),
-                entry(base + i * 0x10000, 0x10000),
-            );
+            map.insert((base + i * 0x10000, 100 + i as usize), entry(base + i * 0x10000, 0x10000));
         }
         map
     }
@@ -911,24 +874,14 @@ mod tests {
         // Past all 200 children (and the 64 entries looked at before).
         let at = base + 200 * 0x10000 + 0x100;
         assert_eq!(enclosing(&map, span, at, at + 16), Some((base, 1)));
-        let first_64 = map
-            .range(..=(at, usize::MAX))
-            .rev()
-            .take(64)
-            .find(|(_, e)| e.end >= at + 16);
-        assert!(
-            first_64.is_none(),
-            "the parent is more than 64 entries back"
-        );
+        let first_64 = map.range(..=(at, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= at + 16);
+        assert!(first_64.is_none(), "the parent is more than 64 entries back");
         // Near the parent's end.
         let at = base + 256 * MIB - 16;
         assert_eq!(enclosing(&map, span, at, at + 16), Some((base, 1)));
         // Inside a child: the child, the innermost.
         let at = base + 150 * 0x10000 + 8;
-        assert_eq!(
-            enclosing(&map, span, at, at + 8),
-            Some((base + 150 * 0x10000, 250))
-        );
+        assert_eq!(enclosing(&map, span, at, at + 8), Some((base + 150 * 0x10000, 250)));
         // Across two children: only the parent holds it.
         let at = base + 151 * 0x10000 - 8;
         assert_eq!(enclosing(&map, span, at, at + 16), Some((base, 1)));
@@ -959,12 +912,7 @@ mod tests {
         }
         unregister(1, base);
         assert_eq!(found, Some((base, 1)));
-        assert!(
-            buffers()
-                .range((base, 0)..=(base + len, usize::MAX))
-                .next()
-                .is_none()
-        );
+        assert!(buffers().range((base, 0)..=(base + len, usize::MAX)).next().is_none());
     }
 
     #[test]
@@ -976,9 +924,7 @@ mod tests {
         // A range across the next two windows got one of its own.
         windows.insert((base + w, 2 * w), "spanning");
         let span = 2 * w;
-        let find = |address: u64, len: u64| {
-            enclosing_window(&windows, span, address, address + len).copied()
-        };
+        let find = |address: u64, len: u64| enclosing_window(&windows, span, address, address + len).copied();
         assert_eq!(find(base, 1), Some("first"));
         assert_eq!(find(base + w - 16, 16), Some("first"));
         // Inside the spanning window, also in its second half.
@@ -995,23 +941,14 @@ mod tests {
 
     #[test]
     fn loose_memory_must_be_committed() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-        };
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         // The null page and its guard area.
         assert!(loose(0, 16).is_none());
         assert!(loose(0x1000, 0x1010).is_none());
         assert!(loose(LOWEST_MAPPED - 1, LOWEST_MAPPED + 1).is_none());
         // Reserved, not committed.
         // SAFETY: a fresh reservation, released below.
-        let p = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                WINDOW as usize,
-                MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        } as u64;
+        let p = unsafe { VirtualAlloc(std::ptr::null(), WINDOW as usize, MEM_RESERVE, PAGE_READWRITE) } as u64;
         assert_ne!(p, 0);
         assert!(loose(p + 64, p + 128).is_none());
         // SAFETY: our reservation.

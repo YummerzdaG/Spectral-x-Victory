@@ -430,6 +430,7 @@ mod tests {
         title_memory_remapped(view, 2 * BLOCK);
     }
 
+
     thread_local! {
         /// The kernel askings `writes` made on this thread (each test runs
         /// on its own).
@@ -442,9 +443,7 @@ mod tests {
 
     /// A pagefile section of `blocks` blocks, mapped read-write.
     fn view(blocks: usize) -> usize {
-        use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile,
-        };
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile};
         // SAFETY: a fresh section; the view is ours.
         let view = unsafe {
             let section = CreateFileMappingW(
@@ -473,11 +472,7 @@ mod tests {
             .written
             .retain(|p, _| !pages.contains(p));
         // SAFETY: our view.
-        unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: view as *mut _,
-            })
-        };
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
         title_memory_remapped(view, blocks * BLOCK);
     }
 
@@ -493,10 +488,7 @@ mod tests {
         // anyone knows.
         let (taken, all) = writes(start, end, true).expect("a view");
         assert_eq!(kernel_asked(), asked + 1);
-        assert_eq!(
-            all,
-            (first..first + 4).map(|p| (p, taken)).collect::<Vec<_>>()
-        );
+        assert_eq!(all, (first..first + 4).map(|p| (p, taken)).collect::<Vec<_>>());
         // Clean since: the kernel is not asked, the journal answers as before.
         for _ in 0..3 {
             let (now, same) = writes(start, end, true).expect("a view");

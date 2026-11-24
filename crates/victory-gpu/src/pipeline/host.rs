@@ -496,11 +496,9 @@ impl HostPipeline {
                 .get(i)
                 .and_then(|(s, _)| s.translated())
                 .map(|t| linked.unwrap_or(&t.host))
-                .map_or(D3D12_SHADER_BYTECODE::default(), |h| {
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: h.dxil.as_ptr().cast(),
-                        BytecodeLength: h.dxil.len(),
-                    }
+                .map_or(D3D12_SHADER_BYTECODE::default(), |h| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: h.dxil.as_ptr().cast(),
+                    BytecodeLength: h.dxil.len(),
                 })
         };
         if compute.is_some() {

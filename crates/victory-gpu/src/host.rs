@@ -118,27 +118,21 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, _)| *at <= finished);
+        let (done, keep) = std::mem::take(&mut *retired).into_iter().partition(|(at, _)| *at <= finished);
         *retired = keep;
         done
     };
     drop(done);
 }
 
-static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
-static COPY_BACK: [std::sync::atomic::AtomicU64; 2] = [
-    std::sync::atomic::AtomicU64::new(0),
-    std::sync::atomic::AtomicU64::new(0),
-];
+static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
 /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
@@ -171,9 +165,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
-            None if host.messages.is_none() => {
-                text.push_str("; a diagnostics build with VICTORY_D3D12_DEBUG=1 names the command")
-            }
+            None if host.messages.is_none() => text.push_str(
+                "; a diagnostics build with VICTORY_D3D12_DEBUG=1 names the command",
+            ),
             None => {}
         }
     }
@@ -262,10 +256,7 @@ fn create() -> windows::core::Result<Host> {
                             .trim_matches('\0')
                             .to_owned();
                         let vram = desc.DedicatedVideoMemory;
-                        if best_adapter
-                            .as_ref()
-                            .map_or(true, |(_, _, best_vram)| vram > *best_vram)
-                        {
+                        if best_adapter.as_ref().map_or(true, |(_, _, best_vram)| vram > *best_vram) {
                             best_adapter = Some((adapter, name, vram));
                         }
                     }
@@ -476,14 +467,18 @@ impl TrackedTexture {
     }
 }
 
-type BufferStates =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::shadow::Shadow>)>;
+type BufferStates = std::collections::HashMap<
+    usize,
+    (u32, u32, std::sync::Arc<crate::shadow::Shadow>),
+>;
 
 /// Whether device-removed data is on (`VICTORY_D3D12_DRED`, diagnostics
 /// builds).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_D3D12_DRED").is_some()
+    })
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -555,10 +550,7 @@ struct Spare<T> {
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare {
-            kept: Vec::new(),
-            bytes: 0,
-        }
+        Spare { kept: Vec::new(), bytes: 0 }
     }
 
     /// A kept thing of `size` bytes, the one given last.
@@ -621,11 +613,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if pool {
-                spare.give(chunk, size, SPARE_MOST)
-            } else {
-                Some(chunk)
-            };
+            let back = if pool { spare.give(chunk, size, SPARE_MOST) } else { Some(chunk) };
             freed.extend(back);
         }
     }
@@ -953,16 +941,8 @@ impl Host {
             if !one && list_started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                let commands = runs[i]
-                    .notes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .len();
-                tracing::warn!(
-                    ms = list_started.elapsed().as_millis(),
-                    commands,
-                    "slow host list"
-                );
+                let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
+                tracing::warn!(ms = list_started.elapsed().as_millis(), commands, "slow host list");
                 for (ms, op) in runs[i].slowest(frequency, 6) {
                     tracing::warn!("slow list command, {ms:.1} ms: {op}");
                 }
@@ -989,19 +969,9 @@ impl Host {
         if gpu > std::time::Duration::from_millis(250) {
             let pipelines: std::collections::BTreeSet<String> = runs
                 .iter()
-                .flat_map(|l| {
-                    l.pipelines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                })
+                .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
-            tracing::warn!(
-                ms = gpu.as_millis(),
-                lists = runs.len(),
-                ?pipelines,
-                "slow host submission"
-            );
+            tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "slow host submission");
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -1085,24 +1055,16 @@ impl Host {
                 self.queue.ExecuteCommandLists(&commands);
             } else {
                 // Each list on its own call, as `execute` sends them.
-                for (&a, &b) in firsts
-                    .iter()
-                    .zip(firsts.iter().skip(1).chain([&commands.len()]))
-                {
+                for (&a, &b) in firsts.iter().zip(firsts.iter().skip(1).chain([&commands.len()])) {
                     self.queue.ExecuteCommandLists(&commands[a..b]);
                 }
             }
             self.queue.Signal(&self.fence, value)
         };
         if let Err(e) = sent {
-            fail(format_args!(
-                "a submission sent ahead could not be followed by a signal ({e})"
-            ));
+            fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
         }
-        let writes = lists
-            .iter()
-            .flat_map(|l| l.deferred().writes.clone())
-            .collect();
+        let writes = lists.iter().flat_map(|l| l.deferred().writes.clone()).collect();
         late::send(late::Flight {
             value,
             number: this_submission,
@@ -1113,9 +1075,7 @@ impl Host {
             stagings,
         });
         // Settles while preparing count as waiting (`late::settle`).
-        let settled = late::SETTLED_US
-            .load(Ordering::Relaxed)
-            .saturating_sub(settled_before);
+        let settled = late::SETTLED_US.load(Ordering::Relaxed).saturating_sub(settled_before);
         SUBMISSION_US[0].fetch_add(
             ((prepared - started).as_micros() as u64).saturating_sub(settled),
             Ordering::Relaxed,
@@ -1352,20 +1312,14 @@ impl HostList {
                 let device = &host()?.device;
                 let mut heap: Option<ID3D12QueryHeap> = None;
                 let mut back: Option<ID3D12Resource> = None;
-                let readback = D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_READBACK,
-                    ..Default::default()
-                };
+                let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
                 let desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                     Width: u64::from(STAMPS) * 8,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                     Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
                     ..Default::default()
                 };
@@ -1373,11 +1327,7 @@ impl HostList {
                 unsafe {
                     device
                         .CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC {
-                                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                                Count: STAMPS,
-                                NodeMask: 0,
-                            },
+                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
                             &mut heap,
                         )
                         .ok()?;
@@ -1406,10 +1356,7 @@ impl HostList {
             return Vec::new();
         };
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE {
-            Begin: 0,
-            End: (count + 1) * 8,
-        };
+        let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
             if back.Map(0, Some(&range), Some(&mut data)).is_err() {
@@ -1422,10 +1369,7 @@ impl HostList {
         let mut times: Vec<(f64, String)> = (0..count)
             .map(|i| {
                 let ticks = stamps[i + 1].saturating_sub(stamps[i]);
-                (
-                    ticks as f64 * 1e3 / frequency.max(1) as f64,
-                    notes[i].0.chars().take(300).collect(),
-                )
+                (ticks as f64 * 1e3 / frequency.max(1) as f64, notes[i].0.chars().take(300).collect())
             })
             .collect();
         times.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1454,13 +1398,11 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
-            let count =
-                (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
             // SAFETY: an open list, our heap and read-back buffer.
             unsafe {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list
-                    .ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
         // SAFETY: our list.
@@ -1476,18 +1418,9 @@ impl HostList {
     pub(crate) fn reset(&self) {
         self.release_kept();
         *self.deferred() = Deferred::default();
-        self.states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.buffer_states
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.pipelines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.buffer_states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.give_back_scratch();
@@ -1626,16 +1559,18 @@ impl HostList {
             })
             .collect();
         let buffer_states = self.buffer_states.lock().unwrap_or_else(|e| e.into_inner());
-        let buffer_barriers = buffer_states.values().filter_map(|(first, last, shadow)| {
-            let real = shadow.state.swap(*last, Ordering::Relaxed);
-            (real != *first).then(|| {
-                transition(
-                    &shadow.buffer,
-                    D3D12_RESOURCE_STATES(real as i32),
-                    D3D12_RESOURCE_STATES(*first as i32),
-                )
-            })
-        });
+        let buffer_barriers = buffer_states
+            .values()
+            .filter_map(|(first, last, shadow)| {
+                let real = shadow.state.swap(*last, Ordering::Relaxed);
+                (real != *first).then(|| {
+                    transition(
+                        &shadow.buffer,
+                        D3D12_RESOURCE_STATES(real as i32),
+                        D3D12_RESOURCE_STATES(*first as i32),
+                    )
+                })
+            });
         barriers.extend(buffer_barriers);
         if barriers.is_empty() {
             return None;
@@ -1676,9 +1611,7 @@ impl HostList {
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if dred_on() {
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-            if let Some((heap, _)) = self.stamps()
-                && at < STAMPS - 1
-            {
+            if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
                 // SAFETY: an open list and our query heap.
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
@@ -1687,8 +1620,7 @@ impl HostList {
             const UNICODE: u32 = 0;
             // SAFETY: an open list; the marker is copied when recorded.
             unsafe {
-                self.list
-                    .SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
+                self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
             };
             self.notes
                 .lock()
@@ -1793,10 +1725,7 @@ impl HostList {
             (s.current, s.used) = (s.current + 1, 0);
         }
         if s.current == s.chunks.len() {
-            let size = if crate::switches::SCRATCH_POOL.on()
-                && s.chunks.is_empty()
-                && len <= SCRATCH_FIRST
-            {
+            let size = if crate::switches::SCRATCH_POOL.on() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
                 SCRATCH_FIRST
             } else {
                 SCRATCH_CHUNK
@@ -1849,22 +1778,13 @@ impl HostList {
         // SAFETY: an open list; live buffers; `at + len` lies in the chunk.
         unsafe {
             if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                self.list.ResourceBarrier(&[transition(
-                    &buffer,
-                    state,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                )]);
+                self.list
+                    .ResourceBarrier(&[transition(&buffer, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            self.list.CopyBufferRegion(
-                &buffer,
-                at,
-                source,
-                offset,
-                len.min(
-                    // SAFETY: a live buffer.
-                    source.GetDesc().Width.saturating_sub(offset),
-                ),
-            );
+            self.list.CopyBufferRegion(&buffer, at, source, offset, len.min(
+                // SAFETY: a live buffer.
+                source.GetDesc().Width.saturating_sub(offset),
+            ));
             self.list.ResourceBarrier(&[transition(
                 &buffer,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1890,10 +1810,9 @@ impl HostList {
             deferred.budget_zeroed = true;
             let at = *data;
             // SAFETY: the list's own mapped word, written before it runs.
-            deferred.copies.push(Step::Host(
-                None,
-                Box::new(move || unsafe { (at as *mut u32).write_volatile(0) }),
-            ));
+            deferred
+                .copies
+                .push(Step::Host(None, Box::new(move || unsafe { (at as *mut u32).write_volatile(0) })));
         }
         // SAFETY: a live buffer.
         Some(unsafe { buffer.GetGPUVirtualAddress() })
@@ -2003,22 +1922,13 @@ impl HostList {
     /// As [`HostList::defer`], for work that reads and writes only the
     /// list's own host memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred()
-            .copies
-            .push(Step::Host(None, Box::new(work)));
+        self.deferred().copies.push(Step::Host(None, Box::new(work)));
     }
 
     /// As [`HostList::defer_host`], for work that also reads
     /// `[src, src + n)` of title memory.
-    pub(crate) fn defer_host_reading(
-        &self,
-        src: usize,
-        n: usize,
-        work: impl Fn() + Send + 'static,
-    ) {
-        self.deferred()
-            .copies
-            .push(Step::Host(Some((src, n)), Box::new(work)));
+    pub(crate) fn defer_host_reading(&self, src: usize, n: usize, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Host(Some((src, n)), Box::new(work)));
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -2041,19 +1951,13 @@ impl HostList {
         for step in &self.deferred().copies {
             if late && late::flying() {
                 let why = match step {
-                    &Step::Copy(dst, src, len) => {
-                        (touches(dst, len) || touches(src, len)).then_some(Why::Copy)
-                    }
+                    &Step::Copy(dst, src, len) => (touches(dst, len) || touches(src, len)).then_some(Why::Copy),
                     &Step::Fill(_, src, len) => touches(src, len).then_some(Why::Fill),
-                    Step::Run(dst, len, reads, _) => (touches(*dst, *len)
-                        || reads.is_none_or(|(at, n)| touches(at, n)))
-                    .then_some(Why::Run),
-                    Step::Host(reads, _) => reads
-                        .is_some_and(|(at, n)| touches(at, n))
-                        .then_some(Why::Host),
-                    Step::GpuWrite(_, address, len) => {
-                        touches(*address, *len).then_some(Why::GpuWrite)
+                    Step::Run(dst, len, reads, _) => {
+                        (touches(*dst, *len) || reads.is_none_or(|(at, n)| touches(at, n))).then_some(Why::Run)
                     }
+                    Step::Host(reads, _) => reads.is_some_and(|(at, n)| touches(at, n)).then_some(Why::Host),
+                    Step::GpuWrite(_, address, len) => touches(*address, *len).then_some(Why::GpuWrite),
                     Step::Texture(staging) => {
                         let (at, n) = staging.memory_range();
                         touches(at, n).then_some(Why::Texture)
@@ -2201,8 +2105,7 @@ impl Batch {
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures
-            .insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
     fn gpu_write(
@@ -2274,10 +2177,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let moved = std::time::Instant::now();
     let whole = read(src, dst, len);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(
-        crate::copystat::C::MoveUs,
-        moved.elapsed().as_micros() as u64,
-    );
+    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
         return;
     }
@@ -2639,14 +2539,16 @@ impl Meter {
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-        let [cpu, gpu] =
-            [0, 1].map(|i| SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        let [cpu, gpu] = [0, 1].map(|i| {
+            SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
+        });
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
         });
-        let [back_ms, back_mb] =
-            [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames);
+        let [back_ms, back_mb] = [0, 1].map(|i| {
+            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+        });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         // Over the same frames as the counts above.
@@ -2788,8 +2690,7 @@ impl Host {
                     .then(|| crate::capture::read_back(&self.device, list, texture))
                     .flatten();
                 #[cfg(feature = "diagnostics")]
-                let probe =
-                    crate::capture::probe(&self.device, list, texture, &mut p.probe_readback);
+                let probe = crate::capture::probe(&self.device, list, texture, &mut p.probe_readback);
                 #[cfg(not(feature = "diagnostics"))]
                 let (capture, probe) = {
                     let _ = frame;
@@ -2912,8 +2813,7 @@ impl Host {
                     let capture = crate::capture::wanted(frame)
                         .then(|| crate::capture::read_back(&self.device, list, &back))
                         .flatten();
-                    let probe =
-                        crate::capture::probe(&self.device, list, &back, &mut p.probe_readback);
+                    let probe = crate::capture::probe(&self.device, list, &back, &mut p.probe_readback);
                     list.ResourceBarrier(&[transition(
                         &back,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -3183,11 +3083,7 @@ fn last_notes(runs: &[&HostList]) -> String {
         for (i, r) in runs.iter().enumerate() {
             let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
             for (n, _) in notes.iter().rev().take(6).rev() {
-                text.push_str(&format!(
-                    "; list {i} of {}, of its {}: {n}",
-                    runs.len(),
-                    notes.len()
-                ));
+                text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
             }
         }
         text
@@ -3218,16 +3114,9 @@ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
 /// barriers overlaps on the GPU), by kind, and what the markers just
 /// before them say (`HostList::note_op`: diagnostics builds with
 /// device-removed data on).
-fn in_flight(
-    history: &[D3D12_AUTO_BREADCRUMB_OP],
-    markers: &[(u32, String)],
-    done: usize,
-) -> String {
+fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
-    let from = history[..done]
-        .iter()
-        .rposition(barrier)
-        .map_or(0, |b| b + 1);
+    let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
     let to = history[done..]
         .iter()
         .position(barrier)
@@ -3387,8 +3276,7 @@ fn pump() {
 }
 
 #[cfg(test)]
-mod batch {
-    // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
+mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at the top of this file
     use super::{Batch, coalesce_ranges};
     use std::sync::Arc;
 
@@ -3408,10 +3296,7 @@ mod batch {
 
     #[test]
     fn ranges_in_one_page_merge() {
-        assert_eq!(
-            coalesced(vec![(100, 200), (10, 20), (150, 400)]),
-            [(10, 400)]
-        );
+        assert_eq!(coalesced(vec![(100, 200), (10, 20), (150, 400)]), [(10, 400)]);
         // Nested and repeated.
         assert_eq!(coalesced(vec![(0, PAGE), (8, 16), (0, PAGE)]), [(0, PAGE)]);
     }
@@ -3419,15 +3304,9 @@ mod batch {
     #[test]
     fn ranges_in_touching_pages_merge() {
         // Ends in page 0, starts in page 1.
-        assert_eq!(
-            coalesced(vec![(PAGE + 8, PAGE + 16), (0, 8)]),
-            [(0, PAGE + 16)]
-        );
+        assert_eq!(coalesced(vec![(PAGE + 8, PAGE + 16), (0, 8)]), [(0, PAGE + 16)]);
         // Ends exactly at page 1's start, starts in page 1.
-        assert_eq!(
-            coalesced(vec![(0, PAGE), (PAGE + 100, 2 * PAGE)]),
-            [(0, 2 * PAGE)]
-        );
+        assert_eq!(coalesced(vec![(0, PAGE), (PAGE + 100, 2 * PAGE)]), [(0, 2 * PAGE)]);
         // A chain of ranges each in the page after the last.
         let chain: Vec<_> = (0..8).map(|p| (p * PAGE + 10, p * PAGE + 20)).collect();
         assert_eq!(coalesced(chain), [(10, 7 * PAGE + 20)]);
@@ -3436,18 +3315,11 @@ mod batch {
     #[test]
     fn ranges_pages_apart_stay_apart() {
         // A whole untouched page between them.
-        assert_eq!(
-            coalesced(vec![(2 * PAGE, 2 * PAGE + 1), (0, 1)]),
-            [(0, 1), (2 * PAGE, 2 * PAGE + 1)]
-        );
+        assert_eq!(coalesced(vec![(2 * PAGE, 2 * PAGE + 1), (0, 1)]), [(0, 1), (2 * PAGE, 2 * PAGE + 1)]);
         // The low and high ends of a 256 MiB buffer.
         let (low, high) = (1 << 30, (1 << 30) + (256 << 20) - 64);
         assert_eq!(
-            coalesced(vec![
-                (high, high + 64),
-                (low, low + 64),
-                (low + 32, low + 128)
-            ]),
+            coalesced(vec![(high, high + 64), (low, low + 64), (low + 32, low + 128)]),
             [(low, low + 128), (high, high + 64)]
         );
     }
@@ -3455,10 +3327,7 @@ mod batch {
     #[test]
     fn ranges_at_the_top_of_the_address_space_do_not_overflow() {
         let top = usize::MAX;
-        assert_eq!(
-            coalesced(vec![(top - 8, top), (top - 100, top - 50)]),
-            [(top - 100, top)]
-        );
+        assert_eq!(coalesced(vec![(top - 8, top), (top - 100, top - 50)]), [(top - 100, top)]);
     }
 
     #[test]

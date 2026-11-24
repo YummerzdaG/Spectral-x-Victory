@@ -258,9 +258,7 @@ fn host_lacks_target(format: u32) -> bool {
         return false;
     };
     *LACKS[i].get_or_init(|| {
-        let Some(host) = crate::host::host() else {
-            return false;
-        };
+        let Some(host) = crate::host::host() else { return false };
         let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
             Format: DXGI_FORMAT(format as i32),
             ..Default::default()
@@ -273,14 +271,10 @@ fn host_lacks_target(format: u32) -> bool {
                 size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
             )
         };
-        let needed = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
-            | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
+        let needed = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
         let lacks = asked.is_err() || support.Support1.0 & needed != needed;
         if lacks {
-            tracing::info!(
-                format,
-                "packed 16-bit render targets are R8G8B8A8_UNORM on this GPU"
-            );
+            tracing::info!(format, "packed 16-bit render targets are R8G8B8A8_UNORM on this GPU");
         }
         lacks
     })
@@ -1502,9 +1496,8 @@ struct PlacedEntry {
 }
 
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<
-    std::collections::BTreeMap<(u64, [u32; 14]), PlacedEntry>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), PlacedEntry>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(windows)]
 static PLACED_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1541,9 +1534,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     let tick = PLACED_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get(&(address, *desc)) {
-        entry
-            .last_used
-            .store(tick, std::sync::atomic::Ordering::Relaxed);
+        entry.last_used.store(tick, std::sync::atomic::Ordering::Relaxed);
         return Some(entry.resource as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -1551,9 +1542,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if d.dimension == BUFFER {
         return None;
     }
-    let size = footprint(&d)
-        .map(|info| info.size)
-        .unwrap_or(d.width.max(4096));
+    let size = footprint(&d).map(|info| info.size).unwrap_or(d.width.max(4096));
 
     let mut to_release = Vec::new();
     // Evict any existing placed texture at this address or overlapping range.
@@ -1573,13 +1562,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if map.len() >= MAX_PLACED {
         let mut entries: Vec<((u64, [u32; 14]), u64, usize)> = map
             .iter()
-            .map(|(&k, v)| {
-                (
-                    k,
-                    v.last_used.load(std::sync::atomic::Ordering::Relaxed),
-                    v.resource,
-                )
-            })
+            .map(|(&k, v)| (k, v.last_used.load(std::sync::atomic::Ordering::Relaxed), v.resource))
             .collect();
         entries.sort_by_key(|(_, used, _)| *used);
         let count_to_remove = map.len().saturating_sub(TARGET_PLACED);
@@ -2118,10 +2101,7 @@ mod tests {
                 (D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, target, copy),
             ]
         );
-        assert_eq!(
-            slot::<extern "system" fn(This) -> u32>(image, 0x10)(image),
-            0
-        );
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(image, 0x10)(image), 0);
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,

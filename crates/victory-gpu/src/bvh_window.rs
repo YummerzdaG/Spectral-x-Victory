@@ -140,16 +140,11 @@ impl Registry {
         // Arena room the new structure takes: structures there are dropped.
         let (lo, hi) = (at, at + len32);
         let before = self.entries.len();
-        self.entries
-            .retain(|_, e| e.at + e.len as u32 <= lo || e.at >= hi);
+        self.entries.retain(|_, e| e.at + e.len as u32 <= lo || e.at >= hi);
         self.dropped += (before - self.entries.len()) as u64;
         if self.entries.len() >= MAX_ENTRIES {
             // The oldest: the first in arena order after the new one.
-            if let Some((&s, _)) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.at.wrapping_sub(hi))
-            {
+            if let Some((&s, _)) = self.entries.iter().min_by_key(|(_, e)| e.at.wrapping_sub(hi)) {
                 self.entries.remove(&s);
                 self.dropped += 1;
             }
@@ -205,11 +200,7 @@ fn header_range(va: u64) -> Option<(u64, u64)> {
     // SAFETY: 64 committed bytes.
     let (flags, nodes, parents) = unsafe {
         let p = va as *const u32;
-        (
-            p.read_unaligned(),
-            p.add(1).read_unaligned(),
-            p.add(14).read_unaligned() as i32,
-        )
+        (p.read_unaligned(), p.add(1).read_unaligned(), p.add(14).read_unaligned() as i32)
     };
     // XDXR version 6 (the title's), and a size.
     if flags & 0xFF != 6 || nodes == 0 {
@@ -329,20 +320,14 @@ pub(crate) fn make_arena_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
         },
     };
     // SAFETY: a slot of a live heap and a live buffer.
-    unsafe {
-        h.device
-            .CreateShaderResourceView(&a.buffer, Some(&desc), at)
-    };
+    unsafe { h.device.CreateShaderResourceView(&a.buffer, Some(&desc), at) };
     true
 }
 
 /// For a dispatch of a program that reads the window with view heap `heap`
 /// bound: the host GPU addresses of the range table and the heap's
 /// acceleration-structure address table.
-pub(crate) fn bind(
-    list: &HostList,
-    heap: &crate::descriptor::host::HostHeap,
-) -> Option<(u64, u64)> {
+pub(crate) fn bind(list: &HostList, heap: &crate::descriptor::host::HostHeap) -> Option<(u64, u64)> {
     let slot = heap.bvh_arena_slot()?;
     Some((table(list, slot)?, heap.bvh_as_table_gpu()?))
 }
@@ -376,37 +361,24 @@ mod tests {
         // Covers the second and touches the first's last byte.
         let at = r.insert(0x10FF & !0xFF, 0x200, 0x10000);
         assert_eq!(at, 0x300);
-        assert_eq!(
-            arena_of(&r),
-            vec![(0x1000, 0x200, 0x300), (0x1300, 0x100, 0x200)]
-        );
+        assert_eq!(arena_of(&r), vec![(0x1000, 0x200, 0x300), (0x1300, 0x100, 0x200)]);
         // Another size at the same start is a new structure.
         let at = r.insert(0x1300, 0x80, 0x10000);
         assert_eq!(at, 0x500);
-        assert_eq!(
-            arena_of(&r),
-            vec![(0x1000, 0x200, 0x300), (0x1300, 0x80, 0x500)]
-        );
+        assert_eq!(arena_of(&r), vec![(0x1000, 0x200, 0x300), (0x1300, 0x80, 0x500)]);
     }
 
     #[test]
     fn the_arena_wraps_and_drops_what_it_overwrites() {
         let mut r = Registry::default();
         for k in 0..4u64 {
-            assert_eq!(
-                r.insert(0x10_0000 * (k + 1), 0x400, 0x1000),
-                (k * 0x400) as u32
-            );
+            assert_eq!(r.insert(0x10_0000 * (k + 1), 0x400, 0x1000), (k * 0x400) as u32);
         }
         // No room left: back to the start, over the oldest.
         assert_eq!(r.insert(0x50_0000, 0x500, 0x1000), 0);
         assert_eq!(
             arena_of(&r),
-            vec![
-                (0x30_0000, 0x400, 0x800),
-                (0x40_0000, 0x400, 0xC00),
-                (0x50_0000, 0x500, 0)
-            ]
+            vec![(0x30_0000, 0x400, 0x800), (0x40_0000, 0x400, 0xC00), (0x50_0000, 0x500, 0)]
         );
         assert_eq!(r.dropped, 2);
     }
