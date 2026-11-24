@@ -4480,48 +4480,38 @@ impl<'a> Lower<'a> {
         };
         // How the program uses the descriptor tells the view's kind. Prefer an
         // image or vector buffer use when a descriptor has both scalar and
-        // vector uses, since those carry format and indexing cues. A waterfall
-        // loop that only sizes a lane's entry takes it from a load of the same
-        // entry that an access uses (see `resource::Waterfall`, #925).
-        let use_of = |of: Site| -> Option<(Site, u8)> {
-            let mut use_at: Option<(Site, u8)> = None;
-            for d in self
-                .x
-                .res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-            {
-                for l in d.source.leaves() {
-                    if let Source::Loaded { load, first } = *l
-                        && load == of
-                    {
-                        let ui = &self.x.p.blocks[d.site.0].insts[d.site.1];
-                        let rich = matches!(ui.fields, Fields::Image { .. } | Fields::Buffer { .. });
-                        if use_at.is_none() || rich {
-                            use_at = Some((d.site, first));
-                            if rich {
-                                break;
-                            }
+        // vector uses, since those carry format and indexing cues.
+        let mut use_at: Option<(Site, u8)> = None;
+        for d in self
+            .x
+            .res
+            .descriptors
+            .iter()
+            .filter(|d| d.role == Role::Resource)
+        {
+            for l in d.source.leaves() {
+                if let Source::Loaded { load, first } = *l
+                    && load == site
+                {
+                    let ui = &self.x.p.blocks[d.site.0].insts[d.site.1];
+                    let rich = matches!(ui.fields, Fields::Image { .. } | Fields::Buffer { .. });
+                    if use_at.is_none() || rich {
+                        use_at = Some((d.site, first));
+                        if rich {
+                            break;
                         }
                     }
                 }
-                if let Some((at, _)) = use_at
-                    && matches!(
-                        self.x.p.blocks[at.0].insts[at.1].fields,
-                        Fields::Image { .. } | Fields::Buffer { .. }
-                    )
-                {
-                    break;
-                }
             }
-            use_at
-        };
-        let use_at = use_of(site).or_else(|| {
-            let w = &self.x.res.waterfall;
-            let &(_, twin) = w.sizes.iter().find(|s| s.0 == site)?;
-            use_of(twin)
-        });
+            if let Some((at, _)) = use_at
+                && matches!(
+                    self.x.p.blocks[at.0].insts[at.1].fields,
+                    Fields::Image { .. } | Fields::Buffer { .. }
+                )
+            {
+                break;
+            }
+        }
         let Some((at, first)) = use_at else {
             return Err("a descriptor read only as data");
         };
@@ -10918,17 +10908,6 @@ mod tests {
             assert_eq!(l.nonuniform_handles, 1);
             assert!(!l.wave_ops);
         }
-    }
-
-    #[test]
-    fn a_console_waterfall_that_only_sizes_reads_each_lanes_own_dimensions() {
-        use crate::resource::tests::WATERFALL_SIZED_WAVE32;
-        let (layout, used) = texture_and_uav_tables();
-        let l = lower_wave(WATERFALL_SIZED_WAVE32, layout, used, false).unwrap();
-        // The sizing loop's and the sampling loop's handles, both each
-        // lane's own entry.
-        assert_eq!(l.nonuniform_handles, 2);
-        assert!(!l.wave_ops);
     }
 
     /// [`texture_tables`] with a raw buffer UAV at dword 16 of the first.
