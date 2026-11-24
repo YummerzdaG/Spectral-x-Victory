@@ -2037,3 +2037,72 @@ fn permlane16_lowers() {
     ];
     lowers_with(&words, 0).expect("v_permlanex16_b32 should lower");
 }
+
+/// A view table at s0 (the output UAV) and, for [`numeric_mask_select`],
+/// two root constants at s2..s3: a lane mask the title passes as data.
+fn mask_data_layout() -> (Vec<RootParam>, Vec<UsedResource>) {
+    let mut constants = root(RootType::Constants, 2, 1);
+    constants.sgprs = 2;
+    (
+        vec![root(RootType::Table, 0, 0), constants],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        }],
+    )
+}
+
+/// `v_cndmask_b32 v3, v1, v2, s[2:3]` on a mask no compare wrote (a root
+/// constant), stored per lane.
+fn numeric_mask_select() -> Vec<u32> {
+    vec![
+        0xBE81_0380, // s_mov_b32 s1, 0
+        0xF408_0200,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[0:1], null
+        0x7E02_028B, // v_mov_b32 v1, 11
+        0x7E04_029D, // v_mov_b32 v2, 29
+        0xD501_0003,
+        0x000A_0501, // v_cndmask_b32_e64 v3, v1, v2, s[2:3]
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0xE070_1000,
+        0x8002_0304, // buffer_store_dword v3, v4, s[8:11], 0 offen
+        S_ENDPGM,
+    ]
+}
+
+#[test]
+fn compute_selects_on_a_lane_mask_held_as_data() {
+    // Compute: lane n is console lane n, so the lane tests its own bit
+    // of the number (both dwords in wave64).
+    for wave64 in [false, true] {
+        let (layout, used) = mask_data_layout();
+        let l = lower_wave(&numeric_mask_select(), layout, used, wave64)
+            .unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+        assert!(
+            l.wave_ops,
+            "wave64 {wave64}: the lane index is a wave operation"
+        );
+    }
+}
+
+#[test]
+fn compute_carries_in_from_a_lane_mask_held_as_data() {
+    for wave64 in [false, true] {
+        let mut words = numeric_mask_select();
+        // v_add_co_ci_u32_e64 v3, null, v1, v2, s[2:3]
+        words[5] = 0xD528_7D03;
+        let (layout, used) = mask_data_layout();
+        let l = lower_wave(&words, layout, used, wave64)
+            .unwrap_or_else(|e| panic!("wave64 {wave64}: {e}"));
+        assert!(
+            l.wave_ops,
+            "wave64 {wave64}: the lane index is a wave operation"
+        );
+    }
+}
