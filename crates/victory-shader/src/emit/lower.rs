@@ -62,6 +62,12 @@ pub(crate) struct Parts<'a> {
     /// Never ask for the console flow: the per-lane form or nothing (what
     /// a program falls back to when the console flow cannot lower it).
     pub per_lane_only: bool,
+    /// Linked mesh and pixel programs: the columns each mesh output or
+    /// pixel input declares in the signature (0: left out; those come last).
+    /// All of them stay while the program is lowered (16-bit halves are
+    /// placed from every element of a row); exports past them are dropped,
+    /// reads past them stop the program.
+    pub linked_cols: Option<Vec<u8>>,
 }
 
 /// What [`lower`] stops with when a program should run as the console runs
@@ -1161,6 +1167,21 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
         let cmp_samplers = self.s.cmp_samplers;
+        if let Some(cols) = &self.x.linked_cols {
+            let elements = if self.s.pixel {
+                &mut self.s.inputs
+            } else {
+                &mut self.s.outputs
+            };
+            for (e, &n) in elements.iter_mut().zip(cols) {
+                if u32::from(e.usage) >> n != 0 {
+                    return Err(unsupported(0, "a linked input or output past its columns"));
+                }
+                e.cols = n;
+            }
+            let kept = cols.iter().take_while(|&&n| n != 0).count();
+            elements.truncate(kept);
+        }
         Ok(Lowered {
             #[cfg(test)]
             annotations: std::mem::take(&mut self.s.annotations),
@@ -2206,7 +2227,13 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when they do not
         // fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        let mut outputs = self.s.outputs.clone();
+        if let Some(cols) = &self.x.linked_cols {
+            for (e, &n) in outputs.iter_mut().zip(cols) {
+                e.cols = n;
+            }
+        }
+        let (outputs, prims) = (&outputs, &self.s.prims);
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
@@ -7324,6 +7351,14 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         for (id, col, value, half) in stores {
+            // Linked to a pixel program that reads no more of the element.
+            if mesh
+                && !primitive
+                && let Some(cols) = &self.x.linked_cols
+                && col >= cols[id]
+            {
+                continue;
+            }
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
@@ -7923,6 +7958,7 @@ mod tests {
             target: super::super::Target::ANY,
             console_cf: false,
             per_lane_only: false,
+            linked_cols: None,
         })
         .map(|_| ())
     }
@@ -8033,6 +8069,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
             per_lane_only: false,
+            linked_cols: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -8112,6 +8149,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         lower(&Parts {
             per_lane_only: false,
+            linked_cols: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
@@ -8197,6 +8235,7 @@ mod tests {
             let st = structure::structure(&p).unwrap();
             lower(&Parts {
                 per_lane_only: false,
+                linked_cols: None,
                 console_cf: false,
                 target: super::super::Target::ANY,
                 native: &native,
@@ -8296,6 +8335,7 @@ mod tests {
         let st = structure::structure(&p).unwrap();
         let lowered = lower(&Parts {
             per_lane_only: false,
+            linked_cols: None,
             console_cf: false,
             target: super::super::Target::ANY,
             native: &native,
