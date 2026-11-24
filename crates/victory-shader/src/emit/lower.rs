@@ -1103,8 +1103,9 @@ struct Lower<'a> {
     /// Each f16 interpolation's first half preserves its old high half.
     first_halves: HashMap<Value, Value>,
     handles: HashMap<(usize, Site, u8, bool, u32, u32), V>,
-    /// Blocks splitting the edge from one IR block to another.
-    edges: HashMap<(usize, usize), usize>,
+    /// Blocks splitting each edge from one IR block to another (kept in
+    /// predecessor order so duplicate targets from one branch keep both edges).
+    edges: HashMap<(usize, usize), Vec<usize>>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -6899,14 +6900,15 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
             Source::Phi { block, args } => {
                 let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                let preds = &self.x.p.blocks[*block].preds;
+                for ((n, &q), arg) in preds.iter().enumerate().zip(args) {
                     if self.block[q].is_none() {
                         continue;
                     }
                     let (Some(tail), Source::Loaded { load, first }) = (self.tail[q], arg) else {
                         return Err("a descriptor chosen by control flow");
                     };
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let at = self.edge_block(preds, n, *block, tail);
                     let here = std::mem::replace(&mut self.cur, at);
                     let index = self.heap_index(*load, *first, sampler);
                     self.cur = here;
@@ -6970,12 +6972,13 @@ impl<'a> Lower<'a> {
             Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
             Source::Phi { block, args } => {
                 let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                let preds = &self.x.p.blocks[*block].preds;
+                for ((n, &q), arg) in preds.iter().enumerate().zip(args) {
                     if self.block[q].is_none() {
                         continue;
                     }
                     let tail = self.tail[q].ok_or("a descriptor chosen by control flow")?;
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let at = self.edge_block(preds, n, *block, tail);
                     let here = std::mem::replace(&mut self.cur, at);
                     let index = self.uniform_heap_index(arg, sampler);
                     self.cur = here;
@@ -7027,13 +7030,14 @@ impl<'a> Lower<'a> {
                 let join =
                     self.block[*block].ok_or("a per-lane descriptor chosen by control flow")?;
                 let mut incoming = Vec::new();
-                for (&q, arg) in self.x.p.blocks[*block].preds.iter().zip(args) {
+                let preds = &self.x.p.blocks[*block].preds;
+                for ((n, &q), arg) in preds.iter().enumerate().zip(args) {
                     if self.block[q].is_none() {
                         continue;
                     }
                     let tail =
                         self.tail[q].ok_or("a per-lane descriptor joined from a later block")?;
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let at = self.edge_block(preds, n, *block, tail);
                     let index = match arg {
                         Some(arg) => {
                             let here = std::mem::replace(&mut self.cur, at);
@@ -11723,7 +11727,7 @@ impl<'a> Lower<'a> {
         }
         let e = self.s.m.new_block();
         self.s.m.terminate(e, Term::Br(target));
-        self.edges.insert((from, to), e);
+        self.edges.entry((from, to)).or_default().push(e);
         e
     }
 }
@@ -11935,6 +11939,16 @@ impl<'a> Lower<'a> {
         (slot < limit).then_some(())
     }
 
+    /// The DXIL block representing incoming predecessor edge `preds[idx]` into `to`.
+    fn edge_block(&self, preds: &[usize], idx: usize, to: usize, tail: usize) -> usize {
+        let q = preds[idx];
+        let occ = preds[..idx].iter().filter(|&&p| p == q).count();
+        self.edges
+            .get(&(q, to))
+            .and_then(|v| v.get(occ).copied())
+            .unwrap_or(tail)
+    }
+
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
@@ -11954,9 +11968,10 @@ impl<'a> Lower<'a> {
                     .any(|(n, _)| matches!(self.vals.get(&phi.args[n]), Some(Val::I32(_))));
             let has_real_i32 = !bit && self.phi_has_real_i32(phi.value, &mut HashSet::new());
             let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            let preds = &p.blocks[b].preds;
+            for (n, &q) in preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let qb = self.edge_block(preds, n, b, qb);
                 let arg = phi.args[n];
                 if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {
                     let _ = self.lazy_barycentric(arg);
@@ -12022,9 +12037,10 @@ impl<'a> Lower<'a> {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
             let mut incoming = Vec::new();
-            for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            let preds = &p.blocks[b].preds;
+            for (n, &q) in preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
-                let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
+                let qb = self.edge_block(preds, n, b, qb);
                 // Console flow: every lane arrives by every edge, so a join
                 // also takes masks that are constants or built from scalars.
                 let arg = &phi.args[n];
