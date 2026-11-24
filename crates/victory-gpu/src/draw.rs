@@ -185,7 +185,11 @@ pub(crate) fn dispatched() -> u64 {
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB,
-/// other views as 1 MiB (both cut at their buffer's end).
+/// other views as the rest of their buffer (both cut at its end). Taken
+/// as 1 MiB before: fxceless measured 1,452 of 2,021 mesh vertex streams
+/// of a frame reaching past that, and the part past the first megabyte was
+/// never brought up to date (meshes without bodies). `VICTORY_ROOT_VIEW_MB`
+/// sets a limit again.
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if address == 0 {
         return None;
@@ -213,7 +217,23 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
 fn root_view_len(shadow: &crate::shadow::Shadow, address: u64, srv: bool) -> u64 {
     shadow
         .left(address)
-        .min(if srv { 1 << 20 } else { 1 << 16 })
+        .min(if srv { limit_mb("VICTORY_ROOT_VIEW_MB") } else { 1 << 16 })
+}
+
+/// A size limit in MiB from the environment variable `name`; none (all of
+/// a buffer) when unset.
+fn limit_mb(name: &'static str) -> u64 {
+    static LIMITS: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+    let mut limits = LIMITS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, v)) = limits.iter().find(|(n, _)| *n == name) {
+        return v;
+    }
+    let v = std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(u64::MAX, |mb| mb << 20);
+    limits.push((name, v));
+    v
 }
 
 macro_rules! once {
