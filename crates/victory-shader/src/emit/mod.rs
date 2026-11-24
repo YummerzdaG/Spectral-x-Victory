@@ -609,12 +609,21 @@ fn emit_linked(
     };
     // A mask the structure lost through a spill slot: a last retry with
     // spill slots followed, so programs that lower without it keep their form.
-    let l = match lower_with(st, false) {
+    let attempt = || match lower_with(st, false) {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
             match structure::structure_spills(p) {
-                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first)?,
-                Err(_) => return Err(first),
+                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first),
+                Err(_) => Err(first),
             }
+        }
+        l => l,
+    };
+    // A loop latch's unrecorded EXEC join (the title's culling producers): a
+    // last retry where everything else failed on a mask, so programs that
+    // lower without it keep their form.
+    let l = match attempt() {
+        Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
+            lower::with_exec_joins(attempt).map_err(|_| first)?
         }
         l => l?,
     };
