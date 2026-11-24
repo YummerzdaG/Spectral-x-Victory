@@ -348,6 +348,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// Lazily built SSA value-use index for speculative heap-load guarding.
     uses: Option<HashMap<Value, Vec<UseSite>>>,
+    /// The IR blocks' immediate dominators, made on first use (a guard's
+    /// condition may only use values whose blocks dominate the load).
+    idom: Option<Vec<usize>>,
     /// Pure compares hoisted ahead of a speculative heap load in the same
     /// block, skipped when the block loop reaches them.
     hoisted: HashSet<Site>,
@@ -891,6 +894,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             uses: None,
+            idom: None,
             hoisted: HashSet::new(),
         }
     }
@@ -2865,6 +2869,36 @@ impl<'a> Lower<'a> {
             .any(|l| matches!(l, Source::Loaded { .. } | Source::Fetched { .. }))
     }
 
+    fn ensure_idom(&mut self) {
+        if self.idom.is_some() {
+            return;
+        }
+        let p = self.x.p;
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            index[b] = n;
+        }
+        self.idom = Some(crate::ir::idoms(&p.blocks, &order, &index));
+    }
+
+    /// Whether IR block `a` dominates `b` (after [`Self::ensure_idom`]).
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        let Some(idom) = self.idom.as_ref() else {
+            return false;
+        };
+        let mut d = b;
+        loop {
+            if d == a {
+                return true;
+            }
+            match idom.get(d) {
+                Some(&n) if n != d && n != usize::MAX => d = n,
+                _ => return false,
+            }
+        }
+    }
+
     fn ensure_uses(&mut self) {
         if self.uses.is_some() {
             return;
@@ -2967,26 +3001,30 @@ impl<'a> Lower<'a> {
                 if bool_id == Bool::TRUE || bool_id == Bool::FALSE {
                     return false;
                 }
+                // Every atom's value must come from a block that dominates the
+                // load: earlier in reverse postorder is not enough (a sibling
+                // branch's join made "Instruction does not dominate all uses").
+                let dominated = |v: &Value| {
+                    self.def_block.get(v).is_none_or(|&d| self.dominates(d, b))
+                };
                 self.x.st.bools.support(bool_id).into_iter().all(|atom| match atom {
                     Atom::Uniform(v) => {
-                        matches!(self.vals.get(&v), Some(Val::Bit(_) | Val::I32(_)))
+                        (matches!(self.vals.get(&v), Some(Val::Bit(_) | Val::I32(_)))
+                            && dominated(&v))
                             || self.params.contains_key(&v)
                             || self
                                 .def_inst_in_block(b, v)
                                 .is_some_and(|j| self.is_hoistable_cmp(b, i, j))
                     }
                     Atom::Lane(v) => {
-                        self.lane_bits.contains_key(&v)
+                        (self.lane_bits.contains_key(&v) && dominated(&v))
                             || self
                                 .def_inst_in_block(b, v)
                                 .is_some_and(|j| self.is_hoistable_cmp(b, i, j))
                     }
-                    Atom::Phi(id) => {
-                        self.mask_phis.contains_key(&id)
-                            || self.phi_at.get(&id).is_some_and(|&(pb, _)| {
-                                self.block[pb].is_some() && self.rpo[pb] <= self.rpo[b]
-                            })
-                    }
+                    Atom::Phi(id) => self.phi_at.get(&id).is_some_and(|&(pb, _)| {
+                        self.block[pb].is_some() && self.dominates(pb, b)
+                    }),
                     _ => false,
                 })
             }
@@ -3447,6 +3485,7 @@ impl<'a> Lower<'a> {
         // dead whenever C1 is false and dead whenever C2 is false, it is dead
         // whenever `C1 && C2` is false. This keeps a weaker or waterfall-only
         // EXEC guard from shadowing a stronger downstream select/branch guard.
+        self.ensure_idom();
         let mut combined: Option<V> = None;
         for cand in candidates {
             if self.can_eval_cond(cand, b, i)
