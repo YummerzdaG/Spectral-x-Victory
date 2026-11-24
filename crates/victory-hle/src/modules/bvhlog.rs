@@ -30,6 +30,22 @@ const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhB
 const REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
 const MORTON: &str = "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z";
 
+/// The device-less rehydration: runs on the CPU, reading and writing the
+/// structures through their addresses (the state docs/bvh.md 4a). The title
+/// does not import it; `VICTORY_BVH_CPU_REHYDRATE=1` calls it for every
+/// structure of a batched rehydration.
+const CPU_REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z";
+
+static CPU: AtomicUsize = AtomicUsize::new(0);
+static DEVICE: AtomicUsize = AtomicUsize::new(0);
+/// CPU rehydrations: succeeded, failed, header not dehydrated before.
+static CPU_RESULTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn cpu_rehydrate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_CPU_REHYDRATE").is_ok_and(|v| v == "1"))
+}
+
 const NAMES: [&str; 7] = [CTOR, DTOR, BUILD, COPY, PREBUILD, REHYDRATE, MORTON];
 
 /// The DLL's own functions, by index into [`NAMES`].
@@ -241,6 +257,7 @@ extern "system-unwind" fn ctor(this: This, device: *mut u8, flag: bool) -> This 
     if count(0) {
         tracing::info!(target: "bvh", "bvh ctor this {this:?} device {device:?} flag {flag}");
     }
+    DEVICE.store(device as usize, Ordering::Relaxed);
     let f: extern "system-unwind" fn(This, *mut u8, bool) -> This = real(0);
     f(this, device, flag)
 }
@@ -372,6 +389,39 @@ extern "system-unwind" fn rehydrate(
     });
     let f: extern "system-unwind" fn(This, *mut u8, u32, *const u8, *const u64) -> i32 = real(5);
     let hr = f(this, list, n, descs, extra);
+    let cpu = CPU.load(Ordering::Relaxed);
+    if cpu_rehydrate() && cpu != 0 {
+        // SAFETY: the export's signature, spelled out by its mangled name.
+        let g: extern "system-unwind" fn(This, *mut u8, *const u8) -> i32 =
+            unsafe { std::mem::transmute(cpu) };
+        let device = DEVICE.load(Ordering::Relaxed) as *mut u8;
+        for k in 0..n as usize {
+            let d = descs.wrapping_add(0x30 * k);
+            // SAFETY: the title's description; its destination is title
+            // memory holding the dehydrated structure (in place).
+            let dst = unsafe { u64_at(d, 0) } as *const u8;
+            let before = unsafe { u32_at(dst, 0) };
+            let r = g(this, device, d);
+            let after = unsafe { u32_at(dst, 0) };
+            let slot = if r < 0 {
+                1
+            } else if before & 0x0100_0000 == 0 {
+                2
+            } else {
+                0
+            };
+            let total = CPU_RESULTS[slot].fetch_add(1, Ordering::Relaxed) + 1;
+            if total <= 16 || total.is_power_of_two() {
+                tracing::info!(
+                    target: "bvh",
+                    "bvh cpu rehydrate dest {dst:?} -> {r:#x}: flags {before:#x} -> {after:#x};                      totals ok {} failed {} not dehydrated {}",
+                    CPU_RESULTS[0].load(Ordering::Relaxed),
+                    CPU_RESULTS[1].load(Ordering::Relaxed),
+                    CPU_RESULTS[2].load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
     if detail {
         tracing::info!(
             target: "bvh",
@@ -428,6 +478,15 @@ impl ImportResolver for Logged<'_> {
             return found;
         };
         REAL[k].store(*address, Ordering::Relaxed);
+        if CPU.load(Ordering::Relaxed) == 0 {
+            let cpu = ImportSymbol::Name {
+                hint: 0,
+                name: CPU_REHYDRATE.to_owned(),
+            };
+            if let Resolution::Found { address, .. } = self.inner.resolve(dll, &cpu) {
+                CPU.store(address, Ordering::Relaxed);
+            }
+        }
         tracing::info!(target: "bvh", "bvh log: {name} -> thunk (real {address:#x}, {provenance:?})");
         Resolution::Found {
             address: thunk(k),
