@@ -26,6 +26,8 @@ use crate::watch::PAGE;
 
 #[cfg(test)]
 mod submission_tests;
+#[cfg(test)]
+mod world_bench;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
