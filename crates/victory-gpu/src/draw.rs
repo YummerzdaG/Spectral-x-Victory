@@ -2125,7 +2125,13 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
             let Some(t) = crate::resource::host_resource(*resource as This) else {
                 return;
             };
-            if crate::texture::title_written(t) {
+            // A view the title placed, in another format, in the memory of a
+            // texture the host writes: that texture's texels, copied on the
+            // host (title memory does not have them).
+            let aliased = placed.is_some()
+                && crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            if !aliased && crate::texture::title_written(t) {
                 crate::texture::upload(list, *resource as This, t);
             }
             let mips = desc.as_ref().and_then(|d| crate::descriptor::host::srv_mips(t, d));

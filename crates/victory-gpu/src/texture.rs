@@ -481,6 +481,202 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     Some(s)
 }
 
+/// The copy buffer of one placed view [`alias`] keeps up to date: the
+/// written texture's subresource footprints and the view texture's, which
+/// lie at the same offsets.
+struct Through {
+    buffer: ID3D12Resource,
+    parts: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+}
+
+// SAFETY: a device-local buffer only lists record copies with.
+unsafe impl Send for Through {}
+// SAFETY: as above.
+unsafe impl Sync for Through {}
+
+/// The copy buffers of [`alias`], by the placed view's texture.
+static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+
+/// At most this many subresources (levels times layers) are copied.
+const ALIAS_PARTS: u32 = 54;
+
+/// Brings `placed`, the texture of a view the title placed in the memory
+/// of `source` in another format (`crate::resource::alias_of`), up to date
+/// with what the host wrote to `source`: every level and layer's texels are
+/// copied as they are, through a buffer (the host copies between two
+/// formats of one texel width in no other way). Recorded the first time the
+/// list reads the view and again whenever the list moved `source` to
+/// another state since (wrote it, or read it itself). Leaves `placed` in
+/// the copy destination state. False if the copy cannot be made: the caller
+/// fills the texture from title memory, as before.
+/// Ported from fxceless/victory-port (GPL-3.0) `texture::alias`.
+pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+    const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    let (Some(to), Some(from)) = (
+        crate::resource::host_resource(placed),
+        crate::resource::host_resource(source),
+    ) else {
+        return false;
+    };
+    let Some(host) = host() else { return false };
+    let through = {
+        let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
+        if let Some(through) = map.get(&(placed as usize)) {
+            through.clone()
+        } else {
+            // SAFETY: live textures.
+            let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+            // Levels times layers (a volume's slices are one part).
+            let count = |d: &D3D12_RESOURCE_DESC| {
+                let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                    1
+                } else {
+                    u32::from(d.DepthOrArraySize)
+                };
+                u32::from(d.MipLevels) * layers
+            };
+            let parts = count(&of_from);
+            if parts == 0 || parts > ALIAS_PARTS || parts != count(&of_to) {
+                return false;
+            }
+            let mut rows =
+                [(); 2].map(|()| vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize]);
+            let mut bytes = [0u64; 2];
+            // SAFETY: plain queries; the out pointers hold `parts` layouts each.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &of_from,
+                    0,
+                    parts,
+                    0,
+                    Some(rows[0].as_mut_ptr()),
+                    None,
+                    None,
+                    Some(&mut bytes[0]),
+                );
+                host.device.GetCopyableFootprints(
+                    &of_to,
+                    0,
+                    parts,
+                    0,
+                    Some(rows[1].as_mut_ptr()),
+                    None,
+                    None,
+                    Some(&mut bytes[1]),
+                );
+            }
+            let alike = rows[0].iter().zip(&rows[1]).all(|(a, b)| {
+                let (fa, fb) = (a.Footprint, b.Footprint);
+                a.Offset == b.Offset
+                    && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
+                        == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+            });
+            if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                return false;
+            }
+            let Some(buffer) = host.default_buffer(bytes[0]) else {
+                return false;
+            };
+            crate::host::name(&buffer, || {
+                format!(
+                    "alias copy {}x{} f{} to f{}",
+                    of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
+                )
+            });
+            tracing::info!(
+                view = ?placed,
+                texture = ?source,
+                width = of_from.Width,
+                height = of_from.Height,
+                parts,
+                written_as = of_from.Format.0,
+                read_as = of_to.Format.0,
+                "a view placed in the memory of a texture the host writes, in another format: read from that texture by a copy on the host"
+            );
+            let [of_written, of_read] = rows;
+            let through = Arc::new(Through {
+                buffer,
+                parts: of_written.into_iter().zip(of_read).collect(),
+            });
+            map.insert(placed as usize, through.clone());
+            through
+        }
+    };
+    let first = list.first_use(placed as usize);
+    // The source's first use in the list records no barrier (its prelude
+    // brings it to the state); a use in another way since the last copy
+    // shows as a change of state.
+    let mut before: Option<u32> = None;
+    list.transition(source, COPY_SOURCE, None, |texture, mip, was, now| {
+        let barrier = crate::host::transition_subresource(
+            texture,
+            mip,
+            D3D12_RESOURCE_STATES(was as i32),
+            D3D12_RESOURCE_STATES(now as i32),
+        );
+        // SAFETY: an open list and a live texture.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        before = Some(before.unwrap_or(0) | was);
+    });
+    if !first && before.is_none() {
+        return true;
+    }
+    crate::list::ensure_state(list, placed, COPY_DEST);
+    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: index as u32,
+        },
+    };
+    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: *row,
+        },
+    };
+    let (common, read, written) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+    );
+    #[cfg(feature = "diagnostics")]
+    crate::draw::op_note(|| format!("alias copy of {source:?} into {placed:?}"));
+    // SAFETY: an open list and live resources; the buffer is as big as the
+    // footprints and rests in the common state between copies.
+    unsafe {
+        list.list
+            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+        for (index, (of_written, _)) in through.parts.iter().enumerate() {
+            list.list
+                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+        }
+        list.list
+            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+        for (index, (_, of_read)) in through.parts.iter().enumerate() {
+            list.list
+                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+        }
+        list.list
+            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+    }
+    list.keep(&through.buffer);
+    // A draw that also writes the source needs it in that state again; the
+    // next read of the alias then copies once more, as it must after a write.
+    if let Some(before) = before
+        && before & TARGET_OR_UNORDERED != 0
+    {
+        crate::list::ensure_state(list, source, before & TARGET_OR_UNORDERED);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

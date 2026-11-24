@@ -1277,13 +1277,98 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+    } else if !fills(&desc) {
+        let at = std::ptr::from_ref::<Resource>(&resource) as usize;
+        TARGETS_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(resource.data() as u64, at);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+}
+
+/// The title textures the host renders to or writes (targets, depth,
+/// unordered access), by the address of their memory: what a view the
+/// title places in that memory in another format shows ([`alias_of`]). A
+/// texture leaves the table before it is freed.
+#[cfg(windows)]
+static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether a texture described by `desc` takes its contents from title
+/// memory: one the host neither renders to nor writes.
+#[cfg(windows)]
+fn fills(desc: &ResourceDesc) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// For `this`, a texture made for a view the title placed in memory
+/// ([`texture_at`]): the title texture the host writes that lies in the
+/// same memory, if it has the same size, levels and layers and texels of
+/// the same width. The title packs light as R9G9B9E5 into R32_UINT textures
+/// with compute shaders (which cannot write R9G9B9E5) and samples them
+/// through R9G9B9E5 views placed at the textures' addresses: the sky, the
+/// sky and light probes, the bounced light. On the host those are two
+/// textures, and the placed one was filled from title memory, which nothing
+/// writes: everything read through such a view was black.
+/// Ported from fxceless/victory-port (GPL-3.0) `alias_of`.
+/// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures of
+/// one level and one layer.
+#[cfg(windows)]
+pub(crate) fn alias_of(this: This) -> Option<This> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if this.is_null()
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+    {
+        return None;
+    }
+    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let whole =
+        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
+    let r = resource(this);
+    // A level count of 0 asks for a full chain: not counted here.
+    let one = |d: &ResourceDesc| {
+        d.dimension != BUFFER
+            && d.mip_levels >= 1
+            && d.depth_or_array_size >= 1
+            && (whole || (d.mip_levels == 1 && d.depth_or_array_size == 1))
+            && d.sample_count <= 1
+    };
+    if !fills(&r.desc) || !one(&r.desc) {
+        return None;
+    }
+    // Under the table's lock: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let other = *targets.get(&(r.data() as u64))?;
+    if other == this as usize {
+        return None;
+    }
+    let o = resource(other as This);
+    const DEPTH: u32 = 0x2;
+    let same = one(&o.desc)
+        && o.desc.dimension == r.desc.dimension
+        && o.desc.width == r.desc.width
+        && o.desc.height == r.desc.height
+        && o.desc.mip_levels == r.desc.mip_levels
+        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
+        && o.desc.flags & DEPTH == 0
+        && target_format(o.desc.format) == o.desc.format
+        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
+    same.then_some(other as This)
 }
 
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // Out of the table of written textures first ([`alias_of`]).
+        if !fills(&self.desc) && self.desc.dimension != BUFFER {
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            let at = self.data() as u64;
+            if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                targets.remove(&at);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if self
             .host
@@ -1577,6 +1662,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     );
     if made != S_OK {
         return None;
+    }
+    // A placed view's texture is no written texture of that memory, even
+    // with a target flag in its description ([`alias_of`]).
+    {
+        let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if targets.get(&address) == Some(&(out as usize)) {
+            targets.remove(&address);
+        }
     }
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     map.insert(
