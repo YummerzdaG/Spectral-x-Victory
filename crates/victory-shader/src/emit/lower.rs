@@ -7712,6 +7712,8 @@ impl<'a> Lower<'a> {
             }
             self.s.m.set_phi(v, incoming);
         }
+        // Back in their order, so the rules below emit as they always did.
+        rest.reverse();
         self.pending_masks = rest;
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
