@@ -201,7 +201,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
             StageIo::Ps {
-                rsrc2: 0,
                 inputs, input_addr, ..
             },
             HwStage::Ps,

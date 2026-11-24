@@ -1132,7 +1132,13 @@ mod tests {
             0x5002_0480, // v_add_co_ci_u32 v1, vcc, 0, v2, vcc
         ];
         let e = stores_v1(&body).unwrap_err().to_string();
-        assert!(e.contains("a carry-in from an untracked mask"), "{e}");
+        // #1084 tests the lane's own bit of an untracked mask: the join's
+        // mask is then refused as a lane mask read as data.
+        assert!(
+            e.contains("a carry-in from an untracked mask")
+                || e.contains("a lane mask read as data"),
+            "{e}"
+        );
     }
 
     #[test]
