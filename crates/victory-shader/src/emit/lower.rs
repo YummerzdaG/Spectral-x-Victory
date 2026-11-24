@@ -6485,8 +6485,10 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates, each direction
             // packed into `spatial.div_ceil(2)` VGPRs when `a16` is set.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
+            // A cube's gradients are of the face coordinates (s, t).
+            let graded = if kind == 5 { 2 } else { spatial };
             let grad_dir_words = if op == 63 {
-                if *a16 { spatial.div_ceil(2) } else { spatial }
+                if *a16 { graded.div_ceil(2) } else { graded }
             } else {
                 0
             };
@@ -6505,9 +6507,10 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
+            let face = cs[2];
             if kind == 5 {
-                if *unorm || op == 63 || op == 81 {
-                    return Err("a cube sample with texel coordinates, gradients or a level query");
+                if *unorm || op == 81 {
+                    return Err("a cube sample with texel coordinates or a level query");
                 }
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
@@ -6595,11 +6598,19 @@ impl<'a> Lower<'a> {
                 }
                 63 => {
                     let mut g = vec![fu; 6];
-                    for k in 0..spatial {
+                    for k in 0..graded {
                         let x = addr_packed(self, whole, k)?;
                         g[k] = to_float(self, x);
                         let y = addr_packed(self, whole + grad_dir_words, k)?;
                         g[3 + k] = to_float(self, y);
+                    }
+                    if kind == 5 {
+                        // Face gradients to the direction's, through the face's
+                        // linear part of `cube_direction`.
+                        let gx = self.cube_gradient(g[0], g[1], face);
+                        let gy = self.cube_gradient(g[3], g[4], face);
+                        g[..3].copy_from_slice(&gx);
+                        g[3..].copy_from_slice(&gy);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -6859,6 +6870,38 @@ impl<'a> Lower<'a> {
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
+        ];
+        table.map(|row| {
+            let mut r = row[0];
+            for (n, &x) in row.iter().enumerate().skip(1) {
+                let kn = self.s.m.i32(n as u32);
+                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                r = self.s.m.select(c, is, x, r);
+            }
+            r
+        })
+    }
+
+    /// The change of [`Self::cube_direction`] for a change (ds, dt) of the
+    /// face coordinates on `face`: u and v move by twice as much, the major
+    /// axis not at all.
+    fn cube_gradient(&mut self, ds: V, dt: V, face: V) -> [V; 3] {
+        let c = self.cur;
+        let two = self.s.m.f32(2.0f32.to_bits());
+        let du = self.s.m.bin(c, Bin::Mul, ds, two);
+        let dv = self.s.m.bin(c, Bin::Mul, dt, two);
+        let z = self.s.m.f32(0x8000_0000);
+        let (ndu, ndv) = (
+            self.s.m.bin(c, Bin::Sub, z, du),
+            self.s.m.bin(c, Bin::Sub, z, dv),
+        );
+        let zero = self.s.m.f32(0);
+        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        // Per face +x, -x, +y, -y, +z, -z, as in `cube_direction`.
+        let table = [
+            [zero, zero, du, du, du, ndu],
+            [ndv, ndv, zero, zero, ndv, ndv],
+            [ndu, du, dv, ndv, zero, zero],
         ];
         table.map(|row| {
             let mut r = row[0];
