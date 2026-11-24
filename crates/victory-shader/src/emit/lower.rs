@@ -20,6 +20,8 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
+mod bvh;
+
 type Why = &'static str;
 
 #[derive(Debug, Clone, Copy)]
@@ -5973,6 +5975,9 @@ impl<'a> Lower<'a> {
     }
 
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        if inst.name().starts_with("image_bvh") {
+            return self.bvh(inst, b, i);
+        }
         let Fields::Image {
             data,
             addr,
