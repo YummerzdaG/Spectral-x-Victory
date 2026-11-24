@@ -507,6 +507,16 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host mesh pipeline");
+            tracing::debug!(
+                ?shaders,
+                depth = ?g.depth,
+                dsv = g.depth_format.0,
+                targets = ?&g.targets.RTFormats[..g.targets.NumRenderTargets.min(8) as usize],
+                blend = ?&g.blend.RenderTarget[..g.targets.NumRenderTargets.clamp(1, 8) as usize],
+                sample_mask = g.sample_mask,
+                cull = g.rasterizer.CullMode.0,
+                "host mesh state"
+            );
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
