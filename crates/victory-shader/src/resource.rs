@@ -38,6 +38,13 @@ pub struct Address {
 /// offset is then the byte offset in the code.
 pub const CODE: usize = usize::MAX;
 
+/// [`Address::param`] of an address held in data, in a program that
+/// traverses BVHs (`image_bvh*`): the console's ray-tracing code computes
+/// BVH addresses from constants and from the BVHs themselves. The lowering
+/// reads the address from the access's own registers when it runs
+/// (PORTPort/DESIGN_raytracing.md, stage 2); `offset` and `dynamic` are unused.
+pub const RAW: usize = usize::MAX - 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -52,6 +59,10 @@ pub enum Source {
     },
     /// Fixed in the code (an immediate sampler, say).
     Constant(Vec<u32>),
+    /// A BVH descriptor (`image_bvh*`) built in SGPRs around an address held
+    /// in data: its words are read from the registers when the access runs
+    /// (see [`RAW`]).
+    Raw,
     /// Chosen by control flow: one source per predecessor of `block`, in
     /// [`crate::ir::Block::preds`] order.
     Phi { block: usize, args: Vec<Source> },
@@ -136,6 +147,9 @@ pub struct Waterfall {
     /// The `v_readfirstlane_b32` results they compare, each the lane's own
     /// source dword.
     pub reads: Vec<Value>,
+    /// Descriptor loads at a table offset among `reads` (the console
+    /// compiler's form): each lane loads its own entry.
+    pub loads: Vec<Site>,
 }
 
 /// Traces every descriptor and scalar address of `p`, which runs as
@@ -165,6 +179,17 @@ pub fn track(
     // Group accesses in the same loop so a shared mask can select several
     // descriptors together.
     let mut first_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+    // A program that traverses BVHs reads them at addresses it computes
+    // from data: those accesses are [`RAW`].
+    let traverses = p
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh")));
+    let raw = |what: &'static str| traverses && what.starts_with("an address");
+    // The console compiler's waterfall reads the first lane's table offset
+    // and loads that entry: accesses, offset reads and loads by block.
+    let mut offset_at =
+        std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>, Vec<Site>)>::new();
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
             let site = (b, i);
@@ -173,9 +198,20 @@ pub fn track(
                 what,
             };
             let mut first_lane = Vec::new();
+            let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = match t.descriptor(inst, op, b) {
+                    Err(_) if inst.name().starts_with("image_bvh") => Source::Raw,
+                    other => other.map_err(fail)?,
+                };
                 first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
+                if let Source::Loaded { load, .. } = source
+                    && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
+                    && let Some(Term::Value(v)) = a.dynamic.map(|d| t.origin(d))
+                    && t.first_lane_source(v).is_some()
+                {
+                    offset.push((v, load));
+                }
                 out.descriptors.push(Descriptor { site, role, source });
                 Ok(())
             };
@@ -196,7 +232,14 @@ pub fn track(
                     soffset,
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
-                    let address = t.smem_address(inst, base, *offset, soffset).map_err(fail)?;
+                    let address = match t.smem_address(inst, base, *offset, soffset) {
+                        Err(what) if raw(what) => Address {
+                            param: RAW,
+                            offset: 0,
+                            dynamic: None,
+                        },
+                        other => other.map_err(fail)?,
+                    };
                     out.scalar.push((site, address));
                 }
                 Fields::Flat {
@@ -205,9 +248,15 @@ pub fn track(
                     offset,
                     ..
                 } if inst.name().starts_with("global_") => {
-                    let address = t
-                        .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
-                        .map_err(fail)?;
+                    let address = match t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                    {
+                        Err(what) if raw(what) => Address {
+                            param: RAW,
+                            offset: 0,
+                            dynamic: None,
+                        },
+                        other => other.map_err(fail)?,
+                    };
                     out.scalar.push((site, address));
                 }
                 _ => {}
@@ -217,10 +266,19 @@ pub fn track(
                 accesses.push(i);
                 reads.extend(first_lane);
             }
+            if !offset.is_empty() {
+                let (accesses, reads, loads) = offset_at.entry(b).or_default();
+                accesses.push(i);
+                for (v, load) in offset {
+                    reads.push(v);
+                    loads.push(load);
+                }
+            }
         }
     }
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
+    out.code_pointers = t.code_pointers.get();
     if t.lanes.is_none() {
         return Ok(out);
     }
@@ -236,7 +294,17 @@ pub fn track(
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
     }
-    out.code_pointers = t.code_pointers.get();
+    // Unproven, an offset read stays the first lane's (one uniform entry),
+    // which is what the hardware reads outside a waterfall loop.
+    for (block, (accesses, mut reads, loads)) in offset_at {
+        reads.sort_unstable();
+        reads.dedup();
+        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+            out.waterfall.compares.extend(proof.compares);
+            out.waterfall.reads.extend(proof.reads);
+            out.waterfall.loads.extend(loads);
+        }
+    }
     Ok(out)
 }
 
@@ -938,11 +1006,7 @@ impl<'a> Tracer<'a> {
         joins: &mut Vec<usize>,
         known: &mut Known,
     ) -> Result<Option<Source>, &'static str> {
-        let phi_of = |w: &Term| match *w {
-            Term::Value(v) => self.phis[v.0 as usize],
-            Term::Const(_) => None,
-        };
-        let Some((block, _)) = words.iter().find_map(phi_of) else {
+        let Some((block, _)) = words.iter().find_map(|&w| self.phi_site(w)) else {
             return Ok(None);
         };
         if words
@@ -2364,6 +2428,64 @@ pub(crate) mod tests {
         0xBF81_0000, // s_endpgm
     ];
 
+    /// The console compiler's waterfall (the title's ray-tracing
+    /// resolve and others): each lane holds its entry's byte offset in the
+    /// table at s0 (v7 = (lane & 1) * 32); the loop reads the first active
+    /// lane's offset, narrows EXEC to the lanes with the same one
+    /// (`v_cmpx_eq_u32`), loads that entry with `s_load_dwordx8` and samples,
+    /// then drops those lanes (`s_andn2_wrexec_b32`). The sample goes to the
+    /// buffer at dword 16 of the table, at lane * 4.
+    pub(crate) const WATERFALL_INDEXED_WAVE32: &[u32] = &[
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0203,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[6:7], 0x0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+        0x7E06_0302, // v_mov_b32 v3, v2
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE97_037E, // s_mov_b32 s23, exec_lo
+        0xBE95_037E, // s_mov_b32 s21, exec_lo
+        0x7E28_0507, // 0x40: v_readfirstlane_b32 s20, v7
+        0x7DA4_0E14, // v_cmpx_eq_u32 exec_lo, s20, v7
+        0xF40C_0302,
+        0x2800_0000, // s_load_dwordx8 s[12:19], s[4:5], s20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+        0xBF89_FFF6, // s_cbranch_execnz -> 0x40
+        0xBEFE_0317, // s_mov_b32 exec_lo, s23
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    #[test]
+    fn the_console_waterfall_over_a_first_lane_offset_is_one() {
+        let r = waterfall(WATERFALL_INDEXED_WAVE32, false).unwrap();
+        let image = r
+            .descriptors
+            .iter()
+            .find(|d| d.role == Role::Resource)
+            .unwrap();
+        let Source::Loaded { load, first: 0 } = image.source else {
+            panic!("{:?}", image.source)
+        };
+        let (_, address) = r.scalar.iter().find(|s| s.0 == load).unwrap();
+        assert!(address.dynamic.is_some(), "{address:?}");
+        assert_eq!(r.waterfall.compares.len(), 1);
+        assert_eq!(r.waterfall.reads.len(), 1);
+        assert_eq!(r.waterfall.loads, [load]);
+    }
+
     /// [`WATERFALL_JOINED_WAVE32`] with other sources on each path: lanes
     /// below 16 load table entry (lane & 1) with two `global_load_dwordx4`,
     /// the others pick per lane with `v_cndmask_b32` (lanes below 24 the
@@ -3088,5 +3210,55 @@ pub(crate) mod tests {
         assert_eq!(table_offset(&r, other), 0x20);
         assert_eq!(r.waterfall.compares.len(), 2);
         assert_eq!(r.waterfall.reads.len(), 4);
+    }
+
+    /// A BVH address read from memory (a TLAS address in a table, then a
+    /// header field at it), and a BVH descriptor built around it, as the title's
+    /// ray-tracing programs do: [`RAW`] and [`Source::Raw`] there, an error
+    /// in a program that does not traverse BVHs.
+    #[test]
+    fn data_addresses_are_raw_only_in_programs_that_traverse_bvhs() {
+        let mut words = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0x3D << 26 | 1 << 18 | 2 << 6,
+            125 << 25, // s_load_dwordx2 s[2:3], s[0:1], 0
+            0x3D << 26 | 4 << 6 | 1,
+            125 << 25 | 0x30, // s_load_dword s4, s[2:3], 0x30
+            0xBE88_0304, // s_mov_b32 s8, s4
+            0xBE89_03FF,
+            0x8000_0000, // s_mov_b32 s9, 0x80000000
+            0xBE8A_03C1, // s_mov_b32 s10, -1
+            0xBE8B_03FF,
+            0x8900_03FF, // s_mov_b32 s11, 0x890003ff
+        ];
+        let tail = words.len();
+        // image_bvh_intersect_ray v[12:15], v[0:10], s[8:11]
+        words.extend([
+            0x3C << 26 | (0xE6 & 0x7F) << 18 | 1 << 15 | 1 << 12 | 0xF << 8 | 1,
+            2 << 16 | 12 << 8,
+        ]);
+        words.push(S_ENDPGM);
+        let layout = [param(Table, 0, 1)];
+        let r = track_words(&words, &layout, HwStage::Cs);
+        let raw: Vec<_> = r.scalar.iter().filter(|s| s.1.param == RAW).collect();
+        assert_eq!(raw.len(), 1, "the header read is raw: {:?}", r.scalar);
+        assert!(
+            r.scalar.iter().any(|s| s.1.param == 0),
+            "the table read is not: {:?}",
+            r.scalar
+        );
+        let bvh = r.descriptors.iter().find(|d| d.role == Role::Resource).unwrap();
+        assert!(
+            !matches!(bvh.source, Source::Loaded { .. } | Source::Phi { .. }),
+            "the BVH descriptor is not a heap's: {:?}",
+            bvh.source
+        );
+
+        let mut plain = words[..tail].to_vec();
+        plain.push(S_ENDPGM);
+        let code: Vec<u8> = plain.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert!(format!("{err}").contains("an address"), "{err}");
     }
 }

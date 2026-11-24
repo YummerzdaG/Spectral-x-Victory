@@ -65,9 +65,25 @@ void main(uint3 id : SV_DispatchThreadID) {
         cost = g.x * g.y * g.z * 128;
         args.Store3(at, g);
     }
-    uint before;
-    budget.InterlockedAdd(0, cost, before);
-    if (before >= BUDGET || before + cost > BUDGET) {
+    // Only work that runs takes budget (#583): a rejected record adding its
+    // cost made the 32-bit word wrap, after which huge records passed.
+    uint cur = budget.Load(0);
+    bool keep = false;
+    if (cost == 0) {
+        keep = cur < BUDGET;
+    } else {
+        [allow_uav_condition]
+        while (cur < BUDGET && cost <= BUDGET - cur) {
+            uint prev;
+            budget.InterlockedCompareExchange(0, cur, cur + cost, prev);
+            if (prev == cur) {
+                keep = true;
+                break;
+            }
+            cur = prev;
+        }
+    }
+    if (!keep) {
         // Draws keep their layout with no vertices; groups become zero.
         args.Store(at, 0);
     }

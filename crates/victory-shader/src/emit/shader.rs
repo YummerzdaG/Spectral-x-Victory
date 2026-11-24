@@ -15,6 +15,10 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where the host's runtime stride table is bound: `t0` in this space
 /// (one `u32` element stride per view-heap slot).
 pub const STRIDE_SPACE: u32 = 2;
+/// Where the host's BVH window table is bound: `t0` in this space (a raw
+/// buffer: entry 0 a sentinel, then 16-byte entries `{start low, start high,
+/// bytes, view-heap slot}` sorted by start; see `lower::window`).
+pub const BVH_WINDOW_SPACE: u32 = 3;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -22,8 +26,13 @@ pub(crate) mod flags {
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const WAVE_OPS: u64 = 1 << 19;
+    pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_INT64_ON_TYPED_RESOURCE: u64 = 1 << 27;
+    /// DXIL 1.2 native 16-bit data types and buffer operations (SM 6.2+).
+    /// DXIL: 16-bit types are used (with NATIVE_LOW_PRECISION: native ones).
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
     pub const ATOMIC_INT64_ON_HEAP_RESOURCE: u64 = 1 << 32;
@@ -75,6 +84,7 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Handle of the runtime stride table (`t0`, [`STRIDE_SPACE`]), if read.
     pub stride_table: Option<V>,
+    pub bvh_window: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -149,6 +159,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             stride_table: None,
+            bvh_window: None,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -268,6 +279,31 @@ impl Shader {
         h
     }
 
+    /// The handle of the host's BVH window table (`t0` in
+    /// [`BVH_WINDOW_SPACE`]).
+    pub fn bvh_window_handle(&mut self) -> V {
+        if let Some(h) = self.bvh_window {
+            return h;
+        }
+        let z = self.m.i32(0);
+        let bind = [z, z, self.m.i32(BVH_WINDOW_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, z, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.bvh_window = Some(h);
+        h
+    }
+
     /// The handle of the host's runtime stride table (`t0` in
     /// [`STRIDE_SPACE`], a raw buffer of `u32` byte strides indexed by
     /// view-heap slot).
@@ -337,7 +373,7 @@ impl Shader {
     }
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when
-    /// the index may differ between lanes (`NonUniformResourceIndex`).
+    /// the index may differ between lanes (`NonUniformResourceIndex`, #566).
     /// Out-of-bounds indices (e.g. garbage/negative values from dropped
     /// passes) are clamped to slot 0 so `ResourceDescriptorHeap` /
     /// `SamplerDescriptorHeap` reads cannot page-fault the host GPU past the
@@ -383,6 +419,8 @@ impl Shader {
         LAST.with(|l| *l.borrow_mut() = summary);
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        container::separate_interpolation(&mut self.inputs);
+        container::separate_interpolation(&mut self.outputs);
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -394,6 +432,7 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || self.stride_table.is_some()
+            || self.bvh_window.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -448,7 +487,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || self.stride_table.is_some() {
+            if !self.root_srvs.is_empty() || self.stride_table.is_some() || self.bvh_window.is_some() {
                 let mut specs: Vec<(u32, u32)> = self
                     .root_srvs
                     .iter()
@@ -456,6 +495,9 @@ impl Shader {
                     .collect();
                 if self.stride_table.is_some() {
                     specs.push((STRIDE_SPACE, 0));
+                }
+                if self.bvh_window.is_some() {
+                    specs.push((BVH_WINDOW_SPACE, 0));
                 }
                 let ty = self
                     .m
@@ -667,6 +709,12 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_INT64_ON_HEAP_RESOURCE != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::BARYCENTRICS != 0 {
+            features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

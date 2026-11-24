@@ -69,9 +69,17 @@ impl Lower<'_> {
             .descriptors
             .get(&(site, false))
             .ok_or("an untracked BVH")?;
-        let h = match src {
-            Source::Loaded { .. } | Source::Phi { .. } => self.handle(site, src, false, (11, 0))?,
-            _ => return Err("a BVH descriptor outside the heaps"),
+        // A heap view starts at the BVH; a descriptor built in SGPRs around
+        // an address held in data (the title sets every field but the base
+        // with constants) is found in the BVH window.
+        let (h, base) = match src {
+            Source::Loaded { .. } | Source::Phi { .. } => {
+                (self.handle(site, src, false, (11, 0))?, None)
+            }
+            _ => {
+                let (h, base, hit) = self.raw_bvh(inst)?;
+                (h, Some((base, hit)))
+            }
         };
         let word = |l: &mut Self, k: usize| -> Result<V, Why> {
             let v = inst.read(Reg::V(regs[k])).ok_or("a BVH ray")?;
@@ -110,6 +118,13 @@ impl Lower<'_> {
         if let Some(hi) = high {
             let up = self.s.m.cmp(c, pred::NE, hi, zero);
             far = self.s.m.bin(c, Bin::Or, far, up);
+        }
+        if let Some((base, hit)) = base {
+            // The node is that far past the BVH's start in its window view.
+            off = self.s.m.bin(c, Bin::Add, base, off);
+            let t = self.s.m.bool(true);
+            let miss = self.s.m.bin(c, Bin::Xor, hit, t);
+            far = self.s.m.bin(c, Bin::Or, far, miss);
         }
         let nowhere = m(self, NOWHERE);
         off = self.s.m.select(c, far, nowhere, off);
