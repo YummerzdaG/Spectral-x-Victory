@@ -29,8 +29,13 @@ use crate::host::{HostList, host};
 use crate::shadow::Shadow;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)"
-cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint unused; };
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Record : register(b0) {
+    uint kind; uint stride; uint records; uint unused;
+    // Nonzero: `count` (the title's count buffer) bounds the records.
+    uint has_count; uint unused2;
+};
+ByteAddressBuffer count : register(t0);
 RWByteAddressBuffer args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
@@ -41,7 +46,15 @@ static const uint GROUPS = 1u << 20;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= records) return;
+    // Only the records ExecuteIndirect will run: past the title's count the
+    // slots hold whatever the memory did (often all ones, 65,535 groups
+    // each once clamped), and charging them emptied later draws (#1496;
+    // from fxceless's clamp). They are neither read nor charged.
+    uint live = records;
+    if (has_count != 0) {
+        live = min(live, count.Load(0));
+    }
+    if (id.x >= live) return;
     uint at = id.x * stride;
     uint cost;
     if (kind <= 1) {
@@ -173,6 +186,7 @@ pub(crate) fn clamp_uav(
     shadow: &Arc<Shadow>,
     gpu: u64,
     (kind, stride, records): (u32, u32, u32),
+    count: Option<u64>,
 ) -> bool {
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else {
         return false;
@@ -190,15 +204,17 @@ pub(crate) fn clamp_uav(
         format!("indirect clamp of {records} records of kind {kind}, stride {stride}, at {gpu:#x}")
     });
     let l = &list.list;
-    let constants = [kind, stride, records, 0];
+    let constants = [kind, stride, records, 0, u32::from(count.is_some()), 0];
     // SAFETY: an open list; our root signature, pipeline and a live buffer
     // the caller's list holds.
     unsafe {
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-        l.SetComputeRootUnorderedAccessView(1, gpu);
-        l.SetComputeRootUnorderedAccessView(2, budget);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        // Without a count the SRV is not read; any live address will do.
+        l.SetComputeRootShaderResourceView(1, count.unwrap_or(gpu));
+        l.SetComputeRootUnorderedAccessView(2, gpu);
+        l.SetComputeRootUnorderedAccessView(3, budget);
         l.Dispatch(records.div_ceil(64), 1, 1);
         l.ResourceBarrier(&[uav_barrier()]);
     }
@@ -217,8 +233,9 @@ pub(crate) fn bound(
     shadow: &Arc<Shadow>,
     gpu: u64,
     spec: (u32, u32, u32),
+    count: Option<u64>,
 ) -> bool {
-    if !clamp_uav(list, shadow, gpu, spec) {
+    if !clamp_uav(list, shadow, gpu, spec, count) {
         return false;
     }
     // Transition shadow buffer to readable state (contains INDIRECT_ARGUMENT 0x200) for ExecuteIndirect.
