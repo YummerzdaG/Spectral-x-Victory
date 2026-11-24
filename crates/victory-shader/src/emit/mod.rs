@@ -88,6 +88,7 @@ pub mod host;
 #[cfg(all(test, windows))]
 mod lane_read_loop_tests;
 mod lower;
+pub use lower::with_mesh_pos_guard;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
