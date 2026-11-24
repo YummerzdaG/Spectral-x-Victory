@@ -80,6 +80,35 @@ fn readable(at: u64, len: u64) -> bool {
     true
 }
 
+/// The address ranges [`rehydrate_inputs_unreadable`] checks, as text.
+///
+/// # Safety
+/// As there, and those ranges readable.
+unsafe fn rehydrate_ranges(d: *const u8) -> String {
+    // SAFETY: the caller's.
+    let (dst, n, descs) = unsafe { (u64_at(d, 0), u32_at(d, 16), u64_at(d, 24)) };
+    // SAFETY: as above.
+    let units = u64::from(unsafe { u32_at(dst as *const u8, 4) });
+    let mut out = format!("structure {dst:#x}+{:#x}", 64 * (units + 1));
+    for g in 0..u64::from(n) {
+        let at = (descs + 56 * g) as *const u8;
+        // SAFETY: as above.
+        let (ixf, vf, ic, vc, ib, vb, vs) = unsafe {
+            (
+                u32_at(at, 16),
+                u32_at(at, 20),
+                u32_at(at, 24),
+                u32_at(at, 28),
+                u64_at(at, 32),
+                u64_at(at, 40),
+                u64_at(at, 48),
+            )
+        };
+        out += &format!("; g{g} if {ixf} ib {ib:#x} x{ic} vf {vf} vb {vb:#x} x{vc} stride {vs}");
+    }
+    out
+}
+
 /// What the CPU rehydration of the description at `d` reads, all readable:
 /// None, or the name of the first buffer that is not.
 ///
@@ -546,6 +575,13 @@ extern "system-unwind" fn rehydrate(
                             // Already rehydrated (a list submitted again).
                             (2, 0, before, before)
                         } else {
+                            static SHOWN: AtomicU64 = AtomicU64::new(0);
+                            if SHOWN.fetch_add(1, Ordering::Relaxed) < 64 {
+                                // SAFETY: our copy; its ranges were checked readable.
+                                tracing::info!(target: "bvh", "bvh cpu rehydrate inputs: {}", unsafe {
+                                    rehydrate_ranges(d.as_ptr())
+                                });
+                            }
                             let r = g(builder as This, device as *mut u8, d.as_ptr());
                             // SAFETY: as above.
                             let after = unsafe { u32_at(dst, 0) };
