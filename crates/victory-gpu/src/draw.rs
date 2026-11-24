@@ -449,6 +449,23 @@ impl State {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 continue;
             };
+            if !crate::host::renders_to(texture) {
+                once!(
+                    resource = format_args!("{:#x}", record.resource as usize),
+                    "render target the host cannot render to: a null view in its slot"
+                );
+                // A typed null view keeps the slot (#1613; the train binds
+                // address 0 as one in `bind_targets`).
+                let null = record.desc().unwrap_or(
+                    windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC {
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                        ViewDimension: windows::Win32::Graphics::Direct3D12::D3D12_RTV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    },
+                );
+                self.targets.push((0, Some(null), None));
+                continue;
+            }
             let desc = record.desc();
             let mips = crate::descriptor::rtv_mips(texture, desc.as_ref());
             self.targets.push((record.resource as usize, desc, mips));
