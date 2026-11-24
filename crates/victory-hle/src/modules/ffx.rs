@@ -38,6 +38,11 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static TRACE: AtomicBool = AtomicBool::new(false);
 /// `f32` bits of the render scale; 0 = the title's own choice.
 static RENDER_SCALE: AtomicU32 = AtomicU32::new(0);
+/// Upscale dispatches go to DLSS (until one fails, then FSR again).
+static DLSS: AtomicBool = AtomicBool::new(false);
+/// The DLSS feature the title's upscale context asks for.
+static DLSS_CREATE: std::sync::Mutex<Option<victory_gpu::dlss::Create>> =
+    std::sync::Mutex::new(None);
 
 /// Answer for the title's FidelityFX loader. Must be called before the
 /// title's imports are bound (the module table is built once).
@@ -45,6 +50,13 @@ pub fn install(trace: bool, render_scale: Option<f32>) {
     INSTALLED.store(true, Ordering::Relaxed);
     TRACE.store(trace, Ordering::Relaxed);
     RENDER_SCALE.store(render_scale.map_or(0, f32::to_bits), Ordering::Relaxed);
+}
+
+/// Hands upscale dispatches to DLSS: `dll` is the user's `nvngx_dlss.dll`,
+/// `data` NGX's folder for logs. Call with [`install`].
+pub fn use_dlss(dll: Option<std::path::PathBuf>, data: std::path::PathBuf) {
+    victory_gpu::dlss::configure(dll, data);
+    DLSS.store(true, Ordering::Relaxed);
 }
 
 pub fn installed() -> bool {
@@ -259,6 +271,11 @@ pub extern "system" fn ffxCreateContext(
         if render_scale().is_some() {
             c.max_render = c.max_upscale;
         }
+        *DLSS_CREATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(victory_gpu::dlss::Create {
+            render: (c.max_render.width, c.max_render.height),
+            output: (c.max_upscale.width, c.max_upscale.height),
+            flags: victory_gpu::dlss::flags_from_fsr(c.flags),
+        });
     } else {
         tracing::info!(chain = kinds(desc), "FidelityFX: create context");
     }
@@ -272,6 +289,9 @@ pub extern "system" fn ffxDestroyContext(context: *mut Context, memory: *const c
         return RETURN_NO_PROVIDER;
     };
     tracing::info!("FidelityFX: destroy context");
+    if DLSS.load(Ordering::Relaxed) {
+        victory_gpu::dlss::release_title_feature();
+    }
     (p.destroy)(context, memory)
 }
 
@@ -386,11 +406,59 @@ pub extern "system" fn ffxDispatch(context: *mut Context, desc: *const Header) -
                 }
                 tracing::info!(list = ?d.command_list, "FidelityFX:   command list");
             }
+            if DLSS.load(Ordering::Relaxed) && dlss(d, n) {
+                return RETURN_OK;
+            }
         } else if trace() && n < 64 {
             tracing::info!(chain = kinds(desc), "FidelityFX: dispatch");
         }
     }
     (p.dispatch)(context, desc)
+}
+
+/// DLSS in place of FSR for one upscale dispatch; false: FSR runs (DLSS
+/// is then off for the rest of the run).
+fn dlss(d: &DispatchUpscale, n: u64) -> bool {
+    let Some(create) = *DLSS_CREATE.lock().unwrap_or_else(|e| e.into_inner()) else {
+        DLSS.store(false, Ordering::Relaxed);
+        tracing::warn!("DLSS: an upscale dispatch before any upscale context; FSR runs");
+        return false;
+    };
+    // `VICTORY_DLSS_JITTER=-1` flips the jitter if the image swims.
+    static JITTER_SIGN: OnceLock<f32> = OnceLock::new();
+    let sign = *JITTER_SIGN.get_or_init(|| {
+        std::env::var("VICTORY_DLSS_JITTER")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .unwrap_or(1.0)
+    });
+    let u = victory_gpu::dlss::TitleUpscale {
+        color: d.color.resource,
+        depth: d.depth.resource,
+        motion_vectors: d.motion_vectors.resource,
+        exposure: d.exposure.resource,
+        reactive: d.reactive.resource,
+        output: d.output.resource,
+        jitter: [d.jitter[0] * sign, d.jitter[1] * sign],
+        mv_scale: d.motion_vector_scale,
+        render: (d.render_size.width, d.render_size.height),
+        reset: d.reset != 0,
+        frame_ms: d.frame_time_delta,
+        pre_exposure: d.pre_exposure,
+    };
+    match victory_gpu::dlss::upscale_title(d.command_list, create, &u) {
+        Ok(()) => {
+            if n == 0 || n.is_power_of_two() {
+                tracing::info!(n, render = ?u.render, "DLSS: upscaled in place of FSR");
+            }
+            true
+        }
+        Err(error) => {
+            DLSS.store(false, Ordering::Relaxed);
+            tracing::warn!(%error, "DLSS: not used; the title's FSR runs");
+            false
+        }
+    }
 }
 
 pub(crate) fn module() -> HleModule {
