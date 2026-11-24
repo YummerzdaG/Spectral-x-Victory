@@ -344,6 +344,26 @@ fn run_cases_on(
 
 #[test]
 fn scalar_buffer_load_uses_byte_offsets_with_a_raw_host_view() {
+    // The host's stride table holds a raw view's element size, 4.
+    assert_eq!(scalar_buffer_load_at_20(Stride::Raw, vec![4, 4]), 86, "byte offset 20 in the raw host view");
+}
+
+#[test]
+fn scalar_buffer_load_reads_bytes_of_a_structured_host_view() {
+    // The title's view is structured (16-byte elements, the stride the root
+    // signature declares): byte 20 is element 1, offset 4. Read through a
+    // raw handle, NVIDIA returned 0 (element 20, out of range).
+    assert_eq!(
+        scalar_buffer_load_at_20(Stride::Structured(16), vec![16, 4]),
+        86,
+        "byte offset 20 in the structured host view"
+    );
+}
+
+/// `s_buffer_load_dword` at byte 20 of a buffer whose descriptor carries
+/// stride 16, viewed on the host as `stride`, with the runtime stride table
+/// `strides` (per view heap slot, as the host fills it).
+fn scalar_buffer_load_at_20(stride: Stride, strides: Vec<u32>) -> u32 {
     let input = s_load_dwordx4(4, 0);
     let mut output = s_load_dwordx4(8, 0);
     output[1] |= 32; // second heap slot
@@ -408,25 +428,23 @@ fn scalar_buffer_load_uses_byte_offsets_with_a_raw_host_view() {
         .or_else(|_| Host::new(true))
         .expect("SM 6.6 device");
     let (root, pipeline) = host.compute_pipeline(&shader).unwrap();
+    let mut roots = vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))];
+    if shader.stride_table {
+        roots.push((1, Root::View { srv: true, data: strides }));
+    }
     let out = host
         .dispatch(
             &root,
             &pipeline,
             &Dispatch {
-                roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
-                views: &[
-                    View::Buffer {
-                        data: &data,
-                        stride: Stride::Raw,
-                    },
-                    View::RawUav(1),
-                ],
+                roots,
+                views: &[View::Buffer { data: &data, stride }, View::RawUav(1)],
                 samplers: &[],
                 groups: [1, 1, 1],
             },
         )
         .expect("dispatch scalar load");
-    assert_eq!(out[0], [86], "byte offset 20 in the raw host view");
+    out[0][0]
 }
 
 fn is_f16_nan(bits: u16) -> bool {
