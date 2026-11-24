@@ -57,7 +57,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     victory_profile::scope!("gpu", "watch writes", end.saturating_sub(start));
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = {
+        victory_profile::scope!("gpu", "watch journal lock");
+        JOURNAL.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let j = &mut *j;
     // Guarded blocks all still clean: nothing was written there, and the
     // answer is the journal's. Asking the kernel would fail (views are not
@@ -89,6 +92,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     tests::KERNEL_ASKED.with(|n| n.set(n.get() + 1));
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
+        victory_profile::scope!("gpu", "watch kernel", (last - first) * PAGE);
         GetWriteWatch(
             WRITE_WATCH_FLAG_RESET,
             (first * PAGE) as *const _,
@@ -172,8 +176,12 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    victory_profile::scope!("gpu", "watch guard", end - start);
     install();
-    let mut g = guards();
+    let mut g = {
+        victory_profile::scope!("gpu", "watch guards lock");
+        guards()
+    };
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // Asked under the lock: a remap in between would leave a stale view.
     if !g.views.contains(&first) {
@@ -224,10 +232,12 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
     };
+    victory_profile::scope!("gpu", "guard protect", (to - from) * BLOCK);
     if set(from, to) {
         note(g, from, to);
         return;
     }
+    victory_profile::scope!("gpu", "guard protect by block", to - from);
     for block in from..to {
         if set(block, block + 1) {
             note(g, block, block + 1);
