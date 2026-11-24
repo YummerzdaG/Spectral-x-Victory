@@ -20,6 +20,54 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::host::HostList;
+
+thread_local! {
+    /// While a stage's tables are walked (`State::tables`): whether that
+    /// stage's shader can store to buffers (`Translated::stores`).
+    static STORES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether a buffer range a shader names through an unordered access view
+/// is declared written (a snapshot before the submission, a compare and a
+/// copy back after) only if that shader's code can store to buffers. The
+/// title binds buffers its shaders only read through such views, and every
+/// range declared costs a snapshot and a compare of its bytes. On;
+/// `VICTORY_WRITE_SKIP=0` declares every such range, as before. Ported from
+/// fxceless/victory-port (GPL-3.0).
+///
+/// Diagnostics: `VICTORY_WRITE_SKIP_ALTERNATE=<seconds>` turns it on and
+/// off by turns, logging each turn with the ranges and bytes left out.
+fn write_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = write_skip_alternate() {
+        return on;
+    }
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
+}
+
+#[cfg(feature = "diagnostics")]
+static LEFT_OUT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg(feature = "diagnostics")]
+fn write_skip_alternate() -> Option<bool> {
+    static EVERY: std::sync::OnceLock<Option<(std::time::Instant, u64)>> = std::sync::OnceLock::new();
+    static TURN: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (since, every) = (*EVERY.get_or_init(|| {
+        let s: u64 = std::env::var("VICTORY_WRITE_SKIP_ALTERNATE").ok()?.parse().ok()?;
+        (s > 0).then(|| (std::time::Instant::now(), s))
+    }))?;
+    let turn = since.elapsed().as_secs() / every;
+    if TURN.swap(turn, Ordering::Relaxed) != turn {
+        tracing::info!(
+            "VICTORY_WRITE_SKIP_ALTERNATE: skipping {} (the last turn: {} ranges left out, {} MB left out)",
+            if turn % 2 == 0 { "on" } else { "off" },
+            LEFT_OUT[0].swap(0, Ordering::Relaxed),
+            LEFT_OUT[1].swap(0, Ordering::Relaxed) >> 20
+        );
+    }
+    Some(turn % 2 == 0)
+}
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
@@ -497,7 +545,9 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             self.table_failed = false;
+            STORES.set(t.stores);
             let made = self.tables(list, &t.used, compute);
+            STORES.set(true);
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
                 let n = DROPPED_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1532,7 +1582,17 @@ fn readable(list: &HostList, u: &UsedResource, view: &View) {
     {
         shadow.refresh(list, address, len);
         if u.kind == ResourceType::Uav {
-            shadow.gpu_writes(list, address, len);
+            // A shader that cannot store to buffers leaves the range as the
+            // title has it: nothing to find afterwards.
+            if STORES.get() || !write_skip() {
+                shadow.gpu_writes(list, address, len);
+            } else {
+                #[cfg(feature = "diagnostics")]
+                {
+                    LEFT_OUT[0].fetch_add(1, Ordering::Relaxed);
+                    LEFT_OUT[1].fetch_add(len, Ordering::Relaxed);
+                }
+            }
             list.transition_buffer(&shadow, UNORDERED_ACCESS);
         } else if u.kind == ResourceType::Cbv {
             list.transition_buffer(&shadow, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0 as u32);
