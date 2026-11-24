@@ -728,6 +728,26 @@ impl State {
                     once!("a shader reads the runtime stride table without a host view heap");
                 }
             }
+            if let Some(param) = stage.bvh_window {
+                let tables = (self.heaps[0] != 0)
+                    .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                    .flatten()
+                    .and_then(|h| crate::bvh_window::bind(list, h));
+                let Some((table, addresses)) = tables else {
+                    once!("a dispatch dropped: it reads the BVH window without a host view heap");
+                    return false;
+                };
+                // SAFETY: an open list; both tables live while lists that bound them may run.
+                unsafe {
+                    if compute {
+                        l.SetComputeRootShaderResourceView(param, table);
+                        l.SetComputeRootShaderResourceView(param + 1, addresses);
+                    } else {
+                        l.SetGraphicsRootShaderResourceView(param, table);
+                        l.SetGraphicsRootShaderResourceView(param + 1, addresses);
+                    }
+                }
+            }
         }
         true
     }
@@ -2487,6 +2507,7 @@ mod tests_pr644 {
         ];
         let mut stages = vec![Stage {
             stride_table: None,
+            bvh_window: None,
             shader: test_shader("compute", host_shader),
             user_data: Some(UserDataBind::Constants {
                 param: 0,

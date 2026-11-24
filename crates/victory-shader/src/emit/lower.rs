@@ -1395,7 +1395,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
-        let bvh_window = self.s.bvh_window.is_some();
+        let bvh_window = self.s.bvh_window.is_some() || self.s.bvh_as.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(cols) = &self.x.linked_cols {
             let elements = if self.s.pixel {
@@ -4529,6 +4529,11 @@ impl<'a> Lower<'a> {
             }
         }
         let Some((at, first)) = use_at else {
+            if self.reads_window() {
+                // An acceleration-structure SRV: its words give a BVH's
+                // address.
+                return self.as_words(inst, site, code, count);
+            }
             return Err("a descriptor read only as data");
         };
         let src = Source::Loaded { load: site, first };

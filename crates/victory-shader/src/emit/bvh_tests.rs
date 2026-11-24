@@ -596,13 +596,18 @@ const B: u64 = 0xD5_0000_0000;
 /// A compute shader that reads the BVH window the ways the title ray-tracing
 /// programs do: `s_load_dword` at `s[0:1] + 0x200` and at `s[2:3] + 4`,
 /// `global_load_dword` at `v[0:1] + 0x204` (v = s[0:1]), and one BVH step on
-/// a descriptor built around `s[0:1] >> 8`. The three words and the four of
-/// the step go to the UAV in heap slot 1.
+/// a descriptor built around `s[0:1] >> 8`, and `s_load_dword` at `+0x44` of
+/// the address an acceleration-structure SRV in table slot 5 names (its
+/// dwords read only as numbers). The three words, the four of the step and
+/// that word go to the UAV in heap slot 1.
 fn build_window() -> HostShader {
     let mut words = vec![0xBE85_0380u32]; // s_mov_b32 s5, 0
     words.extend(smem(0x02, 28, 4, 32)); // s_load_dwordx4 s[28:31], s[4:5], 32 (the UAV)
     words.extend(smem(0x00, 6, 0, 0x200)); // s_load_dword s6, s[0:1], 0x200
     words.extend(smem(0x00, 7, 2, 4)); // s_load_dword s7, s[2:3], 4
+    words.extend(smem(0x02, 12, 4, 0xA0)); // s_load_dwordx4 s[12:15], s[4:5], 0xa0 (slot 5)
+    words.extend(smem(0x00, 16, 12, 0x44)); // s_load_dword s16, s[12:13], 0x44
+    words.push(v_mov_from_sgpr(20, 16));
     words.push(v_mov_from_sgpr(0, 0));
     words.push(v_mov_from_sgpr(1, 1));
     words.extend(global_load_dword(2, 0, 0x204));
@@ -622,7 +627,7 @@ fn build_window() -> HostShader {
         words.extend(v_mov_literal(5 + k as u8, *r));
     }
     words.extend(mimg_bvh(false, 16, 5, 8));
-    for (k, v) in [3u8, 4, 2, 16, 17, 18, 19].iter().enumerate() {
+    for (k, v) in [3u8, 4, 2, 16, 17, 18, 19, 20].iter().enumerate() {
         words.extend(buffer_store_dword(*v, 28, 4 * k as u16));
     }
     words.push(S_ENDPGM);
@@ -707,7 +712,8 @@ fn build_window() -> HostShader {
 #[test]
 fn raw_addresses_read_through_the_bvh_window() {
     let shader = build_window();
-    // Region A (heap slot 2, 4 KiB): the box node of the first test at
+    // The arena (heap slot 2): region A at 0, region B at 4 KiB.
+    // Region A (4 KiB): the box node of the first test at
     // +0x100 (the BVH), 0xA11CE at +0x300 and 0xB0B at +0x304.
     let mut a = vec![0u32; 1024];
     let node = box32(
@@ -717,17 +723,25 @@ fn raw_addresses_read_through_the_bvh_window() {
     a[0x100 / 4..0x100 / 4 + node.len()].copy_from_slice(&node);
     a[0x300 / 4] = 0xA11CE;
     a[0x304 / 4] = 0xB0B;
-    // Region B (heap slot 3, 256 bytes): 0xBEEF at +0x44.
+    // Region B (256 bytes): 0xBEEF at +0x44.
     let mut b = vec![0u32; 64];
     b[0x44 / 4] = 0xBEEF;
-    // Count, then the sentinel (address 0, 16 bytes, slot 0), then entries.
-    let mut window = vec![3u32, 0, 0, 0, 0, 0, 16, 0];
-    for (start, bytes, slot) in [(A, 4096u32, 2u32), (B, 256, 3)] {
-        window.extend([start as u32, (start >> 32) as u32, bytes, slot]);
+    let mut arena = a.clone();
+    arena.extend(&b);
+    // Count and the arena's slot, then the sentinel (address 0, 0 bytes),
+    // then entries.
+    let mut window = vec![3u32, 2, 0, 0, 0, 0, 0, 0];
+    for (start, bytes, at) in [(A, 4096u32, 0u32), (B, 256, 4096)] {
+        window.extend([start as u32, (start >> 32) as u32, bytes, at]);
     }
+    // Acceleration-structure addresses: 8 slots, slot 5 names region B.
+    let mut addresses = vec![8u32, 0];
+    addresses.extend([0u32; 16]);
+    addresses[2 + 2 * 5] = B as u32;
+    addresses[3 + 2 * 5] = (B >> 32) as u32;
     let sentinel = [0u32; 4];
     let base = A + 0x100;
-    let miss_b = [0xA11CE, 0, 0xB0B, 0x33, 0x44, 0x11, INVALID];
+    let miss_b = [0xA11CE, 0, 0xB0B, 0x33, 0x44, 0x11, INVALID, 0xBEEF];
     // (s[0:1], s[2:3]) and the seven words expected: B hit; B past its 256
     // bytes; an address in no region; the right low half of B under another
     // high half.
@@ -735,7 +749,7 @@ fn raw_addresses_read_through_the_bvh_window() {
         (
             base,
             B + 0x40,
-            [0xA11CE, 0xBEEF, 0xB0B, 0x33, 0x44, 0x11, INVALID],
+            [0xA11CE, 0xBEEF, 0xB0B, 0x33, 0x44, 0x11, INVALID, 0xBEEF],
         ),
         (base, B + 0x100, miss_b),
         (base, 0x9_0000_0040, miss_b),
@@ -777,6 +791,13 @@ fn raw_addresses_read_through_the_bvh_window() {
                                     data: window.clone(),
                                 },
                             ),
+                            (
+                                2,
+                                Root::View {
+                                    srv: true,
+                                    data: addresses.clone(),
+                                },
+                            ),
                         ],
                         views: &[
                             View::Buffer {
@@ -785,11 +806,7 @@ fn raw_addresses_read_through_the_bvh_window() {
                             },
                             View::RawUav(8),
                             View::Buffer {
-                                data: &a,
-                                stride: Stride::Raw,
-                            },
-                            View::Buffer {
-                                data: &b,
+                                data: &arena,
                                 stride: Stride::Raw,
                             },
                         ],
@@ -799,10 +816,10 @@ fn raw_addresses_read_through_the_bvh_window() {
                 )
                 .unwrap_or_else(|e| panic!("dispatch: {e}; debug layer: {:#?}", host.messages()));
             assert_eq!(
-                out[0][..7],
+                out[0][..8],
                 want[..],
                 "warp {warp} case {k}: {:x?}",
-                &out[0][..7]
+                &out[0][..8]
             );
         }
         ran += 1;

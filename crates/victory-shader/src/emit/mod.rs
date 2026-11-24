@@ -105,7 +105,9 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use shader::{BVH_WINDOW_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE};
+pub use shader::{
+    BVH_WINDOW_SPACE, BVH_WINDOW_STEPS, ROOT_CBV_SPACE, SAMPLER_SPACE, STRIDE_SPACE, USER_DATA_SPACE,
+};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -163,8 +165,9 @@ pub struct HostShader {
     /// True when the shader reads the runtime stride table (`t0` in
     /// [`STRIDE_SPACE`]).
     pub stride_table: bool,
-    /// True when the shader reads the host's BVH window table (`t0` in
-    /// [`BVH_WINDOW_SPACE`]): the title's ray-tracing programs reading BVHs at
+    /// True when the shader reads the host's BVH window (`t0` and `t1` in
+    /// [`BVH_WINDOW_SPACE`]: the range table and the acceleration-structure
+    /// address table): the title's ray-tracing programs reading BVHs at
     /// addresses they compute.
     pub bvh_window: bool,
 }

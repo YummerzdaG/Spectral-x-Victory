@@ -11,6 +11,11 @@
 //!
 //! The DLL reports bad arguments by throwing C++ exceptions, so the thunks
 //! use the unwinding ABI: an exception passes through them to the title.
+//!
+//! With the BVH window on (victory-gpu `bvh_window`, the default), the
+//! thunks are bound without the log too: after the DLL's own build,
+//! rehydrate and copy, each destination structure is registered with the
+//! window (logging stays off unless `VICTORY_BVH_LOG=1`).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -73,6 +78,55 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_BVH_LOG").is_ok_and(|v| v == "1"))
 }
 
+/// Whether the thunks are bound: for the log or for the BVH window.
+fn hooked() -> bool {
+    enabled() || window()
+}
+
+fn window() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::bvh_window::enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The window takes the structure at `va`, made in `list` (from `src`:
+/// a copy).
+fn register(list: *mut u8, va: u64, src: Option<u64>) -> bool {
+    #[cfg(windows)]
+    {
+        match src {
+            None => victory_gpu::bvh_window::made(list, va),
+            Some(s) => victory_gpu::bvh_window::copied(list, va, s),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (list, va, src);
+        false
+    }
+}
+
+/// Structures registered with the window, and those whose header was not
+/// one (not built yet: the DLL's GPU work does not run).
+static REGISTERED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn registered(ok: bool) {
+    let n = REGISTERED[usize::from(!ok)].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() && n >= 16 {
+        tracing::info!(
+            target: "bvh",
+            registered = REGISTERED[0].load(Ordering::Relaxed),
+            without_header = REGISTERED[1].load(Ordering::Relaxed),
+            "BVH window: structures the builder made"
+        );
+    }
+}
+
 fn totals<R>(f: impl FnOnce(&mut Totals) -> R) -> R {
     let mut t = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
     f(t.get_or_insert_with(|| Totals {
@@ -89,6 +143,9 @@ fn dest(t: &mut Totals, va: u64) {
 
 /// Counts a call of function `k`: whether to log it in detail.
 fn count(k: usize) -> bool {
+    if !enabled() {
+        return false;
+    }
     let n = CALLS[k].fetch_add(1, Ordering::Relaxed) + 1;
     if n.is_multiple_of(EVERY) || (n >= 16 && n.is_power_of_two()) {
         summary();
@@ -257,7 +314,11 @@ extern "system-unwind" fn dtor(this: This) {
 extern "system-unwind" fn build(this: This, list: *mut u8, n: u32, descs: *const u8) {
     let detail = count(2);
     let mut lines = Vec::new();
+    let log = enabled();
     totals(|t| {
+        if !log {
+            return;
+        }
         for k in 0..n as usize {
             // `BATCHED_DESC2`, 0x50 bytes: Dest, Inputs (0x08..0x20),
             // Source, Scratch, postbuild count and array, stream desc.
@@ -292,21 +353,36 @@ extern "system-unwind" fn build(this: This, list: *mut u8, n: u32, descs: *const
         tracing::info!(target: "bvh", "bvh build list {list:?} count {n}\n{}", lines.join("\n"));
     }
     let f: extern "system-unwind" fn(This, *mut u8, u32, *const u8) = real(2);
-    f(this, list, n, descs)
+    f(this, list, n, descs);
+    if window() {
+        for k in 0..n as usize {
+            // SAFETY: the title passes `n` descriptions; Dest first.
+            let dst = unsafe { u64_at(descs.wrapping_add(0x50 * k), 0) };
+            registered(register(list, dst, None));
+        }
+    }
 }
 
 extern "system-unwind" fn copy(this: This, list: *mut u8, dst: u64, src: u64, mode: u32) {
-    totals(|t| dest(t, dst));
+    if enabled() {
+        totals(|t| dest(t, dst));
+    }
     if count(3) {
         tracing::info!(target: "bvh", "bvh copy list {list:?} dest {dst:#x} source {src:#x} mode {mode}");
     }
     let f: extern "system-unwind" fn(This, *mut u8, u64, u64, u32) = real(3);
-    f(this, list, dst, src, mode)
+    f(this, list, dst, src, mode);
+    if window() {
+        registered(register(list, dst, Some(src)));
+    }
 }
 
 extern "system-unwind" fn prebuild(this: This, inp: *const u8, stream: *const u8, out: *mut u8) {
     let f: extern "system-unwind" fn(This, *const u8, *const u8, *mut u8) = real(4);
     f(this, inp, stream, out);
+    if !enabled() {
+        return;
+    }
     // SAFETY: the DLL filled the 24-byte prebuild info: result, scratch,
     // update scratch sizes.
     let (result, scratch, update) = unsafe { (u64_at(out, 0), u64_at(out, 8), u64_at(out, 16)) };
@@ -336,7 +412,11 @@ extern "system-unwind" fn rehydrate(
 ) -> i32 {
     let detail = count(5);
     let mut lines = Vec::new();
+    let log = enabled();
     totals(|t| {
+        if !log {
+            return;
+        }
         for k in 0..n as usize {
             // The public 0x30-byte `BUILD_..._DESC`: Dest, Inputs, Source,
             // Scratch.
@@ -372,6 +452,13 @@ extern "system-unwind" fn rehydrate(
     });
     let f: extern "system-unwind" fn(This, *mut u8, u32, *const u8, *const u64) -> i32 = real(5);
     let hr = f(this, list, n, descs, extra);
+    if window() {
+        for k in 0..n as usize {
+            // SAFETY: the title passes `n` descriptions; Dest first.
+            let dst = unsafe { u64_at(descs.wrapping_add(0x30 * k), 0) };
+            registered(register(list, dst, None));
+        }
+    }
     if detail {
         tracing::info!(
             target: "bvh",
@@ -411,7 +498,7 @@ pub struct Logged<'a> {
 impl ImportResolver for Logged<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !enabled() || !dll.eq_ignore_ascii_case(DLL) {
+        if !hooked() || !dll.eq_ignore_ascii_case(DLL) {
             return found;
         }
         let (
@@ -428,7 +515,7 @@ impl ImportResolver for Logged<'_> {
             return found;
         };
         REAL[k].store(*address, Ordering::Relaxed);
-        tracing::info!(target: "bvh", "bvh log: {name} -> thunk (real {address:#x}, {provenance:?})");
+        tracing::info!(target: "bvh", "bvh thunk: {name} (real {address:#x}, {provenance:?})");
         Resolution::Found {
             address: thunk(k),
             provenance: *provenance,
