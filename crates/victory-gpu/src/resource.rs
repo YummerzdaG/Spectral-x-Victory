@@ -289,10 +289,16 @@ fn host_lacks_target(_: u32) -> bool {
 /// made in on the host, and that render target views and pipelines name:
 /// R8G8B8A8_UNORM for a packed 16-bit format the GPU cannot render to or
 /// write typed (each channel keeps its value, with more precision); else
-/// the format as the host has it. Textures only sampled keep theirs.
+/// the format as the host has it. `R9G9B9E5_SHAREDEXP` (67), which PC D3D12
+/// forbids as a render target or unordered-access resource, becomes
+/// `R16G16B16A16_FLOAT` (10) (#492). Textures only sampled keep theirs.
 pub(crate) fn target_format(format: u32) -> u32 {
+    const R9G9B9E5_SHAREDEXP: u32 = 67;
+    const RGBA16_FLOAT: u32 = 10;
     let format = pc_format(format);
-    if PACKED_16.contains(&format) && host_lacks_target(format) {
+    if format == R9G9B9E5_SHAREDEXP {
+        RGBA16_FLOAT
+    } else if PACKED_16.contains(&format) && host_lacks_target(format) {
         RGBA8_UNORM
     } else {
         format
@@ -531,8 +537,8 @@ pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
 pub(crate) fn view_format(this: This) -> Option<u32> {
-    let own = pc_format(resource(this).desc.format);
     let host = host_resource(this)?;
+    let own = pc_format(resource(this).desc.format);
     // SAFETY: a live resource.
     let format = unsafe { host.GetDesc() }.Format.0 as u32;
     // Widened packed targets are typed R8G8B8A8_UNORM, so null view descs
@@ -2004,6 +2010,12 @@ mod tests {
         assert_eq!(info.size, u64::MAX);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_resource_has_no_default_view_format() {
+        assert_eq!(view_format(std::ptr::null()), None);
+    }
+
     #[test]
     fn upload_footprints_follow_the_pc_rules() {
         let null = std::ptr::null();
@@ -2027,6 +2039,57 @@ mod tests {
         assert_eq!((r[0], s[0]), (16, 128));
         let (_, _, _, t) = footprints(&texture(64, 64, 71, 1), 1, 1);
         assert_eq!(t, u64::MAX, "no second subresource");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transitions_keep_color_target_mips_independent() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let desc = ResourceDesc {
+            flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as u32,
+            ..texture(8, 8, 28, 2)
+        };
+        let target = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
+        let sampled = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32;
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
+        let mut image = null;
+        assert_eq!(
+            create_committed(
+                null,
+                &PROPERTIES,
+                0,
+                &desc,
+                target,
+                null.cast(),
+                &RESOURCE_IIDS[0],
+                &mut image,
+            ),
+            S_OK
+        );
+        let list = host.new_list().unwrap();
+        let changes = |state, mips| {
+            let mut barriers = Vec::new();
+            list.transition(image, state, mips, |_, mip, before, after| {
+                barriers.push((mip, before, after));
+            });
+            barriers
+        };
+        assert!(changes(target, None).is_empty());
+        assert_eq!(changes(sampled, Some(0..1)), [(0, target, sampled)]);
+        assert!(changes(target, Some(1..2)).is_empty());
+        assert!(changes(sampled, Some(0..1)).is_empty());
+        assert_eq!(
+            changes(copy, None),
+            [
+                (0, sampled, target),
+                (D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, target, copy),
+            ]
+        );
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(image, 0x10)(image), 0);
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,
@@ -2367,6 +2430,9 @@ mod tests {
                 );
             } else if (118..=120).contains(&format) {
                 assert_eq!(target_format(format), format - 118 + 45);
+            } else if format == 67 {
+                // R9G9B9E5_SHAREDEXP targets are R16G16B16A16_FLOAT (#492).
+                assert_eq!(target_format(format), 10);
             } else {
                 assert_eq!(target_format(format), format, "format {format}");
             }
@@ -2657,6 +2723,56 @@ mod tests {
         }
         for o in [list, allocator, queue] {
             assert_eq!(slot::<Release>(o, 0x10)(o), 0);
+        }
+    }
+
+    #[test]
+    fn r9g9b9e5_target_format_substitutes_rgba16f() {
+        assert_eq!(pc_format(67), 67);
+        assert_eq!(target_format(67), 10);
+        assert_eq!(target_format(28), 28);
+        assert_eq!(target_format(118), 45);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn r9g9b9e5_render_target_and_uav_textures_create_on_host() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let tex_desc = |flags: u32| ResourceDesc {
+            dimension: 3, // TEXTURE2D
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 67, // DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags,
+        };
+        for (flags, expected_host_format) in [(0, 67), (4, 10), (5, 10)] {
+            let d = tex_desc(flags);
+            let mut out = std::ptr::null();
+            let hr = create_committed(
+                std::ptr::null(),
+                &PROPERTIES,
+                0,
+                &d,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            );
+            assert_eq!(hr, S_OK, "flags {flags}");
+            let host = host_resource(out).expect("host texture created");
+            // SAFETY: a live host texture.
+            let got = unsafe { host.GetDesc() }.Format.0 as u32;
+            assert_eq!(got, expected_host_format, "flags {flags}");
+            assert_eq!(view_format(out), None, "flags {flags}");
+            assert_eq!(slot::<Release>(out, 0x10)(out), 0);
         }
     }
 }

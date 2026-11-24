@@ -17,8 +17,11 @@ pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     step: u32,
-    /// Slots mirroring the title's; view heaps have [`DYNAMIC`] more.
+    /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
+    /// Dynamic slots past `count` (none in sampler heaps): [`DYNAMIC`]
+    /// where the host takes them, else [`MIN_DYNAMIC`].
+    dynamic: u32,
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
@@ -127,6 +130,10 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// each a device removal shortly after; #59).
 const DYNAMIC: u32 = 1 << 18;
 
+/// The dynamic slots of a heap whose host would not take [`DYNAMIC`] more
+/// (a capped heap, NVIDIA): the title's slots keep their room first.
+const MIN_DYNAMIC: u32 = 1 << 16;
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -147,18 +154,31 @@ impl HostHeap {
                     })
             }
         };
-        let extra = if sampler { 0 } else { DYNAMIC };
-        let (heap, count) = match make(count + extra) {
-            Ok(heap) => (heap, count),
-            Err(e) if !sampler && count + extra > PORTABLE_VIEWS => {
-                // shortcut: descriptors past the host's limit are left out;
-                // a title that reaches them needs remapping.
-                tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
-                (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - extra)
+        // The larger dynamic range only where the host takes it on top of
+        // every title slot; else the smaller one, and the cap after that.
+        let (heap, count, extra) = if sampler {
+            match make(count) {
+                Ok(heap) => (heap, count, 0),
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
-                return None;
+        } else if let Ok(heap) = make(count + DYNAMIC) {
+            (heap, count, DYNAMIC)
+        } else {
+            match make(count + MIN_DYNAMIC) {
+                Ok(heap) => (heap, count, MIN_DYNAMIC),
+                Err(e) if count + MIN_DYNAMIC > PORTABLE_VIEWS => {
+                    // shortcut: descriptors past the host's limit are left
+                    // out; a title that reaches them needs remapping.
+                    tracing::warn!(error = %e, count, "host view heap capped at {PORTABLE_VIEWS}");
+                    (make(PORTABLE_VIEWS).ok()?, PORTABLE_VIEWS - MIN_DYNAMIC, MIN_DYNAMIC)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
+                    return None;
+                }
             }
         };
         // SAFETY: a live heap.
@@ -187,10 +207,11 @@ impl HostHeap {
             cpu,
             step,
             count,
+            dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
-            next: Mutex::new((0, vec![false; DYNAMIC as usize])),
+            next: Mutex::new((0, vec![false; extra as usize])),
             strides,
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -286,14 +307,14 @@ impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
-        if self.sampler || n == 0 || n > DYNAMIC {
+        if self.sampler || n == 0 || n > self.dynamic {
             return None;
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let (next, taken) = &mut *guard;
         let n = n as usize;
         // Search from `next` on, then from the start.
-        let starts = (*next as usize..DYNAMIC as usize).chain(0..*next as usize);
+        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
         let mut run = 0;
         let mut found = None;
         let mut last = usize::MAX;
@@ -317,7 +338,7 @@ impl HostHeap {
             return None;
         };
         taken[first..first + n].fill(true);
-        *next = ((first + n) % DYNAMIC as usize) as u32;
+        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.count + first as u32)
     }
 
@@ -337,7 +358,7 @@ impl HostHeap {
             return;
         };
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(DYNAMIC) as usize;
+        let end = (at + n).min(self.dynamic) as usize;
         if let Some(slots) = guard.1.get_mut(at as usize..end) {
             slots.fill(false);
         }
@@ -508,6 +529,22 @@ fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
             .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
             .read_unaligned()
     }
+}
+
+pub(crate) fn srv_mips(
+    texture: &ID3D12Resource,
+    words: &[u32; 10],
+) -> Option<std::ops::Range<u32>> {
+    let count = crate::host::color_mip_count(texture)?;
+    let desc = srv_desc(words);
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D {
+        return None;
+    }
+    // SAFETY: the view dimension selects this union member.
+    let view = unsafe { desc.Anonymous.Texture2D };
+    let start = view.MostDetailedMip;
+    let end = start.saturating_add(view.MipLevels).min(count);
+    (view.PlaneSlice == 0 && start < end && (start != 0 || end != count)).then_some(start..end)
 }
 
 fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -765,10 +802,8 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -800,6 +835,8 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     // A packed 16-bit target made R8G8B8A8_UNORM on this GPU
     // (`resource::target_format`): views name the format it has.
+    // A texture whose console format PC forbids as a render target or UAV
+    // was substituted (`resource::target_format`): views name its host format.
     if view != own && crate::resource::target_format(view) == own {
         if let Some(format) = format {
             *format = d.Format;
@@ -816,6 +853,50 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         *format = d.Format;
     }
     true
+}
+
+/// A shader view of a typeless depth texture names the readable aspect.
+/// For a 2D view D3D12 also requires the plane index to match that format.
+fn texture_srv_desc(
+    resource: &D3D12_RESOURCE_DESC,
+    words: &[u32; 10],
+) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let mut view = srv_desc(words);
+    if !resource
+        .Flags
+        .contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        return view;
+    }
+    let (dsv, depth, stencil) = match resource.Format {
+        DXGI_FORMAT_R32G8X24_TYPELESS => (
+            DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+            Some(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT),
+        ),
+        DXGI_FORMAT_R24G8_TYPELESS => (
+            DXGI_FORMAT_D24_UNORM_S8_UINT,
+            DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+            Some(DXGI_FORMAT_X24_TYPELESS_G8_UINT),
+        ),
+        DXGI_FORMAT_R32_TYPELESS => (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT, None),
+        DXGI_FORMAT_R16_TYPELESS => (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_R16_UNORM, None),
+        _ => return view,
+    };
+    let plane = if Some(view.Format) == stencil {
+        1
+    } else if [DXGI_FORMAT_UNKNOWN, resource.Format, dsv, depth].contains(&view.Format) {
+        view.Format = depth;
+        0
+    } else {
+        return view;
+    };
+    match view.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => view.Anonymous.Texture2D.PlaneSlice = plane,
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => view.Anonymous.Texture2DArray.PlaneSlice = plane,
+        _ => {}
+    }
+    view
 }
 
 /// Makes the host descriptor for `view` at `at`: the host resource it
@@ -845,8 +926,10 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(texture) = crate::resource::host_resource(resource) {
-                let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                // SAFETY: a live host texture.
+                let info = unsafe { texture.GetDesc() };
+                let mut desc = desc.as_ref().map(|words| texture_srv_desc(&info, words));
+                if !fits(&info, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -877,7 +960,9 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                 };
             };
             let mut desc = desc.as_ref().map(uav_desc);
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            // SAFETY: a live host texture.
+            let info = unsafe { texture.GetDesc() };
+            if !fits(&info, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -1158,19 +1243,86 @@ mod tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    #[test]
+    fn depth_srv_uses_the_requested_aspect() {
+        for (own, request, expected, plane) in [
+            (19, 20, 21, 0),
+            (19, 22, 22, 1),
+            (44, 45, 46, 0),
+            (44, 47, 47, 1),
+            (44, 120, 47, 1),
+            (44, 119, 46, 0),
+            (39, 40, 41, 0),
+            (53, 55, 56, 0),
+            (19, 0, 21, 0),
+            (44, 44, 46, 0),
+        ] {
+            let resource = D3D12_RESOURCE_DESC {
+                Format: DXGI_FORMAT(own),
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            };
+            for dim in [
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            ] {
+                let mut words = [0; 10];
+                words[0] = request;
+                words[1] = dim.0 as u32;
+                words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                words[4] = 2; // MostDetailedMip
+                words[5] = 3; // MipLevels
+                if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                    words[6] = 1; // FirstArraySlice
+                    words[7] = 2; // ArraySize
+                }
+                let plane_word = if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                    8
+                } else {
+                    6
+                };
+                words[plane_word] = 1 - plane;
+                let view = texture_srv_desc(&resource, &words);
+                assert_eq!(view.Format.0, expected);
+                // SAFETY: read the member selected by the input view dimension.
+                unsafe {
+                    if dim == D3D12_SRV_DIMENSION_TEXTURE2DARRAY {
+                        let a = view.Anonymous.Texture2DArray;
+                        assert_eq!(
+                            (
+                                a.MostDetailedMip,
+                                a.MipLevels,
+                                a.FirstArraySlice,
+                                a.ArraySize,
+                                a.PlaneSlice
+                            ),
+                            (2, 3, 1, 2, plane)
+                        );
+                    } else {
+                        let a = view.Anonymous.Texture2D;
+                        assert_eq!(
+                            (a.MostDetailedMip, a.MipLevels, a.PlaneSlice),
+                            (2, 3, plane)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Dynamic slots stay taken until given back, and runs do not wrap.
     #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
-        let a = heap.dynamic(DYNAMIC - 100).unwrap();
+        let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
-        assert_eq!((a, b), (4, 4 + DYNAMIC - 100));
+        assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
         // 40 left at the end: 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
         heap.release(a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
-        assert_eq!(heap.dynamic(40), Some(4 + DYNAMIC - 40));
+        assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
     }
 }
