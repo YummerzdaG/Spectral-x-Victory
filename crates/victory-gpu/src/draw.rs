@@ -937,7 +937,15 @@ impl State {
                 if let Some(v) = view.as_ref() {
                     let tag = format!("{hash}:{:?}@{}", u.kind, u.table_offset_dwords);
                     if let Some((at, len)) = crate::descriptor::host::buffer_range(v) {
-                        mem.push(format!("{tag} buf {at:#x}+{len:#x}"));
+                        // The title's view: format, structure stride, flags
+                        // (words 0, 7 and 8 of the view description).
+                        let d = match v {
+                            View::Shader(_, Some(d)) | View::Unordered(_, _, Some(d)) => {
+                                format!(" fmt {} stride {} flags {:#x}", d[0], d[7], d[8])
+                            }
+                            _ => String::new(),
+                        };
+                        mem.push(format!("{tag} buf {at:#x}+{len:#x}{d}"));
                     } else if let Some(View::Shader(r, _) | View::Unordered(r, ..)) = placed.as_ref().or(Some(v))
                         && let Some((data, _)) = crate::resource::texture_memory(*r as This)
                     {
