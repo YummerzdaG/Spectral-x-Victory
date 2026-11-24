@@ -6722,7 +6722,8 @@ impl<'a> Lower<'a> {
                 }
                 61 => {
                     let bias = addr_dword(self, usize::from(offset_word))?;
-                    let bias = self.as_float(bias);
+                    // With a16 the bias is f16 in the dword's low half (#569).
+                    let bias = to_float(self, bias);
                     args.extend(&os);
                     args.extend([bias, clamp_val]);
                     self.s.op(
