@@ -57,6 +57,37 @@ const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
     ]
 }
 
+/// VOP2 `op vdst, src0, vsrc1`.
+const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+    (op as u32 & 0x3F) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+/// VOPC `op vcc, src0, vsrc1`.
+const fn vopc(op: u8, src0: u16, vsrc1: u8) -> u32 {
+    0x7C00_0000 | (op as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+}
+
+/// SOP1 `op sdst, src0`.
+const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
+}
+
+/// DS `ds_bpermute_b32 vdst, vaddr, vdata0 offset:off`.
+const fn ds_bpermute_b32(vdst: u8, vaddr: u8, vdata0: u8, offset: u16) -> [u32; 2] {
+    [
+        0xD800_0000 | (0x0B3 << 18) | offset as u32,
+        (vdst as u32) << 24 | (vdata0 as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// MUBUF `buffer_store_dword vdata, vaddr, s[srsrc:srsrc+3], 0 offen`.
+const fn buffer_store_dword_offen(vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+    [
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
 const fn sgpr(n: u8) -> u16 {
     n as u16
 }
@@ -998,5 +1029,298 @@ fn v_cmp_class_f16_matches_rdna2() {
             "{backend}: v_cmp_class_f16(-hi({:#010x}), {:#05x}) = {got}, want {want}",
             inp[0], inp[1],
         );
+    });
+}
+
+/// Builds, validates and runs a single-wave compute shader (`32` threads in
+/// Wave32, `64` in Wave64, with zero LDS allocated) where `body` leaves each
+/// lane's result in `v3`, stored to dword `threadIdInGroup.x` of a raw UAV.
+fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) {
+    let wave = if wave64 { 64 } else { 32 };
+    let mut words = Vec::new();
+    // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
+    words.push(s_mov_b32(5, 0x80)); // inline constant 0
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(body);
+    // v7 = v0 << 2 (per-lane byte offset in the output UAV).
+    words.push(vop2(0x1A, 7, 0x80 + 2, 0)); // v_lshlrev_b32 v7, 2, v0
+    words.extend_from_slice(&buffer_store_dword_offen(3, 7, 8));
+    words.push(S_ENDPGM);
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 12,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1, // 5 user SGPRs, lds_bytes = 0
+            threads: [wave, 1, 1],
+        }),
+        code,
+    };
+
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let res = resource::track(&p, &native.layout, native.stage).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let st = structure::structure(&p).expect("structure");
+    let lowered = lower::lower(&lower::Parts {
+        per_lane_only: false,
+        console_cf: false,
+        target: super::Target::ANY,
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+
+    let shader = HostShader {
+        stride_table: false,
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+    };
+
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = match host.compute_pipeline(&shader) {
+            Ok(p) => p,
+            // WARP does not support fixed WaveSize, and 32-lane GPUs reject WaveSize(64).
+            Err(e) if warp || wave64 => {
+                eprintln!("{label}: skipped fixed wave size {wave} ({e})");
+                continue;
+            }
+            Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
+        };
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(wave)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        check(label, &out[0]);
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no SM 6.6 Wave{wave} device available; DXIL validation only");
+    }
+}
+
+#[test]
+fn ds_bpermute_b32_gathers_with_offset_and_wrap() {
+    // Lane t (v0 = 0..31):
+    //   v1 = 0x1000 + t          (source payload)
+    //   v2 = ((31 - t) << 2) | (t & 3)  (reversed byte addr + low sub-dword bits)
+    //   ds_bpermute_b32 v3, v2, v1 offset:12  (adds +3 lanes and wraps mod 32)
+    let mut body = vec![
+        vop2(0x25, 1, 0xFF, 0),      // v_add_nc_u32 v1, 0x1000, v0
+        0x1000,                      // literal
+        vop2(0x26, 2, 0x80 + 31, 0), // v_sub_nc_u32 v2, 31, v0
+        vop2(0x1A, 2, 0x80 + 2, 2),  // v_lshlrev_b32 v2, 2, v2
+        vop2(0x1B, 4, 0x80 + 3, 0),  // v_and_b32 v4, 3, v0
+        vop2(0x1C, 2, vgpr(4), 2),   // v_or_b32 v2, v4, v2
+    ];
+    body.extend_from_slice(&ds_bpermute_b32(3, 2, 1, 12));
+
+    run_wave_cs(false, &body, |backend, got| {
+        for (t, &val) in got.iter().enumerate() {
+            let src = ((31 - t as u32) + 3) & 31;
+            let want = 0x1000 + src;
+            assert_eq!(
+                val, want,
+                "{backend}: lane {t} got {val:#x}, want {want:#x} (from lane {src})",
+            );
+        }
+    });
+}
+
+#[test]
+fn ds_bpermute_b32_zeroes_inactive_source_and_preserves_inactive_dst() {
+    // Lane t (v0 = 0..31):
+    //   v1 = 0x2000 + t          (source payload)
+    //   v3 = 0xDEAD_0000 + t     (pre-existing destination value)
+    //   v2 = (t + 8) << 2        (pulls from lane (t + 8) & 31)
+    // Narrow EXEC to t < 16:
+    //   - lanes 0..7  pull from active lanes 8..15   -> 0x2000 + t + 8
+    //   - lanes 8..15 pull from inactive lanes 16..23 -> 0
+    //   - lanes 16..31 are inactive during bpermute  -> preserve 0xDEAD_0000 + t
+    let mut body = vec![
+        vop2(0x25, 1, 0xFF, 0),     // v_add_nc_u32 v1, 0x2000, v0
+        0x2000,                     // literal
+        vop2(0x25, 3, 0xFF, 0),     // v_add_nc_u32 v3, 0xDEAD_0000, v0
+        0xDEAD_0000,                // literal
+        vop2(0x25, 2, 0x80 + 8, 0), // v_add_nc_u32 v2, 8, v0
+        vop2(0x1A, 2, 0x80 + 2, 2), // v_lshlrev_b32 v2, 2, v2
+        vop1(0x001, 5, 0x80 + 16),  // v_mov_b32 v5, 16
+        vopc(0xC1, vgpr(0), 5),     // v_cmp_lt_u32 vcc, v0, v5
+        sop1(0x3C, 6, 0x6A),        // s_and_saveexec_b32 s6, vcc_lo
+    ];
+    body.extend_from_slice(&ds_bpermute_b32(3, 2, 1, 0));
+    body.push(sop1(0x03, 0x7E, 6)); // s_mov_b32 exec_lo, s6
+
+    run_wave_cs(false, &body, |backend, got| {
+        for (t, &val) in got.iter().enumerate() {
+            let t = t as u32;
+            let want = if t < 8 {
+                0x2000 + t + 8
+            } else if t < 16 {
+                0
+            } else {
+                0xDEAD_0000 + t
+            };
+            assert_eq!(
+                val, want,
+                "{backend}: lane {t} got {val:#010x}, want {want:#010x}",
+            );
+        }
+    });
+}
+
+#[test]
+fn ds_bpermute_b32_divergent_branch_zeroes_skipped_lanes() {
+    // Same mask as above, but with `s_cbranch_execz` around `ds_bpermute_b32`
+    // so structurisation emits a per-lane CFG branch rather than a guard.
+    let mut body = vec![
+        vop2(0x25, 1, 0xFF, 0),     // v_add_nc_u32 v1, 0x3000, v0
+        0x3000,                     // literal
+        vop2(0x25, 3, 0xFF, 0),     // v_add_nc_u32 v3, 0xBEEF_0000, v0
+        0xBEEF_0000,                // literal
+        vop2(0x25, 2, 0x80 + 8, 0), // v_add_nc_u32 v2, 8, v0
+        vop2(0x1A, 2, 0x80 + 2, 2), // v_lshlrev_b32 v2, 2, v2
+        vop1(0x001, 5, 0x80 + 16),  // v_mov_b32 v5, 16
+        vopc(0xC1, vgpr(0), 5),     // v_cmp_lt_u32 vcc, v0, v5
+        sop1(0x3C, 6, 0x6A),        // s_and_saveexec_b32 s6, vcc_lo
+        0xBF88_0002,                // s_cbranch_execz +2 (skip the 2-dword DS op)
+    ];
+    body.extend_from_slice(&ds_bpermute_b32(3, 2, 1, 0));
+    body.push(sop1(0x03, 0x7E, 6)); // s_mov_b32 exec_lo, s6
+
+    run_wave_cs(false, &body, |backend, got| {
+        for (t, &val) in got.iter().enumerate() {
+            let t = t as u32;
+            let want = if t < 8 {
+                0x3000 + t + 8
+            } else if t < 16 {
+                0
+            } else {
+                0xBEEF_0000 + t
+            };
+            assert_eq!(
+                val, want,
+                "{backend}: lane {t} got {val:#010x}, want {want:#010x}",
+            );
+        }
+    });
+}
+
+#[test]
+fn ds_bpermute_b32_wave64_stays_within_each_32_lane_half() {
+    // RDNA 2 wave64 permutes lanes 0..31 and 32..63 independently (section 10.4):
+    //   v1 = 0x4000 + t
+    //   v2 = (t & 31) << 2    (lane 32 passes byte addr 0)
+    //   ds_bpermute_b32 v3, v2, v1 offset:12
+    // Lower half wraps 29..31 -> 0..2; upper half gathers 35..63 and wraps 61..63 -> 32..34.
+    let mut body = vec![
+        vop2(0x25, 1, 0xFF, 0),      // v_add_nc_u32 v1, 0x4000, v0
+        0x4000,                      // literal
+        vop2(0x1B, 2, 0x80 + 31, 0), // v_and_b32 v2, 31, v0
+        vop2(0x1A, 2, 0x80 + 2, 2),  // v_lshlrev_b32 v2, 2, v2
+    ];
+    body.extend_from_slice(&ds_bpermute_b32(3, 2, 1, 12));
+
+    run_wave_cs(true, &body, |backend, got| {
+        for (t, &val) in got.iter().enumerate() {
+            let t = t as u32;
+            let src = (t & !31) | ((t + 3) & 31);
+            let want = 0x4000 + src;
+            assert_eq!(
+                val, want,
+                "{backend}: wave64 lane {t} got {val:#x}, want {want:#x} (from lane {src})",
+            );
+        }
+    });
+}
+
+#[test]
+fn ds_bpermute_b32_wave64_exec_mask_per_half() {
+    // Active lanes 0..39 in wave64:
+    //   v1 = 0x5000 + t, v3 = 0xCAFE_0000 + t, v2 = ((t + 8) & 31) << 2
+    //   - lanes 0..31:  all active, gather from lower half (t + 8) & 31
+    //   - lanes 32..39: active, pull from upper-half lanes 40..47 (inactive -> 0,
+    //                   even though lower-half lanes 8..15 are active)
+    //   - lanes 40..63: inactive -> preserve 0xCAFE_0000 + t
+    let mut body = vec![
+        vop2(0x25, 1, 0xFF, 0),      // v_add_nc_u32 v1, 0x5000, v0
+        0x5000,                      // literal
+        vop2(0x25, 3, 0xFF, 0),      // v_add_nc_u32 v3, 0xCAFE_0000, v0
+        0xCAFE_0000,                 // literal
+        vop2(0x25, 2, 0x80 + 8, 0),  // v_add_nc_u32 v2, 8, v0
+        vop2(0x1B, 2, 0x80 + 31, 2), // v_and_b32 v2, 31, v2
+        vop2(0x1A, 2, 0x80 + 2, 2),  // v_lshlrev_b32 v2, 2, v2
+        vop1(0x001, 5, 0x80 + 40),   // v_mov_b32 v5, 40
+        vopc(0xC1, vgpr(0), 5),      // v_cmp_lt_u32 vcc, v0, v5
+        sop1(0x24, 6, 0x6A),         // s_and_saveexec_b64 s[6:7], vcc
+    ];
+    body.extend_from_slice(&ds_bpermute_b32(3, 2, 1, 0));
+    body.push(sop1(0x04, 0x7E, 6)); // s_mov_b64 exec, s[6:7]
+
+    run_wave_cs(true, &body, |backend, got| {
+        for (t, &val) in got.iter().enumerate() {
+            let t = t as u32;
+            let want = if t < 32 {
+                0x5000 + ((t + 8) & 31)
+            } else if t < 40 {
+                0
+            } else {
+                0xCAFE_0000 + t
+            };
+            assert_eq!(
+                val, want,
+                "{backend}: wave64 lane {t} got {val:#010x}, want {want:#010x}",
+            );
+        }
     });
 }
