@@ -72,25 +72,37 @@ pub(crate) fn note_busy(frame: u64, ran: u64) {
     }
 }
 
-/// `VICTORY_CAPTURE_AFTER=<hash>[,<count>]`: a draw or dispatch whose host
+/// `VICTORY_CAPTURE_AFTER=<hash>[,<count>[,<skip>]]`: a draw or dispatch whose host
 /// pipeline runs shader `<hash>` lists the frame after the one being built
 /// (as `VICTORY_CAPTURE_BUSY` does), up to `<count>` times (default 3),
 /// 8 frames apart: frames that surely run a pass (lighting, say), whatever
 /// their number in this run.
 pub(crate) fn note_ran(pipeline_name: &str) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static SETTING: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
+    static SETTING: std::sync::OnceLock<Option<(String, u64, u64)>> = std::sync::OnceLock::new();
     static DONE: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let Some((hash, count)) = SETTING.get_or_init(|| {
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    let Some((hash, count, skip)) = SETTING.get_or_init(|| {
         let v = std::env::var("VICTORY_CAPTURE_AFTER").ok()?;
         let mut it = v.split(',');
         let hash = it.next()?.trim().to_ascii_lowercase();
-        Some((hash, it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(3)))
+        let mut num = || it.next().and_then(|c| c.trim().parse().ok());
+        let count = num().unwrap_or(3);
+        Some((hash, count, num().unwrap_or(0)))
     }) else {
         return;
     };
     if DONE.load(Relaxed) >= *count || !pipeline_name.contains(hash.as_str()) {
+        return;
+    }
+    // `,<skip>`: only from `<skip>` frames after the shader first ran.
+    let now = crate::queue::presented();
+    let first = match FIRST.compare_exchange(0, now.max(1), Relaxed, Relaxed) {
+        Ok(_) => now.max(1),
+        Err(f) => f,
+    };
+    if now < first + skip {
         return;
     }
     let next = crate::queue::presented() + 2;
@@ -455,8 +467,25 @@ pub(crate) fn snapshot(list: &crate::host::HostList, hash: &str, resource: crate
     if snaps.len() >= 64 {
         return;
     }
-    crate::list::ensure_state(list, resource, COPY_SOURCE);
-    let Some((buffer, footprint)) = read_back(&host.device, &list.list, texture) else {
+    // To the copy source and back: the op after the snapshot reads the
+    // texture in the state it was bound in.
+    let mut before = None;
+    list.transition(resource, COPY_SOURCE, None, |t, sub, b, a| {
+        before.get_or_insert(b);
+        let barrier = crate::host::transition_subresource(
+            t,
+            sub,
+            D3D12_RESOURCE_STATES(b as i32),
+            D3D12_RESOURCE_STATES(a as i32),
+        );
+        // SAFETY: an open list and a live texture.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    });
+    let read = read_back(&host.device, &list.list, texture);
+    if let Some(b) = before {
+        crate::list::ensure_state(list, resource, b);
+    }
+    let Some((buffer, footprint)) = read else {
         return;
     };
     list.keep(&buffer);

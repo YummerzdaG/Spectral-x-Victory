@@ -70,6 +70,9 @@ pub(crate) struct State {
     depth_desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
     /// The depth view bound is read-only (see [`State::prepare_for`]).
     depth_read_only: bool,
+    /// Diagnostics: the snapshot of the op being run (`VICTORY_SNAP_AT`).
+    #[cfg(feature = "diagnostics")]
+    snapping: Option<Snapped>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the host list has: pipeline, root signature, heaps.
@@ -135,8 +138,13 @@ fn dropped(pipeline: usize) {
 #[cfg(feature = "diagnostics")]
 struct Snapped {
     hash: String,
+    /// Title textures and buffer ranges it reads, copied right before it runs.
+    inputs: Vec<usize>,
+    buffers: Vec<(u64, u64)>,
     writes: Vec<usize>,
     query: Option<u32>,
+    /// The inputs were copied (the op reached the GPU).
+    started: bool,
 }
 
 /// Whether the op log (`VICTORY_OP_LOG=1`) covers the frame being built:
@@ -800,10 +808,10 @@ impl State {
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         #[cfg(feature = "diagnostics")]
-        let snapped = self.snap(list, true);
+        self.snap(list, true);
         let ran = self.dispatch_run(list, x, y, z);
         #[cfg(feature = "diagnostics")]
-        self.snap_after(list, snapped);
+        self.snap_after(list);
         #[cfg(feature = "diagnostics")]
         self.op_log(&format!("dispatch {x}x{y}x{z}"), true, ran);
         #[cfg(not(feature = "diagnostics"))]
@@ -842,6 +850,8 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        self.snap_inputs(list);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         // SAFETY: an open list with everything set.
@@ -891,12 +901,14 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         #[cfg(feature = "diagnostics")]
-        let snapped = self.snap(list, false);
+        self.snap(list, false);
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
+                    #[cfg(feature = "diagnostics")]
+                    self.snap_inputs(list);
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     // SAFETY: an open list with everything set.
@@ -907,7 +919,7 @@ impl State {
                 Err(_) => false,
             };
         #[cfg(feature = "diagnostics")]
-        self.snap_after(list, snapped);
+        self.snap_after(list);
         #[cfg(feature = "diagnostics")]
         self.op_log("mesh", false, ran);
         if !ran {
@@ -1024,15 +1036,20 @@ impl State {
     /// before a draw or dispatch running a named shader, copies of the
     /// textures it reads through its tables and of its targets.
     #[cfg(feature = "diagnostics")]
-    fn snap(&self, list: &HostList, compute: bool) -> Option<Snapped> {
+    fn snap(&mut self, list: &HostList, compute: bool) {
+        let _ = list;
+        self.snapping = None;
         if std::env::var_os("VICTORY_SNAP_AT").is_none() || !crate::capture::listed(crate::queue::presented() + 1) {
-            return None;
+            return;
         }
         let used = crate::pipeline::native_used(self.pipeline as This);
         let hashes: Vec<String> = used.iter().map(|(_, h, _)| h.to_ascii_lowercase()).collect();
-        let hash = crate::capture::snap_hash(&hashes)?;
+        let Some(hash) = crate::capture::snap_hash(&hashes) else {
+            return;
+        };
         let mut seen = Vec::new();
         let mut writes = Vec::new();
+        let mut buffers = Vec::new();
         for (_, _, used) in &used {
             for u in used
                 .iter()
@@ -1046,7 +1063,7 @@ impl State {
                 if let Some((at, len)) = view.as_ref().and_then(crate::descriptor::host::buffer_range)
                     && len > 0
                 {
-                    crate::capture::snapshot_buffer(list, &hash, at, len);
+                    buffers.push((at, len));
                     continue;
                 }
                 let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
@@ -1076,18 +1093,41 @@ impl State {
         if std::env::var_os("VICTORY_SNAP_TARGETS").is_some() {
             seen.retain(|r| writes.contains(r));
         }
-        for r in seen {
-            crate::capture::snapshot(list, &hash, r as This);
+        self.snapping = Some(Snapped {
+            hash,
+            inputs: seen,
+            buffers,
+            writes,
+            query: None,
+            started: false,
+        });
+    }
+
+    /// Right before the GPU op [`State::snap`] chose (its resources bound,
+    /// title textures uploaded): copies of its inputs, states restored, and
+    /// the start of its pipeline statistics.
+    #[cfg(feature = "diagnostics")]
+    fn snap_inputs(&mut self, list: &HostList) {
+        let Some(s) = self.snapping.as_mut().filter(|s| !s.started) else {
+            return;
+        };
+        s.started = true;
+        for &(at, len) in &s.buffers {
+            crate::capture::snapshot_buffer(list, &s.hash, at, len);
         }
-        let query = crate::capture::stats_begin(list, &hash);
-        Some(Snapped { hash, writes, query })
+        for &r in &s.inputs {
+            crate::capture::snapshot(list, &s.hash, r as This);
+        }
+        s.query = crate::capture::stats_begin(list, &s.hash);
     }
 
     /// After a draw or dispatch [`State::snap`] took a snapshot for: its
     /// pipeline statistics, and copies of what it wrote.
     #[cfg(feature = "diagnostics")]
-    fn snap_after(&self, list: &HostList, snapped: Option<Snapped>) {
-        let Some(s) = snapped else { return };
+    fn snap_after(&mut self, list: &HostList) {
+        let Some(s) = self.snapping.take().filter(|s| s.started) else {
+            return;
+        };
         if let Some(q) = s.query {
             crate::capture::stats_end(list, q);
         }
@@ -1330,7 +1370,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         #[cfg(feature = "diagnostics")]
-        let snapped = self.snap(list, false);
+        self.snap(list, false);
         let rects = self.topology == RECTANGLES;
         let expanded = crate::primitive::ExpandedTopology::from_console(self.topology);
         let mut ran = self.prepare(list, false) && (!rects || self.rectangles(list, vertices, first));
@@ -1341,6 +1381,8 @@ impl State {
                 match self.expand_non_indexed(list, kind, vertices, first) {
                     Some((count, base)) => {
                         if count > 0 {
+                            #[cfg(feature = "diagnostics")]
+                            self.snap_inputs(list);
                             #[cfg(feature = "diagnostics")]
                             list.note_op(|| {
                                 self.op_text(format!("draw {kind:?} {count}x{instances}"), false)
@@ -1364,6 +1406,8 @@ impl State {
                     (vertices, first)
                 };
                 #[cfg(feature = "diagnostics")]
+                self.snap_inputs(list);
+                #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
                 // SAFETY: an open list with everything set.
                 unsafe {
@@ -1374,7 +1418,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        self.snap_after(list, snapped);
+        self.snap_after(list);
         #[cfg(feature = "diagnostics")]
         self.op_log("draw", false, ran);
         if !ran {
@@ -1612,7 +1656,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         #[cfg(feature = "diagnostics")]
-        let snapped = self.snap(list, false);
+        self.snap(list, false);
         if self.topology == RECTANGLES {
             once!("indexed rectangles not drawn");
         }
@@ -1625,6 +1669,8 @@ impl State {
                 match self.expand_indexed(list, kind, indices, first, base) {
                     Some(count) => {
                         if count > 0 {
+                            #[cfg(feature = "diagnostics")]
+                            self.snap_inputs(list);
                             #[cfg(feature = "diagnostics")]
                             list.note_op(|| {
                                 self.op_text(format!("indexed {kind:?} {count}x{instances}"), false)
@@ -1641,6 +1687,8 @@ impl State {
                 }
             } else {
                 #[cfg(feature = "diagnostics")]
+                self.snap_inputs(list);
+                #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
                 // SAFETY: an open list with everything set.
                 unsafe {
@@ -1651,7 +1699,7 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
-        self.snap_after(list, snapped);
+        self.snap_after(list);
         #[cfg(feature = "diagnostics")]
         self.op_log("indexed", false, ran);
         if !ran {
@@ -1679,10 +1727,10 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         #[cfg(feature = "diagnostics")]
-        let snapped = self.snap(list, shape.0 == 2);
+        self.snap(list, shape.0 == 2);
         let ran = self.execute_indirect_run(list, shape, arguments, count);
         #[cfg(feature = "diagnostics")]
-        self.snap_after(list, snapped);
+        self.snap_after(list);
         #[cfg(feature = "diagnostics")]
         self.op_log(&format!("indirect kind {} max {}", shape.0, shape.2), shape.0 == 2, ran);
         ran
@@ -1801,6 +1849,8 @@ impl State {
             }
             prepared.before_draw(list);
             #[cfg(feature = "diagnostics")]
+            self.snap_inputs(list);
+            #[cfg(feature = "diagnostics")]
             list.note_op(|| {
                 self.op_text(
                     format!("indirect rect draw max {max} at {arguments:#x}"),
@@ -1884,6 +1934,8 @@ impl State {
             }
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        self.snap_inputs(list);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             self.op_text(
