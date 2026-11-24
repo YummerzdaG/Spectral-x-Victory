@@ -389,7 +389,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     // Asked under the lock: a remap in between would leave a stale view.
     if !g.views.contains(&first) {
-        if !view(start) {
+        if !view(start, end) {
             return None;
         }
         g.views.insert(first);
@@ -449,16 +449,48 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     }
 }
 
-/// Whether `at` is in a view (of a section).
-fn view(at: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+/// Whether `[start, end)` is view memory (of a section). The title's views
+/// lie in placeholders, mapped and unmapped block by block as it streams,
+/// so a range can begin in a block that is not mapped right now: the first
+/// pages of the range that are there decide, and a range with nothing
+/// there counts as a view (its blocks are noted absent, and looked at again
+/// when the runtime maps them). Ported from fxceless/victory-port
+/// (GPL-3.0), `VICTORY_GUARD_HOLES`.
+///
+/// Looking at the first address only took such a range for "not a view":
+/// its copy was marked not watched for good and copied whole at every
+/// refresh, around its unmapped pages (fxceless measured 570 MB a frame).
+/// `VICTORY_GUARD_HOLES=0` looks at the first address only, as before.
+fn view(start: usize, end: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     #[cfg(test)]
     tests::QUERIED.with(|n| n.set(n.get() + 1));
-    // SAFETY: plain data filled in by the query.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: a valid out pointer of the right size.
-    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-    n != 0 && info.Type == MEM_MAPPED
+    let mut at = start;
+    loop {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if n == 0 {
+            return false;
+        }
+        if info.Type == MEM_MAPPED {
+            return true;
+        }
+        // Committed memory that is no view (the title's heaps, ours), or
+        // the answer as it was before.
+        if info.State == MEM_COMMIT || !holes {
+            return false;
+        }
+        // A hole (a placeholder, reserved or free): on to what follows it.
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= at || next >= end {
+            return true;
+        }
+        at = next;
+    }
 }
 
 /// Whether nothing is committed at `at` (a placeholder between views).
@@ -782,6 +814,21 @@ mod tests {
     /// The submission's asking is one for the process: tests that make one
     /// take turns.
     static ONE_ASKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A range that begins in a hole is judged by what follows the hole:
+    /// committed private memory is no view.
+    #[test]
+    fn a_range_from_a_hole_into_private_memory_is_no_view() {
+        // SAFETY: a fresh reservation of ours, its second block committed.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 2 * BLOCK, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: as above.
+        let q = unsafe { VirtualAlloc((p + BLOCK) as *const _, BLOCK, MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_eq!(q, p + BLOCK);
+        assert!(!super::view(p, p + 2 * BLOCK));
+        // SAFETY: our reservation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     /// A submission's one asking answers every range inside it without the
     /// kernel; our own writes announced meanwhile count as written after
