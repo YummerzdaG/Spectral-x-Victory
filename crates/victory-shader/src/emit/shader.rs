@@ -15,6 +15,10 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where the host's runtime stride table is bound: `t0` in this space
 /// (one `u32` element stride per view-heap slot).
 pub const STRIDE_SPACE: u32 = 2;
+/// Where the host's BVH window table is bound: `t0` in this space (a raw
+/// buffer: entry 0 a sentinel, then 16-byte entries `{start low, start high,
+/// bytes, view-heap slot}` sorted by start; see `lower::window`).
+pub const BVH_WINDOW_SPACE: u32 = 3;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -80,6 +84,7 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Handle of the runtime stride table (`t0`, [`STRIDE_SPACE`]), if read.
     pub stride_table: Option<V>,
+    pub bvh_window: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -154,6 +159,7 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             stride_table: None,
+            bvh_window: None,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -270,6 +276,31 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the host's BVH window table (`t0` in
+    /// [`BVH_WINDOW_SPACE`]).
+    pub fn bvh_window_handle(&mut self) -> V {
+        if let Some(h) = self.bvh_window {
+            return h;
+        }
+        let z = self.m.i32(0);
+        let bind = [z, z, self.m.i32(BVH_WINDOW_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, z, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.bvh_window = Some(h);
         h
     }
 
@@ -401,6 +432,7 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || self.stride_table.is_some()
+            || self.bvh_window.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -455,7 +487,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || self.stride_table.is_some() {
+            if !self.root_srvs.is_empty() || self.stride_table.is_some() || self.bvh_window.is_some() {
                 let mut specs: Vec<(u32, u32)> = self
                     .root_srvs
                     .iter()
@@ -463,6 +495,9 @@ impl Shader {
                     .collect();
                 if self.stride_table.is_some() {
                     specs.push((STRIDE_SPACE, 0));
+                }
+                if self.bvh_window.is_some() {
+                    specs.push((BVH_WINDOW_SPACE, 0));
                 }
                 let ty = self
                     .m

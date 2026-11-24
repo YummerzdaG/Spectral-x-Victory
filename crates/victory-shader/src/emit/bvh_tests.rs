@@ -130,6 +130,7 @@ fn build(wide: bool) -> HostShader {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         stride_table: lowered.stride_table,
+        bvh_window: lowered.bvh_window,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -567,4 +568,244 @@ fn random_triangles_match_the_cpu_model() {
         }
     }
     assert!(hits > 8, "too few hits to mean anything: {hits}");
+}
+
+/// VOP1 `v_mov_b32 vdst, <literal>`.
+fn v_mov_literal(vdst: u8, value: u32) -> [u32; 2] {
+    [0x7E00_0000 | (vdst as u32) << 17 | 0x001 << 9 | 255, value]
+}
+
+/// GLOBAL `global_load_dword vdst, v[addr:addr+1], off offset:off`.
+const fn global_load_dword(vdst: u8, addr: u8, off: u16) -> [u32; 2] {
+    [
+        0x37 << 26 | 0x0C << 18 | 2 << 14 | (off as u32 & 0xFFF),
+        (vdst as u32) << 24 | 0x7D << 16 | addr as u32,
+    ]
+}
+
+/// SOP2 `op sdst, src0, src1` (255: a literal follows).
+const fn sop2(op: u32, sdst: u8, src0: u32, src1: u32) -> u32 {
+    0x8000_0000 | op << 23 | (sdst as u32) << 16 | src1 << 8 | src0
+}
+
+/// Region A of the test window.
+const A: u64 = 0x7_0000_1000;
+/// Region B: a build-pool address, as in the title.
+const B: u64 = 0xD5_0000_0000;
+
+/// A compute shader that reads the BVH window the ways the title ray-tracing
+/// programs do: `s_load_dword` at `s[0:1] + 0x200` and at `s[2:3] + 4`,
+/// `global_load_dword` at `v[0:1] + 0x204` (v = s[0:1]), and one BVH step on
+/// a descriptor built around `s[0:1] >> 8`. The three words and the four of
+/// the step go to the UAV in heap slot 1.
+fn build_window() -> HostShader {
+    let mut words = vec![0xBE85_0380u32]; // s_mov_b32 s5, 0
+    words.extend(smem(0x02, 28, 4, 32)); // s_load_dwordx4 s[28:31], s[4:5], 32 (the UAV)
+    words.extend(smem(0x00, 6, 0, 0x200)); // s_load_dword s6, s[0:1], 0x200
+    words.extend(smem(0x00, 7, 2, 4)); // s_load_dword s7, s[2:3], 4
+    words.push(v_mov_from_sgpr(0, 0));
+    words.push(v_mov_from_sgpr(1, 1));
+    words.extend(global_load_dword(2, 0, 0x204));
+    words.push(v_mov_from_sgpr(3, 6));
+    words.push(v_mov_from_sgpr(4, 7));
+    // The BVH descriptor: s8 = the address >> 8, s9 its top byte with box
+    // sorting, s10 = -1, s11 = 0x890003ff (as at every the title site).
+    words.push(sop2(0x21, 8, 0, 0x88)); // s_lshr_b64 s[8:9], s[0:1], 8
+    words.extend([sop2(0x10, 9, 9, 255), 0x8000_0000]); // s_or_b32 s9, s9, 0x80000000
+    words.push(0xBE8A_03C1); // s_mov_b32 s10, -1
+    words.extend([0xBE8B_03FF, 0x8900_03FF]); // s_mov_b32 s11, 0x890003ff
+    // The ray: the box node at the start of the BVH, from the origin along +x.
+    let inv_max = f32::MAX.to_bits();
+    let one = 1.0f32.to_bits();
+    let ray = [5, 0x7F80_0000, 0, 0, 0, one, 0, 0, one, inv_max, inv_max];
+    for (k, r) in ray.iter().enumerate() {
+        words.extend(v_mov_literal(5 + k as u8, *r));
+    }
+    words.extend(mimg_bvh(false, 16, 5, 8));
+    for (k, v) in [3u8, 4, 2, 16, 17, 18, 19].iter().enumerate() {
+        words.extend(buffer_store_dword(*v, 28, 4 * k as u16));
+    }
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 24,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            stride: 0,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, false, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+        target: super::Target::ANY,
+        console_cf: false,
+        per_lane_only: false,
+        linked_cols: None,
+    })
+    .expect("lower");
+    assert!(lowered.bvh_window, "the program reads the BVH window");
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        stride_table: lowered.stride_table,
+        bvh_window: lowered.bvh_window,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+#[test]
+fn raw_addresses_read_through_the_bvh_window() {
+    let shader = build_window();
+    // Region A (heap slot 2, 4 KiB): the box node of the first test at
+    // +0x100 (the BVH), 0xA11CE at +0x300 and 0xB0B at +0x304.
+    let mut a = vec![0u32; 1024];
+    let node = box32(
+        [0x11, 0x22, 0x33, 0x44],
+        [unit_box(8.0), far_box(), unit_box(2.0), unit_box(5.0)],
+    );
+    a[0x100 / 4..0x100 / 4 + node.len()].copy_from_slice(&node);
+    a[0x300 / 4] = 0xA11CE;
+    a[0x304 / 4] = 0xB0B;
+    // Region B (heap slot 3, 256 bytes): 0xBEEF at +0x44.
+    let mut b = vec![0u32; 64];
+    b[0x44 / 4] = 0xBEEF;
+    // Count, then the sentinel (address 0, 16 bytes, slot 0), then entries.
+    let mut window = vec![3u32, 0, 0, 0, 0, 0, 16, 0];
+    for (start, bytes, slot) in [(A, 4096u32, 2u32), (B, 256, 3)] {
+        window.extend([start as u32, (start >> 32) as u32, bytes, slot]);
+    }
+    let sentinel = [0u32; 4];
+    let base = A + 0x100;
+    let miss_b = [0xA11CE, 0, 0xB0B, 0x33, 0x44, 0x11, INVALID];
+    // (s[0:1], s[2:3]) and the seven words expected: B hit; B past its 256
+    // bytes; an address in no region; the right low half of B under another
+    // high half.
+    let cases = [
+        (
+            base,
+            B + 0x40,
+            [0xA11CE, 0xBEEF, 0xB0B, 0x33, 0x44, 0x11, INVALID],
+        ),
+        (base, B + 0x100, miss_b),
+        (base, 0x9_0000_0040, miss_b),
+        (base, B + 0x1_0000_0040, miss_b),
+    ];
+    let mut ran = 0;
+    for warp in [false, true] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 device (warp {warp}); skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+        for (k, (s01, s23, want)) in cases.iter().enumerate() {
+            let regs = [
+                *s01 as u32,
+                (*s01 >> 32) as u32,
+                *s23 as u32,
+                (*s23 >> 32) as u32,
+            ];
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => regs[u.dword as usize],
+                    (RootType::Table, 1) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud)),
+                            (
+                                1,
+                                Root::View {
+                                    srv: true,
+                                    data: window.clone(),
+                                },
+                            ),
+                        ],
+                        views: &[
+                            View::Buffer {
+                                data: &sentinel,
+                                stride: Stride::Raw,
+                            },
+                            View::RawUav(8),
+                            View::Buffer {
+                                data: &a,
+                                stride: Stride::Raw,
+                            },
+                            View::Buffer {
+                                data: &b,
+                                stride: Stride::Raw,
+                            },
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("dispatch: {e}; debug layer: {:#?}", host.messages()));
+            assert_eq!(
+                out[0][..7],
+                want[..],
+                "warp {warp} case {k}: {:x?}",
+                &out[0][..7]
+            );
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
 }

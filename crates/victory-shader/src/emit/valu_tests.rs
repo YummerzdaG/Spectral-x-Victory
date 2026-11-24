@@ -268,6 +268,7 @@ fn try_lower_compute(native: &NativeProgram) -> Result<HostShader, String> {
         root_cbvs: lowered.root_cbvs,
         root_srvs: lowered.root_srvs,
         stride_table: lowered.stride_table,
+        bvh_window: lowered.bvh_window,
     };
 
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -1558,6 +1559,7 @@ fn run_wave_cs(wave64: bool, body: &[u32], mut check: impl FnMut(&str, &[u32])) 
 
     let shader = HostShader {
         stride_table: false,
+        bvh_window: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,
@@ -2632,6 +2634,7 @@ fn root_view_reads_stop_at_the_bound_size() {
     .expect("lower");
     let shader = HostShader {
         stride_table: false,
+        bvh_window: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

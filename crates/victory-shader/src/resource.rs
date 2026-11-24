@@ -38,6 +38,13 @@ pub struct Address {
 /// offset is then the byte offset in the code.
 pub const CODE: usize = usize::MAX;
 
+/// [`Address::param`] of an address held in data, in a program that
+/// traverses BVHs (`image_bvh*`): the console's ray-tracing code computes
+/// BVH addresses from constants and from the BVHs themselves. The lowering
+/// reads the address from the access's own registers when it runs
+/// (PORTPort/DESIGN_raytracing.md, stage 2); `offset` and `dynamic` are unused.
+pub const RAW: usize = usize::MAX - 1;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -52,6 +59,10 @@ pub enum Source {
     },
     /// Fixed in the code (an immediate sampler, say).
     Constant(Vec<u32>),
+    /// A BVH descriptor (`image_bvh*`) built in SGPRs around an address held
+    /// in data: its words are read from the registers when the access runs
+    /// (see [`RAW`]).
+    Raw,
     /// Chosen by control flow: one source per predecessor of `block`, in
     /// [`crate::ir::Block::preds`] order.
     Phi { block: usize, args: Vec<Source> },
@@ -165,6 +176,13 @@ pub fn track(
     // Group accesses in the same loop so a shared mask can select several
     // descriptors together.
     let mut first_lane_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+    // A program that traverses BVHs reads them at addresses it computes
+    // from data: those accesses are [`RAW`].
+    let traverses = p
+        .blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh")));
+    let raw = |what: &'static str| traverses && what.starts_with("an address");
     // The console compiler's waterfall reads the first lane's table offset
     // and loads that entry: accesses, offset reads and loads by block.
     let mut offset_at =
@@ -179,7 +197,10 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = match t.descriptor(inst, op, b) {
+                    Err(_) if inst.name().starts_with("image_bvh") => Source::Raw,
+                    other => other.map_err(fail)?,
+                };
                 first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
                 if let Source::Loaded { load, .. } = source
                     && let Some((_, a)) = out.scalar.iter().find(|s| s.0 == load)
@@ -208,7 +229,14 @@ pub fn track(
                     soffset,
                     ..
                 } if inst.name().contains("_load_") || inst.name().contains("_store_") => {
-                    let address = t.smem_address(inst, base, *offset, soffset).map_err(fail)?;
+                    let address = match t.smem_address(inst, base, *offset, soffset) {
+                        Err(what) if raw(what) => Address {
+                            param: RAW,
+                            offset: 0,
+                            dynamic: None,
+                        },
+                        other => other.map_err(fail)?,
+                    };
                     out.scalar.push((site, address));
                 }
                 Fields::Flat {
@@ -217,9 +245,15 @@ pub fn track(
                     offset,
                     ..
                 } if inst.name().starts_with("global_") => {
-                    let address = t
-                        .flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
-                        .map_err(fail)?;
+                    let address = match t.flat_address(inst, addr.as_ref(), saddr.as_ref(), *offset)
+                    {
+                        Err(what) if raw(what) => Address {
+                            param: RAW,
+                            offset: 0,
+                            dynamic: None,
+                        },
+                        other => other.map_err(fail)?,
+                    };
                     out.scalar.push((site, address));
                 }
                 _ => {}
@@ -3094,5 +3128,55 @@ pub(crate) mod tests {
         assert_eq!(table_offset(&r, other), 0x20);
         assert_eq!(r.waterfall.compares.len(), 2);
         assert_eq!(r.waterfall.reads.len(), 4);
+    }
+
+    /// A BVH address read from memory (a TLAS address in a table, then a
+    /// header field at it), and a BVH descriptor built around it, as the title's
+    /// ray-tracing programs do: [`RAW`] and [`Source::Raw`] there, an error
+    /// in a program that does not traverse BVHs.
+    #[test]
+    fn data_addresses_are_raw_only_in_programs_that_traverse_bvhs() {
+        let mut words = vec![
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0x3D << 26 | 1 << 18 | 2 << 6,
+            125 << 25, // s_load_dwordx2 s[2:3], s[0:1], 0
+            0x3D << 26 | 4 << 6 | 1,
+            125 << 25 | 0x30, // s_load_dword s4, s[2:3], 0x30
+            0xBE88_0304, // s_mov_b32 s8, s4
+            0xBE89_03FF,
+            0x8000_0000, // s_mov_b32 s9, 0x80000000
+            0xBE8A_03C1, // s_mov_b32 s10, -1
+            0xBE8B_03FF,
+            0x8900_03FF, // s_mov_b32 s11, 0x890003ff
+        ];
+        let tail = words.len();
+        // image_bvh_intersect_ray v[12:15], v[0:10], s[8:11]
+        words.extend([
+            0x3C << 26 | (0xE6 & 0x7F) << 18 | 1 << 15 | 1 << 12 | 0xF << 8 | 1,
+            2 << 16 | 12 << 8,
+        ]);
+        words.push(S_ENDPGM);
+        let layout = [param(Table, 0, 1)];
+        let r = track_words(&words, &layout, HwStage::Cs);
+        let raw: Vec<_> = r.scalar.iter().filter(|s| s.1.param == RAW).collect();
+        assert_eq!(raw.len(), 1, "the header read is raw: {:?}", r.scalar);
+        assert!(
+            r.scalar.iter().any(|s| s.1.param == 0),
+            "the table read is not: {:?}",
+            r.scalar
+        );
+        let bvh = r.descriptors.iter().find(|d| d.role == Role::Resource).unwrap();
+        assert!(
+            !matches!(bvh.source, Source::Loaded { .. } | Source::Phi { .. }),
+            "the BVH descriptor is not a heap's: {:?}",
+            bvh.source
+        );
+
+        let mut plain = words[..tail].to_vec();
+        plain.push(S_ENDPGM);
+        let code: Vec<u8> = plain.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 256).unwrap();
+        let err = track(&p, &layout, HwStage::Cs, lanes(&p).as_ref()).unwrap_err();
+        assert!(format!("{err}").contains("an address"), "{err}");
     }
 }
