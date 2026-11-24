@@ -26,6 +26,8 @@ pub(crate) mod flags {
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_INT64_ON_TYPED_RESOURCE: u64 = 1 << 27;
     /// DXIL 1.2 native 16-bit data types and buffer operations (SM 6.2+).
+    /// DXIL: 16-bit types are used (with NATIVE_LOW_PRECISION: native ones).
+    pub const LOW_PRECISION_PRESENT: u64 = 1 << 5;
     pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;

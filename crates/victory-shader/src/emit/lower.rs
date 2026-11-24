@@ -7771,7 +7771,8 @@ impl<'a> Lower<'a> {
                 };
                 // RawBufferStore.i16 is a DXIL 1.2 native low-precision
                 // operation; advertise the SM 6.2 capability in the module.
-                self.s.flags |= flags::NATIVE_LOW_PRECISION;
+                // dxil.dll (SDK 10.0.26100) also wants LowPrecisionPresent for i16 operations.
+                self.s.flags |= flags::LOW_PRECISION_PRESENT | flags::NATIVE_LOW_PRECISION;
                 let i16 = self.s.m.int(16);
                 let value = self.s.m.cast(c, Cast::Trunc, value, i16);
                 let undef = self.s.m.undef(i16);
