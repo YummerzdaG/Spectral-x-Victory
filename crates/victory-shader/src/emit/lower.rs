@@ -4765,7 +4765,7 @@ impl<'a> Lower<'a> {
                         // VOP3P picks each half with op_sel/op_sel_hi; VOP2
                         // takes the low half for the low product.
                         let h = if packed {
-                            self.packed_src(inst, k, high)?
+                            self.packed_src(inst, k, high, true)?
                         } else {
                             let x = s(self, k)?;
                             let x = if high {
