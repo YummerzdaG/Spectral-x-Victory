@@ -3774,6 +3774,11 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Whether `v` is a lane mask the structure follows (a low or high dword).
+    fn is_mask_value(&self, v: Value) -> bool {
+        self.x.st.masks.contains_key(&v) || self.x.st.highs.contains_key(&v)
+    }
+
     fn is_mask(&self, v: Option<Value>) -> bool {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
@@ -10084,6 +10089,25 @@ impl<'a> Lower<'a> {
                     .enumerate()
                     .filter(|&(_, &q)| self.tail[q].is_some())
                     .any(|(n, _)| matches!(self.vals.get(&phi.args[n]), Some(Val::I32(_))));
+            // A mesh program's data join some edge of which brings a lane-mask
+            // dword: the compiler reused the mask's registers for scalar data
+            // after the mask died (#1269). Another edge brings a number that
+            // is no mask. Pixel and vertex programs take the mask's ballot
+            // instead (`ballot_ok`); a mesh program has no ballot of the
+            // console's wave (`MaskData::None`).
+            let mask_data_join = has_data
+                && self.mask_data == MaskData::None
+                && self.x.native.stage == HwStage::Ms
+                && !self.is_mask_value(phi.value)
+                && p.blocks[b]
+                    .preds
+                    .iter()
+                    .zip(&phi.args)
+                    .any(|(&q, &a)| {
+                        self.tail[q].is_some()
+                            && !self.is_mask_value(a)
+                            && matches!(self.vals.get(&a), Some(Val::I32(_)))
+                    });
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
@@ -10112,6 +10136,17 @@ impl<'a> Lower<'a> {
                                 || why.starts_with("a descriptor read only as data")) =>
                     {
                         self.s.m.i32(0)
+                    }
+                    // The mask's dword on its edge is undefined: the reads are
+                    // taken to come by the data edges only (#1269).
+                    // shortcut: a read that does come by the mask's edge gets
+                    // an undefined value where the console reads the mask.
+                    (Some(Val::Missing(_)), false)
+                        if mask_data_join
+                            && self.read_phis.contains(&phi.value)
+                            && self.is_mask_value(arg) =>
+                    {
+                        self.s.m.undef(self.s.t.i32)
                     }
                     (Some(Val::Missing("barycentrics read directly")), false)
                         if self.read_phis.contains(&phi.value)
@@ -10402,6 +10437,83 @@ mod tests {
         // With an inferred partner the same gap is not assumed to be zero.
         assert!(packed_input_half(&sig, 6, Some(7), 6, false).is_err());
         assert!(packed_input_half(&sig, 6, None, 4, false).is_err());
+    }
+
+    /// Lowers a wave64 mesh program of 64 lanes, one vertex and primitive each.
+    fn lower_mesh64(words: &[u32]) -> Result<Lowered, crate::ShaderError> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: true,
+            vgprs: 256,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: vec![],
+                clip_cntl: 0,
+                threads: 64,
+                max_vertices: 64,
+                max_primitives: 64,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 256).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+            target: super::super::Target::ANY,
+            console_cf: false,
+            per_lane_only: false,
+            psv: None,
+            linked_cols: None,
+        })
+    }
+
+    /// A mesh program's scalar join of a dead lane-mask dword (`s9`, the high
+    /// half of `s[8:9]` = EXEC or 0) and a number (45) lowers, the mask's edge
+    /// undefined (the compiler reused the register after the mask died, as in
+    /// the title's mesh programs 235e5686, 4ee6e34d, 41b1fbed). A join of two
+    /// masks read as data is still refused. Words after #1269's test.
+    #[test]
+    fn a_mesh_join_of_a_dead_mask_dword_and_a_number_lowers() {
+        let program = |other: u32| {
+            [
+                0x7E08_0500, // v_readfirstlane_b32 s4, v0
+                0xBF06_8004, // s_cmp_eq_u32 s4, 0
+                0xBF85_0002, // s_cbranch_scc1 +2
+                0x8588_807E, // s_cselect_b64 s[8:9], exec, 0
+                0xBF82_0001, // s_branch +1
+                other,       // s_mov_b32 s9, 45 / s_mov_b64 s[8:9], exec
+                0x7E00_0209, // v_mov_b32 v0, s9
+                0xF800_08CF,
+                0x0000_0000, // exp pos0 v0, v0, v0, v0 done
+                0xF800_094F,
+                0x0000_0000, // exp prim v0, v0, v0, v0 done
+                S_ENDPGM,
+            ]
+        };
+        let l = lower_mesh64(&program(0xBE89_03AD)).expect("a dead mask dword joined with 45");
+        #[cfg(windows)]
+        if let Ok(mut v) = crate::emit::validator::Validator::load(
+            crate::emit::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut dxil = l.dxil.clone();
+            v.validate(&mut dxil).expect("validates");
+        }
+        let err = lower_mesh64(&program(0xBE88_047E)).err().expect("two masks joined");
+        assert!(err.to_string().contains("a lane mask read as data"), "{err}");
     }
 
     /// Lowers a compute program of constants: whether it translates.
