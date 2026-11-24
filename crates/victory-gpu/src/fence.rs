@@ -115,6 +115,16 @@ thread_local! {
     /// The queue whose work runs on this thread (its timeline's address)
     /// and that work's op number: who makes a write this thread applies.
     pub(crate) static RUNNING: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+    /// What kind of write [`write_and_collect`] is making on this thread.
+    static KIND: std::cell::Cell<&'static str> = const { std::cell::Cell::new("a write") };
+}
+
+/// Runs `f` with its title-memory writes labelled `kind` for [`last_writer`].
+pub(crate) fn as_kind<R>(kind: &'static str, f: impl FnOnce() -> R) -> R {
+    let before = KIND.with(|k| k.replace(kind));
+    let r = f();
+    KIND.with(|k| k.set(before));
+    r
 }
 
 /// The last write to an address a queue held back for.
@@ -124,6 +134,9 @@ struct LastWrite {
     by: Option<(usize, u64)>,
     value: Option<u64>,
     at: Instant,
+    /// The kind of write and the range it covered.
+    kind: &'static str,
+    range: (usize, usize),
 }
 
 /// Addresses queues held back for (256 at most), their width and their
@@ -138,11 +151,28 @@ fn note_writes(fences: &MutexGuard<'_, BTreeMap<usize, usize>>, at: usize, end: 
         return;
     };
     let by = RUNNING.with(std::cell::Cell::get);
+    let kind = KIND.with(std::cell::Cell::get);
     for (&address, (bytes, last)) in map.iter_mut() {
         if address < end && at < address.saturating_add(*bytes) {
-            let operand = if *bytes == 8 { Operand::Qword } else { Operand::Dword(u32::MAX) };
-            let value = Predicate { address, operand, comparison: 8, reference: 0 }.value(fences);
-            *last = Some(LastWrite { by, value, at: Instant::now() });
+            let operand = if *bytes == 8 {
+                Operand::Qword
+            } else {
+                Operand::Dword(u32::MAX)
+            };
+            let value = Predicate {
+                address,
+                operand,
+                comparison: 8,
+                reference: 0,
+            }
+            .value(fences);
+            *last = Some(LastWrite {
+                by,
+                value,
+                at: Instant::now(),
+                kind,
+                range: (at, end),
+            });
         }
     }
 }
@@ -156,15 +186,22 @@ fn last_writer(wait: Predicate) -> String {
         .and_then(|m| m.get(&wait.address).and_then(|(_, l)| *l));
     match last {
         None => "no write seen since a queue first held back for it".into(),
-        Some(LastWrite { by, value, at }) => {
+        Some(LastWrite {
+            by,
+            value,
+            at,
+            kind,
+            range,
+        }) => {
             let value = value.map_or("?".into(), |v| format!("{v:#x}"));
             let ago = at.elapsed().as_millis();
+            let what = format!("{kind} of {:#x}+{:#x}", range.0, range.1 - range.0);
             match by {
                 Some((queue, op)) => format!(
-                    "queue {queue:#x} op {op}, {ago} ms ago, wrote {value}; that queue now: {}",
+                    "queue {queue:#x} op {op}, {ago} ms ago, wrote {value} ({what}); that queue now: {}",
                     crate::timeline::describe(queue)
                 ),
-                None => format!("no queue's work (the CPU), {ago} ms ago, wrote {value}"),
+                None => format!("no queue's work (the CPU), {ago} ms ago, wrote {value} ({what})"),
             }
         }
     }
@@ -181,7 +218,8 @@ fn note_wait(wait: Predicate, value: Option<u64>, queue: usize) {
         let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
         let map = watched.get_or_insert_with(Default::default);
         if map.len() < 256 {
-            map.entry(wait.address).or_insert((wait.operand.bytes(), None));
+            map.entry(wait.address)
+                .or_insert((wait.operand.bytes(), None));
         }
     }
     if seen.len() >= 256 || !seen.insert(wait.address) {
@@ -430,7 +468,11 @@ impl MemoryWait {
             on_fresh_match(self.predicate);
             return true;
         }
-        note_wait(self.predicate, self.predicate.value(&fences), Arc::as_ptr(queue) as usize);
+        note_wait(
+            self.predicate,
+            self.predicate.value(&fences),
+            Arc::as_ptr(queue) as usize,
+        );
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.observed = Some(observed.clone());
         pending.push(Pending {
@@ -683,8 +725,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
     let at = fence.value.as_ptr() as usize;
-    write_and_collect(at, size_of::<u64>(), || {
-        fence.value.store(value, Ordering::Release)
+    as_kind("a fence signal", || {
+        write_and_collect(at, size_of::<u64>(), || {
+            fence.value.store(value, Ordering::Release)
+        })
     })
     .run();
     S_OK
@@ -913,7 +957,11 @@ mod tests {
         drop(pending);
         isolated[0].since = Instant::now() - STALL;
         // Without bound (VICTORY_MEMORY_WAIT_MS=0).
-        assert!(scan_memory_bounded(&live(), &mut isolated, None, None).0.is_empty());
+        assert!(
+            scan_memory_bounded(&live(), &mut isolated, None, None)
+                .0
+                .is_empty()
+        );
         assert!(isolated[0].warned);
         assert!(!wait.register(&timeline, |_| {}));
         drop(timeline);

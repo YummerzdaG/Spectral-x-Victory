@@ -163,7 +163,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 // Host::execute prepares CPU copies for its entire batch before
                 // publishing bottom-of-pipe writes. Finish the suffix before a
                 // following list can sample the memory it writes.
-                ops.push(run_lists(std::mem::take(&mut batch), std::mem::take(&mut leases)));
+                ops.push(run_lists(
+                    std::mem::take(&mut batch),
+                    std::mem::take(&mut leases),
+                ));
             }
         }
         if !batch.is_empty() || !leases.is_empty() {
@@ -295,25 +298,27 @@ impl Written {
             }
             Written::SystemTimestamp => system_timestamp(),
         };
-        crate::fence::write_and_collect(at as usize, bytes, || {
-            // SAFETY: the title names writable GPU memory (unified with ours).
-            // Use atomic Release stores when aligned so concurrent readers (such
-            // as a fence's `AtomicU64` value) observe them without a data race.
-            unsafe {
-                if bytes == 4 {
-                    if (at as usize).is_multiple_of(align_of::<AtomicU32>()) {
-                        (*at.cast::<AtomicU32>()).store(value as u32, Ordering::Release);
+        crate::fence::as_kind("a bottom-of-pipe write", || {
+            crate::fence::write_and_collect(at as usize, bytes, || {
+                // SAFETY: the title names writable GPU memory (unified with ours).
+                // Use atomic Release stores when aligned so concurrent readers (such
+                // as a fence's `AtomicU64` value) observe them without a data race.
+                unsafe {
+                    if bytes == 4 {
+                        if (at as usize).is_multiple_of(align_of::<AtomicU32>()) {
+                            (*at.cast::<AtomicU32>()).store(value as u32, Ordering::Release);
+                        } else {
+                            at.cast::<u32>().write_unaligned(value as u32);
+                            std::sync::atomic::fence(Ordering::Release);
+                        }
+                    } else if (at as usize).is_multiple_of(align_of::<AtomicU64>()) {
+                        (*at.cast::<AtomicU64>()).store(value, Ordering::Release);
                     } else {
-                        at.cast::<u32>().write_unaligned(value as u32);
+                        at.cast::<u64>().write_unaligned(value);
                         std::sync::atomic::fence(Ordering::Release);
                     }
-                } else if (at as usize).is_multiple_of(align_of::<AtomicU64>()) {
-                    (*at.cast::<AtomicU64>()).store(value, Ordering::Release);
-                } else {
-                    at.cast::<u64>().write_unaligned(value);
-                    std::sync::atomic::fence(Ordering::Release);
                 }
-            }
+            })
         })
     }
 }
@@ -627,7 +632,9 @@ fn apply_page_mappings(map: crate::resource::PageMapper, pool: u64, ops: &[PageO
     }
     if !ok {
         static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        ONCE.call_once(|| {
+            tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed")
+        });
     }
 }
 

@@ -1699,9 +1699,9 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     batch.title_written();
-                    woken.add(crate::fence::write_and_collect(dst, len, || {
+                    woken.add(crate::fence::as_kind("a deferred copy", || crate::fence::write_and_collect(dst, len, || {
                         copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    }));
+                    })));
                     len
                 }
                 &Step::Fill(dst, src, len) => {
@@ -1725,7 +1725,9 @@ impl HostList {
                 Step::Run(_, _, work) | Step::Host(work) => {
                     if let Step::Run(dst, len, _) = step {
                         batch.title_written();
-                        woken.add(crate::fence::write_and_collect(*dst, *len, work));
+                        woken.add(crate::fence::as_kind("deferred CPU work", || {
+                            crate::fence::write_and_collect(*dst, *len, work)
+                        }));
                     } else {
                         work();
                     }
