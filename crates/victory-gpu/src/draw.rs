@@ -124,6 +124,35 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// What [`State::snap`] noted for after its draw or dispatch.
+#[cfg(feature = "diagnostics")]
+struct Snapped {
+    hash: String,
+    writes: Vec<usize>,
+    query: Option<u32>,
+}
+
+/// Whether the op log (`VICTORY_OP_LOG=1`) covers the frame being built:
+/// one listed for capture.
+#[cfg(feature = "diagnostics")]
+fn op_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OP_LOG").is_some_and(|v| v == "1"))
+        && crate::capture::listed(crate::queue::presented() + 1)
+}
+
+/// Logs one op-log line (see [`State::op_log`]): clears and copies too.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn op_note(text: impl FnOnce() -> String) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if !op_log_on() {
+        return;
+    }
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let frame = crate::queue::presented() + 1;
+    tracing::info!("op {frame}.{n} {}", text());
+}
+
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -545,6 +574,18 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
+        #[cfg(feature = "diagnostics")]
+        let snapped = self.snap(list, true);
+        let ran = self.dispatch_run(list, x, y, z);
+        #[cfg(feature = "diagnostics")]
+        self.snap_after(list, snapped);
+        #[cfg(feature = "diagnostics")]
+        self.op_log(&format!("dispatch {x}x{y}x{z}"), true, ran);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = ran;
+    }
+
+    fn dispatch_run(&mut self, list: &HostList, x: u32, y: u32, z: u32) -> bool {
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -553,7 +594,7 @@ impl State {
                 crate::pipeline::note_drop(self.pipeline as This);
                 self.note_dropped_writes();
             }
-            return;
+            return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
@@ -566,21 +607,22 @@ impl State {
                 crate::pipeline::note_drop(self.pipeline as This);
                 self.note_dropped_writes();
             }
-            return;
+            return false;
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
-            return;
+            return false;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -624,6 +666,8 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         #[cfg(feature = "diagnostics")]
+        let snapped = self.snap(list, false);
+        #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
@@ -637,6 +681,10 @@ impl State {
                 }
                 Err(_) => false,
             };
+        #[cfg(feature = "diagnostics")]
+        self.snap_after(list, snapped);
+        #[cfg(feature = "diagnostics")]
+        self.op_log("mesh", false, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -676,6 +724,151 @@ impl State {
             for &t in &self.targets {
                 crate::producers::dropped_target(&writer, t);
             }
+        }
+    }
+
+    /// Diagnostics (`VICTORY_OP_LOG=1`): in frames listed for capture, one
+    /// line per draw, mesh dispatch or dispatch: whether it ran on the host,
+    /// its shaders, and the title resources it renders to, writes and reads
+    /// through its tables (as target dumps name them), to find which work
+    /// should have filled a target a dump shows empty.
+    #[cfg(feature = "diagnostics")]
+    fn op_log(&self, kind: &str, compute: bool, ran: bool) {
+        if ran && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+            crate::capture::note_ran(&p.name);
+        }
+        if !op_log_on() {
+            return;
+        }
+        let mut stages = Vec::new();
+        let (mut writes, mut reads, mut mem) = (Vec::new(), Vec::new(), Vec::new());
+        for (stage, hash, used) in crate::pipeline::native_used(self.pipeline as This) {
+            stages.push(format!("{stage} {hash}"));
+            for u in used.iter().filter(|u| u.root == RootType::Table) {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                    reads.push(format!("s{}: unset", u.slot));
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let view = crate::descriptor::view(handle);
+                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                // Where in title memory the view reads or writes: buffer
+                // ranges, and textures' first byte.
+                if let Some(v) = view.as_ref() {
+                    let tag = format!("{hash}:{:?}@{}", u.kind, u.table_offset_dwords);
+                    if let Some((at, len)) = crate::descriptor::host::buffer_range(v) {
+                        mem.push(format!("{tag} buf {at:#x}+{len:#x}"));
+                    } else if let Some(View::Shader(r, _) | View::Unordered(r, ..)) = placed.as_ref().or(Some(v))
+                        && let Some((data, _)) = crate::resource::texture_memory(*r as This)
+                    {
+                        mem.push(format!("{tag} tex {r:#x} at {:#x}", data as usize));
+                    }
+                }
+                match placed.as_ref().or(view.as_ref()) {
+                    Some(View::Unordered(r, ..)) => writes.push(format!("{r:#x}")),
+                    Some(View::Shader(r, _)) => {
+                        if crate::resource::host_resource(*r as This).is_some_and(|t| {
+                            // SAFETY: a live resource.
+                            unsafe { t.GetDesc() }.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+                        }) {
+                            reads.push(format!("{r:#x}"));
+                        }
+                    }
+                    Some(View::Placed(true, ..)) => writes.push("placed".into()),
+                    None if u.kind != ResourceType::Sampler => {
+                        reads.push(format!("{:?} s{}+{}: none", u.kind, u.slot, u.table_offset_dwords));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut rts: Vec<String> = self.targets.iter().map(|t| format!("{t:#x}")).collect();
+        if self.depth != 0 {
+            rts.push(format!("depth {:#x}", self.depth));
+        }
+        op_note(|| {
+            format!(
+                "{kind} {} [{}] rt {rts:?} uav {writes:?} srv {reads:?} mem {mem:?}",
+                if ran { "RAN" } else { "DROPPED" },
+                stages.join(", ")
+            )
+        });
+    }
+
+    /// Diagnostics (`VICTORY_SNAP_AT`, see [`crate::capture::snap_hash`]):
+    /// before a draw or dispatch running a named shader, copies of the
+    /// textures it reads through its tables and of its targets.
+    #[cfg(feature = "diagnostics")]
+    fn snap(&self, list: &HostList, compute: bool) -> Option<Snapped> {
+        if std::env::var_os("VICTORY_SNAP_AT").is_none() || !crate::capture::listed(crate::queue::presented() + 1) {
+            return None;
+        }
+        let used = crate::pipeline::native_used(self.pipeline as This);
+        let hashes: Vec<String> = used.iter().map(|(_, h, _)| h.to_ascii_lowercase()).collect();
+        let hash = crate::capture::snap_hash(&hashes)?;
+        let mut seen = Vec::new();
+        let mut writes = Vec::new();
+        for (_, _, used) in &used {
+            for u in used
+                .iter()
+                .filter(|u| u.root == RootType::Table && matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
+            {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let view = crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4);
+                if let Some((at, len)) = view.as_ref().and_then(crate::descriptor::host::buffer_range)
+                    && len > 0
+                    && len <= 256
+                {
+                    crate::capture::snapshot_buffer(list, &hash, at, len);
+                    continue;
+                }
+                let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+                if let Some(View::Unordered(r, ..)) = placed.as_ref().or(view.as_ref())
+                    && *r != 0
+                    && !writes.contains(r)
+                {
+                    writes.push(*r);
+                }
+                if let Some(View::Shader(r, _) | View::Unordered(r, ..)) = placed.as_ref().or(view.as_ref())
+                    && *r != 0
+                    && !seen.contains(r)
+                {
+                    seen.push(*r);
+                }
+            }
+        }
+        if !compute {
+            for &t in self.targets.iter().chain((self.depth != 0).then_some(&self.depth)) {
+                if !seen.contains(&t) {
+                    seen.push(t);
+                }
+            }
+            writes.extend(self.targets.iter().copied());
+        }
+        // `VICTORY_SNAP_TARGETS=1`: only what the pass writes, before and after.
+        if std::env::var_os("VICTORY_SNAP_TARGETS").is_some() {
+            seen.retain(|r| writes.contains(r));
+        }
+        for r in seen {
+            crate::capture::snapshot(list, &hash, r as This);
+        }
+        let query = crate::capture::stats_begin(list, &hash);
+        Some(Snapped { hash, writes, query })
+    }
+
+    /// After a draw or dispatch [`State::snap`] took a snapshot for: its
+    /// pipeline statistics, and copies of what it wrote.
+    #[cfg(feature = "diagnostics")]
+    fn snap_after(&self, list: &HostList, snapped: Option<Snapped>) {
+        let Some(s) = snapped else { return };
+        if let Some(q) = s.query {
+            crate::capture::stats_end(list, q);
+        }
+        let hash = format!("{}-after", s.hash);
+        for r in s.writes {
+            crate::capture::snapshot(list, &hash, r as This);
         }
     }
 
@@ -913,6 +1106,8 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        #[cfg(feature = "diagnostics")]
+        let snapped = self.snap(list, false);
         let rects = self.topology == RECTANGLES;
         let ran = self.prepare(list, false) && (!rects || self.rectangles(list, vertices, first));
         if ran {
@@ -931,6 +1126,10 @@ impl State {
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        self.snap_after(list, snapped);
+        #[cfg(feature = "diagnostics")]
+        self.op_log("draw", false, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1006,6 +1205,8 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
+        #[cfg(feature = "diagnostics")]
+        let snapped = self.snap(list, false);
         if self.topology == RECTANGLES {
             once!("indexed rectangles not drawn");
         }
@@ -1020,6 +1221,10 @@ impl State {
             };
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        #[cfg(feature = "diagnostics")]
+        self.snap_after(list, snapped);
+        #[cfg(feature = "diagnostics")]
+        self.op_log("indexed", false, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -1038,6 +1243,23 @@ impl State {
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
     pub(crate) fn execute_indirect(
+        &mut self,
+        list: &HostList,
+        shape: (u32, u32, u32),
+        arguments: u64,
+        count: Option<u64>,
+    ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let snapped = self.snap(list, shape.0 == 2);
+        let ran = self.execute_indirect_run(list, shape, arguments, count);
+        #[cfg(feature = "diagnostics")]
+        self.snap_after(list, snapped);
+        #[cfg(feature = "diagnostics")]
+        self.op_log(&format!("indirect kind {} max {}", shape.0, shape.2), shape.0 == 2, ran);
+        ran
+    }
+
+    fn execute_indirect_run(
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),

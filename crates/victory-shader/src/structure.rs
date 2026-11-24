@@ -476,6 +476,23 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
     run(Lanes::new(program, false)?)
 }
 
+/// As [`structure`], also taking a lane mask the compiler spilled to a VGPR
+/// lane (`v_writelane_b32`) and read back (`v_readlane_b32`) as the mask it
+/// saved: a retry for programs whose masks [`structure`] cannot follow, so
+/// those it can keep their form.
+pub fn structure_spills(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, false)?;
+    l.spills = true;
+    run(l)
+}
+
+/// [`structure_console`] with [`structure_spills`]' spill slots.
+pub fn structure_console_spills(program: &Program) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, true)?;
+    l.spills = true;
+    run(l)
+}
+
 /// The same for a program run as the console runs it: every lane of the
 /// console wave through every block, the branches taken wave-wide. Masks
 /// joined at a block are never resolved from what the lanes arriving there
@@ -507,6 +524,8 @@ struct Lanes<'a> {
     p: &'a Program,
     /// See [`structure_console`].
     console: bool,
+    /// Masks read back from VGPR spill slots are the masks saved there.
+    spills: bool,
     order: Vec<usize>,
     /// Reverse-postorder index per block.
     index: Vec<usize>,
@@ -584,6 +603,7 @@ impl<'a> Lanes<'a> {
         Ok(Lanes {
             p,
             console,
+            spills: false,
             order,
             index,
             incoming,
@@ -799,6 +819,17 @@ impl<'a> Lanes<'a> {
             return (m, false);
         }
         let p = self.p;
+        // A mask the compiler spilled to a VGPR lane and read back: the mask
+        // it saved there.
+        if self.spills
+            && let (Some(lo), Some(hi)) = (self.spilled(k.0), self.spilled(k.1))
+            && (lo, hi) != k
+        {
+            let r = self.mask((lo, hi));
+            let cache = if r.1 { &mut self.masks } else { &mut self.other };
+            cache.insert(k, r.0);
+            return r;
+        }
         let (m, derived) = match self.join(k) {
             Some(join) => join,
             None => {
@@ -832,6 +863,52 @@ impl<'a> Lanes<'a> {
         };
         cache.insert(k, m);
         (m, derived)
+    }
+
+    /// The scalar `v` copies when it is `v_readlane_b32` of a constant lane
+    /// that a chain of `v_writelane_b32` filled (the compiler's SGPR spill
+    /// slots): the scalar written to that lane, the writes to other lanes
+    /// skipped. `v` itself when it is no such read; `None` when the chain
+    /// ends elsewhere (a phi, another write to the register).
+    fn spilled(&self, v: Value) -> Option<Value> {
+        let lane = |op: Option<&Operand>| match op? {
+            &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            &Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let def = |v: Value| {
+            let &(b, i) = self.defs.get(&v)?;
+            Some(&self.p.blocks[b].insts[i])
+        };
+        let Some(read) = def(v).filter(|i| i.name() == "v_readlane_b32") else {
+            return Some(v);
+        };
+        let Fields::Valu(f) = &read.fields else {
+            return Some(v);
+        };
+        let (Some(&Operand::Vector { reg, .. }), Some(want)) = (f.src.first(), lane(f.src.get(1))) else {
+            return Some(v);
+        };
+        let mut slot = read.read(crate::ir::Reg::V(reg))?;
+        // Bounded: a spill slot's chain is the writes since the register was
+        // last written whole.
+        for _ in 0..256 {
+            let write = def(slot).filter(|i| i.name() == "v_writelane_b32")?;
+            let Fields::Valu(w) = &write.fields else {
+                return None;
+            };
+            let Some(&Operand::Vector { reg: to, .. }) = w.dst.as_ref() else {
+                return None;
+            };
+            if lane(w.src.get(1))? == want {
+                let Some(&Operand::Scalar { code, .. }) = w.src.first() else {
+                    return None;
+                };
+                return write.read(crate::ir::Reg::S(code));
+            }
+            slot = write.read(crate::ir::Reg::V(to))?;
+        }
+        None
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
@@ -1292,6 +1369,39 @@ mod tests {
             Some((Atom::Lane(cmp), Bool::TRUE, Bool::FALSE))
         );
         assert_eq!(guarded(&s), 0, "{:?}", s.guards);
+    }
+
+    #[test]
+    fn a_mask_spilled_to_a_vgpr_lane_keeps_its_mask() {
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xD761_0001,
+                0x0001_086A, // v_writelane_b32 v1, vcc_lo, 4
+                0xD761_0001,
+                0x0001_0A80, // v_writelane_b32 v1, 0, 5 (another lane)
+                0xD760_0006,
+                0x0001_0901, // v_readlane_b32 s6, v1, 4
+                0xD760_0007,
+                0x0001_0B01, // v_readlane_b32 s7, v1, 5
+                0xD501_0002,
+                0x0019_00F2, // v_cndmask_b32 v2, 1.0, 0, s6
+                0xD501_0003,
+                0x001D_00F2, // v_cndmask_b32 v3, 1.0, 0, s7
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure_spills(&p).unwrap();
+        let insts = &p.blocks[0].insts;
+        let cmp = insts[0].write(Reg::S(VCC)).unwrap();
+        let read = insts[3].write(Reg::S(6)).unwrap();
+        assert_eq!(insts[3].name(), "v_readlane_b32");
+        assert_eq!(s.masks.get(&read), s.masks.get(&cmp));
+        assert!(s.masks.contains_key(&read));
+        // Lane 5 holds a constant, not a mask derived from a compare.
+        let other = insts[4].write(Reg::S(7)).unwrap();
+        assert!(!s.masks.contains_key(&other));
     }
 
     #[test]
