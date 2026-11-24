@@ -59,6 +59,7 @@ impl Timeline {
 
     /// Publish a whole ExecuteCommandLists call before starting its first segment.
     pub(crate) fn submit_batch(self: &Arc<Self>, ops: impl IntoIterator<Item = Op>) {
+        register(self);
         let mut s = self.lock();
         for op in ops {
             s.ops.push_back(op);
@@ -120,8 +121,12 @@ impl Timeline {
                     }
                 }
                 Op::Run(work) => {
+                    let op = s.done + 1;
                     drop(s);
+                    let me = Some((Arc::as_ptr(self) as usize, op));
+                    let before = crate::fence::RUNNING.with(|r| r.replace(me));
                     work();
+                    crate::fence::RUNNING.with(|r| r.set(before));
                     s = self.lock();
                 }
             }
@@ -131,4 +136,48 @@ impl Timeline {
         s.busy = false;
         self.moved.notify_all();
     }
+}
+
+/// Timelines by address, for [`describe`] (diagnostics of memory waits).
+static TIMELINES: Mutex<Option<std::collections::HashMap<usize, std::sync::Weak<Timeline>>>> =
+    Mutex::new(None);
+
+fn register(timeline: &Arc<Timeline>) {
+    let mut all = TIMELINES.lock().unwrap_or_else(|e| e.into_inner());
+    let all = all.get_or_insert_with(Default::default);
+    let key = Arc::as_ptr(timeline) as usize;
+    if !all.contains_key(&key) {
+        all.retain(|_, t| t.strong_count() > 0);
+        all.insert(key, Arc::downgrade(timeline));
+    }
+}
+
+/// What the queue at `address` is doing: held back on what, ops left.
+/// Never blocks (callers hold fence locks, which come after a timeline's).
+pub(crate) fn describe(address: usize) -> String {
+    let timeline = TIMELINES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&address).and_then(std::sync::Weak::upgrade));
+    let Some(timeline) = timeline else {
+        return "gone".into();
+    };
+    let Ok(s) = timeline.state.try_lock() else {
+        return "busy (its state is locked)".into();
+    };
+    let front = match s.ops.front() {
+        None => "nothing queued".to_string(),
+        Some(Op::Wait(fence, value)) => {
+            format!("fence wait for {value:#x} (fence at {:#x})", fence.current())
+        }
+        Some(Op::Memory(wait)) => format!("memory wait at {:#x}", wait.address()),
+        Some(Op::Run(_)) => "lists to run".into(),
+    };
+    format!(
+        "held {}, running {}, {} ops queued, first: {front}",
+        s.held,
+        s.busy,
+        s.ops.len()
+    )
 }

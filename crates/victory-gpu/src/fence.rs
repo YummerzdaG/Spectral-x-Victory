@@ -111,16 +111,84 @@ fn dropped_writers(wait: Predicate) -> Vec<String> {
     }
 }
 
+thread_local! {
+    /// The queue whose work runs on this thread (its timeline's address)
+    /// and that work's op number: who makes a write this thread applies.
+    pub(crate) static RUNNING: std::cell::Cell<Option<(usize, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The last write to an address a queue held back for.
+#[derive(Clone, Copy)]
+struct LastWrite {
+    /// The queue and op number, or None (the title's CPU, or no queue).
+    by: Option<(usize, u64)>,
+    value: Option<u64>,
+    at: Instant,
+}
+
+/// Addresses queues held back for (256 at most), their width and their
+/// last write. A leaf lock.
+static WATCHED: Mutex<Option<std::collections::HashMap<usize, (usize, Option<LastWrite>)>>> =
+    Mutex::new(None);
+
+/// After a write of `at..end`: notes it for the watched addresses it covers.
+fn note_writes(fences: &MutexGuard<'_, BTreeMap<usize, usize>>, at: usize, end: usize) {
+    let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = watched.as_mut().filter(|m| !m.is_empty()) else {
+        return;
+    };
+    let by = RUNNING.with(std::cell::Cell::get);
+    for (&address, (bytes, last)) in map.iter_mut() {
+        if address < end && at < address.saturating_add(*bytes) {
+            let operand = if *bytes == 8 { Operand::Qword } else { Operand::Dword(u32::MAX) };
+            let value = Predicate { address, operand, comparison: 8, reference: 0 }.value(fences);
+            *last = Some(LastWrite { by, value, at: Instant::now() });
+        }
+    }
+}
+
+/// Who last wrote `wait`'s address, and what that queue is doing now.
+fn last_writer(wait: Predicate) -> String {
+    let last = WATCHED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&wait.address).and_then(|(_, l)| *l));
+    match last {
+        None => "no write seen since a queue first held back for it".into(),
+        Some(LastWrite { by, value, at }) => {
+            let value = value.map_or("?".into(), |v| format!("{v:#x}"));
+            let ago = at.elapsed().as_millis();
+            match by {
+                Some((queue, op)) => format!(
+                    "queue {queue:#x} op {op}, {ago} ms ago, wrote {value}; that queue now: {}",
+                    crate::timeline::describe(queue)
+                ),
+                None => format!("no queue's work (the CPU), {ago} ms ago, wrote {value}"),
+            }
+        }
+    }
+}
+
 /// Logs a wait the queue has to hold back for: each address the first time
-/// (256 at most), with what is there now and any dropped writer of it.
-fn note_wait(wait: Predicate, value: Option<u64>) {
+/// (256 at most), with what is there now and any dropped writer of it;
+/// the address is watched for who writes it next ([`last_writer`]).
+fn note_wait(wait: Predicate, value: Option<u64>, queue: usize) {
     static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_with(Default::default);
+    {
+        let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        let map = watched.get_or_insert_with(Default::default);
+        if map.len() < 256 {
+            map.entry(wait.address).or_insert((wait.operand.bytes(), None));
+        }
+    }
     if seen.len() >= 256 || !seen.insert(wait.address) {
         return;
     }
     tracing::info!(
+        queue = format_args!("{queue:#x}"),
         address = format_args!("{:#x}", wait.address),
         operand = ?wait.operand,
         comparison = wait.comparison,
@@ -338,6 +406,11 @@ impl MemoryWait {
         }
     }
 
+    /// The address the wait reads.
+    pub(crate) fn address(&self) -> usize {
+        self.predicate.address
+    }
+
     pub(crate) fn is_fresh_repeat(&self, predicate: Predicate) -> bool {
         self.observed.is_none() && self.predicate == predicate
     }
@@ -357,7 +430,7 @@ impl MemoryWait {
             on_fresh_match(self.predicate);
             return true;
         }
-        note_wait(self.predicate, self.predicate.value(&fences));
+        note_wait(self.predicate, self.predicate.value(&fences), Arc::as_ptr(queue) as usize);
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.observed = Some(observed.clone());
         pending.push(Pending {
@@ -430,6 +503,8 @@ fn scan_memory_bounded(
                     value = ?wait.value(fences).map(|v| format!("{v:#x}")),
                     reachable = matches!(entry.queue, WaitingQueue::Reachable(_)),
                     dropped_writers = ?dropped_writers(wait),
+                    waiting_queue = ?queue.as_ref().map(|q| format!("{:#x}", Arc::as_ptr(q) as usize)),
+                    last_writer = %last_writer(wait),
                     waited = ?entry.since.elapsed(),
                     gave_up = n,
                     "GPU queue gave up on a list's memory wait and runs on"
@@ -694,6 +769,11 @@ impl Held {
         fence(self.0.get()).value.load(Ordering::Acquire) >= value
     }
 
+    /// The fence's value now.
+    pub(crate) fn current(&self) -> u64 {
+        fence(self.0.get()).value.load(Ordering::Acquire)
+    }
+
     pub(crate) fn signal(&self, value: u64) {
         signal(self.0.get(), value);
     }
@@ -728,6 +808,7 @@ pub(crate) fn write_and_collect(at: usize, bytes: usize, store: impl FnOnce()) -
     let live = live();
     let mut pending = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     store();
+    note_writes(&live, at, end);
     let (mut ready, _) = scan_memory(&live, &mut pending, Some(at..end));
     drop(pending);
     // A copied range may cover more than one fence.
