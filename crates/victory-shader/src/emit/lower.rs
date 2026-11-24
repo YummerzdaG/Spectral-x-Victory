@@ -4610,6 +4610,26 @@ impl<'a> Lower<'a> {
             // record count. From #329: an exact, statically addressed
             // four-dword binding of a structured buffer (as its PSV0
             // declarations confirm) is queried as one; nothing else is.
+            // An image descriptor (eight dwords) no access uses: its
+            // kind from the declarations, as #329 takes a structured
+            // buffer's, so its words (sizes, levels, type) are queried.
+            None if count == 8 => {
+                let address = self.scalar.get(&site).ok_or_else(read_only)?;
+                let kind = used
+                    .filter(|b| {
+                        address.dynamic.is_none()
+                            && b.table_offset_dwords.checked_mul(4) == Some(address.offset)
+                            && b.dwords == 8
+                            && matches!(b.kind, ResourceType::Srv | ResourceType::Uav)
+                    })
+                    .and_then(|b| {
+                        self.x.psv.and_then(|part| {
+                            super::declared_texture_kind(part, b.lower_bound, uav)
+                        })
+                    })
+                    .ok_or_else(read_only)?;
+                ((kind | u, 0x409), Some(kind))
+            }
             None => {
                 let address = self.scalar.get(&site).ok_or_else(read_only)?;
                 let Some(binding) = used.filter(|b| {
