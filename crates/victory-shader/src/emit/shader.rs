@@ -24,6 +24,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_INT64_ON_TYPED_RESOURCE: u64 = 1 << 27;
+    /// DXIL 1.2 native 16-bit data types and buffer operations (SM 6.2+).
+    pub const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
     pub const ATOMIC_INT64_ON_HEAP_RESOURCE: u64 = 1 << 32;
@@ -654,6 +656,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_INT64_ON_HEAP_RESOURCE != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
