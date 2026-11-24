@@ -745,6 +745,14 @@ impl State {
                 *slot = Some(host.heap.clone());
             }
         }
+        // #1778: every root signature we make indexes its sampler heap
+        // directly, so a list whose title binds no sampler heap (compute
+        // reading views only) gets ours.
+        if resolved[1].is_none()
+            && let Some(h) = crate::descriptor::fallback_samplers()
+        {
+            resolved[1] = Some(h.heap.clone());
+        }
         self.sync_heaps(list, resolved);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
