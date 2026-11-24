@@ -36,6 +36,13 @@ pub(crate) struct HostHeap {
     /// Per-slot element byte stride (`u32`) for structured buffers whose
     /// stride shader analysis could not recover statically.
     strides: Option<StrideTable>,
+    /// The acceleration-structure address each slot's view names, for the
+    /// BVH window (`crate::bvh_window`): dword 0 the slot count, then two
+    /// dwords per slot (0 for other views).
+    bvh_as: Option<StrideTable>,
+    /// Whether the heap's last slot (past the dynamic ones) views the BVH
+    /// window's arena.
+    bvh_arena: std::sync::atomic::AtomicBool,
 }
 
 struct StrideTable {
@@ -202,17 +209,30 @@ impl HostHeap {
         } else {
             StrideTable::new(&host.device, count + extra)
         };
+        let bvh_as = if sampler {
+            None
+        } else {
+            StrideTable::new(&host.device, 2 * (count + extra) + 2)
+        };
+        if let Some(t) = &bvh_as {
+            // SAFETY: a live mapped upload buffer of `t.len` dwords.
+            unsafe { *(t.ptr as *mut u32) = count + extra };
+        }
+        // The heap's last slot views the BVH window's arena: not a dynamic one.
+        let dynamic = extra.saturating_sub(u32::from(!sampler));
         let h = HostHeap {
             heap,
             cpu,
             step,
             count,
-            dynamic: extra,
+            dynamic,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, vec![false; dynamic as usize])),
             strides,
+            bvh_as,
+            bvh_arena: std::sync::atomic::AtomicBool::new(false),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -374,6 +394,7 @@ impl HostHeap {
         }
         self.keep(index, kept.flatten());
         self.set_stride(index, if ok { view_stride(view) } else { 0 });
+        self.set_as(index, as_address(view));
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -406,6 +427,43 @@ impl HostHeap {
             // SAFETY: `t.ptr` points to a live mapped UPLOAD buffer of `t.len` dwords.
             unsafe { *(t.ptr as *mut u32).add(index as usize) = stride };
         }
+        self.set_as(index, 0);
+    }
+
+    /// The acceleration-structure address slot `index`'s view names (0: none).
+    fn set_as(&self, index: u32, address: u64) {
+        if let Some(t) = &self.bvh_as
+            && 2 * index + 3 < t.len
+        {
+            // SAFETY: as in `set_stride`; dwords 2 + 2 * index and the next.
+            unsafe {
+                let p = (t.ptr as *mut u32).add(2 + 2 * index as usize);
+                *p = address as u32;
+                *p.add(1) = (address >> 32) as u32;
+            }
+        }
+    }
+
+    /// GPU virtual address of the per-slot acceleration-structure address
+    /// table.
+    pub(crate) fn bvh_as_table_gpu(&self) -> Option<u64> {
+        self.bvh_as.as_ref().map(|t| t.gpu)
+    }
+
+    /// The slot that views the BVH window's arena, the heap's last, made
+    /// on first use (view heaps only).
+    pub(crate) fn bvh_arena_slot(&self) -> Option<u32> {
+        if self.sampler {
+            return None;
+        }
+        let index = self.count + self.dynamic;
+        if !self.bvh_arena.load(std::sync::atomic::Ordering::Acquire) {
+            if !crate::bvh_window::make_arena_view(self.cpu(index)) {
+                return None;
+            }
+            self.bvh_arena.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Some(index)
     }
 
     /// GPU virtual address of the per-slot element byte stride table.
@@ -484,6 +542,7 @@ impl HostHeap {
             }
             self.keep(index, kept.flatten());
             self.set_stride(index, if ok { view_stride(&view) } else { 0 });
+            self.set_as(index, as_address(&view));
         }
         Some(view)
     }
@@ -619,6 +678,17 @@ fn uav_element_size(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> Option<u64> {
 
 /// Element byte stride of `view` for the runtime stride table (`0` for
 /// non-buffer views or descriptors without a known element size).
+/// The address an acceleration-structure view (`D3D12_SRV_DIMENSION_
+/// RAYTRACING_ACCELERATION_STRUCTURE`) names: its `Location`; 0 for others.
+fn as_address(view: &View) -> u64 {
+    match view {
+        View::Shader(_, Some(d)) if d[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32 => {
+            u64::from(d[4]) | u64::from(d[5]) << 32
+        }
+        _ => 0,
+    }
+}
+
 fn view_stride(view: &View) -> u32 {
     let bytes = match view {
         View::Shader(_, Some(desc)) => element_size(&srv_desc(desc)),

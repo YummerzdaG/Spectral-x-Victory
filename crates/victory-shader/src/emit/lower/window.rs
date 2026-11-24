@@ -2,24 +2,33 @@
 //! ray-tracing programs compute from data (PORTPort/DESIGN_raytracing.md,
 //! stage 2).
 //!
-//! The host binds a table (`t0` in [`super::super::shader::BVH_WINDOW_SPACE`],
-//! a raw buffer): dword 0 the entry count `n` (at least 1), then from byte 16
-//! `n` entries of 16 bytes `{start low, start high, bytes, view-heap slot}`
-//! sorted by start, entry 0 a sentinel at address 0 whose view is small. The
+//! The host keeps the bytes of the title memory that holds BVHs in one raw
+//! buffer, the arena, viewed by one view-heap slot, and binds a table (`t0`
+//! in [`super::super::shader::BVH_WINDOW_SPACE`], a raw buffer): dword 0 the
+//! entry count `n` (at least 1), dword 1 the arena's heap slot, then from
+//! byte 16 `n` entries of 16 bytes `{start low, start high, bytes, arena
+//! offset}` sorted by start, entry 0 a sentinel at address 0 of 0 bytes. The
 //! table is a root view, which has no bounds: the lookup only loads entries
-//! below the count (at least 1), and the host sizes the table to hold them. An
-//! address is looked up by a binary search for the last entry starting at or
-//! below it; inside that entry's range it reads the entry's raw view at the
-//! address minus the start, anywhere else the sentinel's view past its end,
-//! which reads zeros. Each lane looks up its own address, so the heap index
-//! is non-uniform.
+//! below the count (at least 1), and the host sizes the table to hold them.
+//! An address is looked up by a binary search for the last entry starting at
+//! or below it; inside that entry's range it reads the arena at the entry's
+//! offset plus the address minus the start, anywhere else the arena past its
+//! end, which reads zeros. Each lane looks up its own address; the arena's
+//! slot is the same for all.
+//!
+//! The acceleration-structure SRVs the title puts in its heaps hold a BVH's
+//! address in their first two dwords on the console; the host's heaps hold
+//! its own views, so the host keeps those addresses in a second table (`t1`
+//! in the same space): two dwords per view-heap slot, the address an
+//! acceleration-structure view names there, 0 for other views.
 
 use super::*;
 
-/// Binary search steps: tables of up to 2^12 entries.
-const STEPS: u32 = 12;
+/// Binary search steps.
+const STEPS: u32 = super::super::shader::BVH_WINDOW_STEPS;
 
-/// A byte offset past every view the table names.
+/// A byte offset past the arena's view (the host keeps it below 4 GiB minus
+/// this).
 const NOWHERE: u32 = 0xFFFF_FF00;
 
 impl Lower<'_> {
@@ -53,7 +62,7 @@ impl Lower<'_> {
         let zero = self.s.m.i32(0);
         let one = self.s.m.i32(1);
         // At least the sentinel: a table the host left empty reads entry 0.
-        let count = self.table4(table, zero)[0];
+        let [count, arena, ..] = self.table4(table, zero);
         let count = self.s.op(
             c,
             "binary.i32",
@@ -98,7 +107,7 @@ impl Lower<'_> {
             index = self.s.m.select(c, take, probe, index);
         }
         let at = entry_at(self, index);
-        let [slo, shi, bytes, slot] = self.table4(table, at);
+        let [slo, shi, bytes, base] = self.table4(table, at);
         let off = self.s.m.bin(c, Bin::Sub, lo, slo);
         let borrow = self.s.m.cmp(c, pred::IULT, lo, slo);
         let borrow = self.s.m.cast(c, Cast::ZExt, borrow, self.s.t.i32);
@@ -108,8 +117,9 @@ impl Lower<'_> {
         let within = self.s.m.cmp(c, pred::IULT, off, bytes);
         let hit = self.s.m.bin(c, Bin::And, near, within);
         let nowhere = self.s.m.i32(NOWHERE);
+        let off = self.s.m.bin(c, Bin::Add, off, base);
         let off = self.s.m.select(c, hit, off, nowhere);
-        let h = self.s.heap_handle(c, slot, false, true, (11, 0));
+        let h = self.s.heap_handle(c, arena, false, false, (11, 0));
         (h, off, hit)
     }
 
@@ -286,5 +296,72 @@ impl Lower<'_> {
         let w1 = self.s.m.bin(c, Bin::Shl, w1, eight);
         let hi = self.s.m.bin(c, Bin::Or, top, w1);
         Ok(self.window(lo, hi))
+    }
+
+    /// Whether the program reads BVHs at addresses it computes.
+    pub(super) fn reads_window(&self) -> bool {
+        self.x.res.scalar.iter().any(|(_, a)| a.param == RAW)
+            || self
+                .x
+                .res
+                .descriptors
+                .iter()
+                .any(|d| d.source.leaves().iter().any(|l| matches!(l, Source::Raw)))
+    }
+
+    /// `count` dwords of a descriptor load (`s_load_dword*` from a table)
+    /// that the program reads only as numbers, in a program that reads the
+    /// window: acceleration-structure SRVs, whose dwords 0 and 1 hold the
+    /// BVH's address on the console. They come from the host's address table
+    /// (`t1`: dword 0 the slot count `n`, then two dwords per view-heap slot);
+    /// a slot past `n` reads 0. Other dwords have no host value: reading them
+    /// stops the program.
+    pub(super) fn as_words(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        code: u8,
+        count: u32,
+    ) -> Result<(), Why> {
+        const OTHER: Why = "an acceleration-structure descriptor's other words read as data";
+        let table = self.s.bvh_as_handle();
+        let c = self.cur;
+        let (zero, one, eight) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(8));
+        let n = self.raw_dword(table, zero);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 39, &[n, one]);
+        let last = self.s.m.bin(c, Bin::Sub, n, one);
+        // A descriptor slot holds 8 dwords.
+        for group in 0..count.div_ceil(8) {
+            let slot = self.heap_index(site, (8 * group) as u8, false)?;
+            let inside = self.s.m.cmp(c, pred::IULT, slot, n);
+            // The table is a root view, which has no bounds.
+            let clamped = self.s.op(
+                c,
+                "binary.i32",
+                Attr::ReadNone,
+                self.s.t.i32,
+                40,
+                &[slot, last],
+            );
+            let at = self.s.m.bin(c, Bin::Mul, clamped, eight);
+            let at = self.s.m.bin(c, Bin::Add, at, eight);
+            for rel in 0..8.min(count - 8 * group) {
+                let k = 8 * group + rel;
+                let Some(v) = inst.write(Reg::S(code + k as u8)) else {
+                    continue;
+                };
+                if rel < 2 {
+                    let four = self.s.m.i32(4 * rel);
+                    let at = self.s.m.bin(c, Bin::Add, at, four);
+                    let x = self.raw_dword(table, at);
+                    let x = self.s.m.select(c, inside, x, zero);
+                    self.write(inst, Reg::S(code + k as u8), x, None);
+                } else {
+                    let why = crate::why::with(OTHER, || format!("word {rel}"));
+                    self.vals.insert(v, Val::Missing(why));
+                }
+            }
+        }
+        Ok(())
     }
 }

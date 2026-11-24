@@ -17,6 +17,8 @@
 
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
+#[cfg(windows)]
+pub mod bvh_window;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
@@ -53,6 +55,7 @@ mod shadow;
 pub mod signature;
 #[cfg(windows)]
 mod texture;
+mod timeline;
 #[cfg(windows)]
 mod watch;
 
