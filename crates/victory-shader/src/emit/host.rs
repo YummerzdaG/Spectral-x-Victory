@@ -124,6 +124,16 @@ impl Host {
     fn create(warp: bool, adapter: Option<IDXGIAdapter>) -> Result<Self, String> {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
+            // `VICTORY_D3D12_DEBUG=1`: the debug layer, whose messages
+            // [`Host::messages`] returns.
+            if std::env::var("VICTORY_D3D12_DEBUG").is_ok_and(|v| v == "1") {
+                let mut debug: Option<ID3D12Debug> = None;
+                if D3D12GetDebugInterface(&mut debug).is_ok()
+                    && let Some(d) = debug
+                {
+                    d.EnableDebugLayer();
+                }
+            }
             let mut device: Option<ID3D12Device> = None;
             if warp {
                 let factory: IDXGIFactory4 =
@@ -154,6 +164,34 @@ impl Host {
             }
             Ok(Host { device })
         }
+    }
+
+    /// The debug layer's stored messages (see `VICTORY_D3D12_DEBUG`), then
+    /// cleared; none without it.
+    pub fn messages(&self) -> Vec<String> {
+        let Ok(q) = self.device.cast::<ID3D12InfoQueue>() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        // SAFETY: each message is read into a buffer of the size the queue
+        // reports, aligned for the message header.
+        unsafe {
+            for i in 0..q.GetNumStoredMessages() {
+                let mut len = 0;
+                if q.GetMessage(i, None, &mut len).is_err() || len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let m = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if q.GetMessage(i, Some(m), &mut len).is_ok() {
+                    let m = &*m;
+                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                    out.push(String::from_utf8_lossy(text).trim_end_matches('\0').to_owned());
+                }
+            }
+            q.ClearStoredMessages();
+        }
+        out
     }
 
     /// The wave sizes the device runs ([`super::Target::ANY`] if it does
