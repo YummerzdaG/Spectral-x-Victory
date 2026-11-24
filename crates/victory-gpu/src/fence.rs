@@ -81,6 +81,56 @@ pub(crate) fn memory_waits() -> bool {
     })
 }
 
+/// How long a queue holds back for a list's memory wait before it gives up
+/// and runs on, as if the value had come (`VICTORY_MEMORY_WAIT_MS`, default
+/// 250; 0 waits without bound). A value that never comes (its writer was
+/// dropped, or written by a path we do not emulate) otherwise stalls the
+/// queue, and the work queued behind it on the GPU, until the device is lost.
+fn memory_bound() -> Option<Duration> {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(250)
+    });
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Dropped work that would have written the wait's value (diagnostics with
+/// `VICTORY_PRODUCERS=1`; empty otherwise).
+fn dropped_writers(wait: Predicate) -> Vec<String> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::producers::dropped_writers_at(wait.address as u64, wait.operand.bytes() as u64)
+    }
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    {
+        let _ = wait;
+        Vec::new()
+    }
+}
+
+/// Logs a wait the queue has to hold back for: each address the first time
+/// (256 at most), with what is there now and any dropped writer of it.
+fn note_wait(wait: Predicate, value: Option<u64>) {
+    static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() >= 256 || !seen.insert(wait.address) {
+        return;
+    }
+    tracing::info!(
+        address = format_args!("{:#x}", wait.address),
+        operand = ?wait.operand,
+        comparison = wait.comparison,
+        reference = format_args!("{:#x}", wait.reference),
+        value = ?value.map(|v| format!("{v:#x}")),
+        dropped_writers = ?dropped_writers(wait),
+        "GPU queue holds back for a list's memory wait"
+    );
+}
+
 /// How long a queue waits for a list's memory wait before it says so, with
 /// the address, the comparison and the value there
 /// (`VICTORY_MEMORY_WAIT_LOG_MS`, default 1000: below the GPU watchdog).
@@ -307,6 +357,7 @@ impl MemoryWait {
             on_fresh_match(self.predicate);
             return true;
         }
+        note_wait(self.predicate, self.predicate.value(&fences));
         let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.observed = Some(observed.clone());
         pending.push(Pending {
@@ -332,6 +383,16 @@ fn scan_memory(
     pending: &mut Vec<Pending>,
     range: Option<std::ops::Range<usize>>,
 ) -> (Vec<Arc<Timeline>>, bool) {
+    scan_memory_bounded(fences, pending, range, memory_bound())
+}
+
+/// [`scan_memory`] with the wait bound given (None: without bound).
+fn scan_memory_bounded(
+    fences: &MutexGuard<'_, BTreeMap<usize, usize>>,
+    pending: &mut Vec<Pending>,
+    range: Option<std::ops::Range<usize>>,
+    bound: Option<Duration>,
+) -> (Vec<Arc<Timeline>>, bool) {
     let mut ready = Vec::new();
     pending.retain_mut(|entry| {
         let wait = entry.predicate;
@@ -348,6 +409,34 @@ fn scan_memory(
         {
             entry.observed.store(true, Ordering::Release);
             ready.push(queue.clone());
+            return false;
+        }
+        if range.is_none()
+            && let Some(bound) = bound
+            && entry.since.elapsed() >= bound
+        {
+            let queue = match &entry.queue {
+                WaitingQueue::Reachable(queue) => Some(queue.clone()),
+                WaitingQueue::Impossible(queue) => queue.upgrade(),
+            };
+            static GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = GAVE_UP.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 32 || n.is_power_of_two() {
+                tracing::warn!(
+                    address = format_args!("{:#x}", wait.address),
+                    operand = ?wait.operand,
+                    comparison = wait.comparison,
+                    reference = format_args!("{:#x}", wait.reference),
+                    value = ?wait.value(fences).map(|v| format!("{v:#x}")),
+                    reachable = matches!(entry.queue, WaitingQueue::Reachable(_)),
+                    dropped_writers = ?dropped_writers(wait),
+                    waited = ?entry.since.elapsed(),
+                    gave_up = n,
+                    "GPU queue gave up on a list's memory wait and runs on"
+                );
+            }
+            entry.observed.store(true, Ordering::Release);
+            ready.extend(queue);
             return false;
         }
         if range.is_none() && !entry.warned && entry.since.elapsed() >= memory_stall() {
@@ -742,12 +831,43 @@ mod tests {
         let mut isolated = vec![pending.swap_remove(index)];
         drop(pending);
         isolated[0].since = Instant::now() - STALL;
-        assert!(scan_memory(&live(), &mut isolated, None).0.is_empty());
+        // Without bound (VICTORY_MEMORY_WAIT_MS=0).
+        assert!(scan_memory_bounded(&live(), &mut isolated, None, None).0.is_empty());
         assert!(isolated[0].warned);
         assert!(!wait.register(&timeline, |_| {}));
         drop(timeline);
         assert!(weak.upgrade().is_none());
-        assert!(!scan_memory(&live(), &mut isolated, None).1);
+        assert!(!scan_memory_bounded(&live(), &mut isolated, None, None).1);
+    }
+
+    #[test]
+    fn a_bounded_wait_gives_up_and_resumes_its_queue() {
+        let timeline = Arc::new(Timeline::default());
+        let word = AtomicU64::new(1);
+        let predicate = Predicate {
+            address: word.as_ptr() as usize,
+            operand: Operand::Qword,
+            comparison: 3,
+            reference: 2,
+        };
+        let mut wait = MemoryWait::new(predicate);
+        assert!(!wait.register(&timeline, |_| {}));
+        let mut pending = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let ours = |entry: &Pending| entry.predicate.address == predicate.address;
+        let index = pending.iter().position(ours).unwrap();
+        let mut isolated = vec![pending.swap_remove(index)];
+        drop(pending);
+        let bound = Some(Duration::from_millis(250));
+        // Not yet: the queue still holds back.
+        let (ready, waiting) = scan_memory_bounded(&live(), &mut isolated, None, bound);
+        assert!(ready.is_empty() && waiting);
+        isolated[0].since = Instant::now() - Duration::from_millis(300);
+        let (ready, waiting) = scan_memory_bounded(&live(), &mut isolated, None, bound);
+        assert_eq!(ready.len(), 1);
+        assert!(Arc::ptr_eq(&ready[0], &timeline));
+        assert!(!waiting);
+        // The wait reads as observed: its queue runs on.
+        assert!(wait.register(&timeline, |_| {}));
     }
 
     #[test]

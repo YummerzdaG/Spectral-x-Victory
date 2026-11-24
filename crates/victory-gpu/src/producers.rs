@@ -124,6 +124,22 @@ pub(crate) fn dropped_target(writer: &str, resource: usize) {
     }
 }
 
+/// Dropped work whose writes cover title memory `address..address + len`
+/// (a command list's memory wait asks who would have written its value).
+pub(crate) fn dropped_writers_at(address: u64, len: u64) -> Vec<String> {
+    if !on() {
+        return Vec::new();
+    }
+    let at = Target::Buffer(address, address + len);
+    WRITES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|w| w.what.overlaps(at))
+        .map(|w| w.writer.clone())
+        .collect()
+}
+
 /// Work that runs writes through `view`: what it writes is produced.
 pub(crate) fn live_write(view: &View) {
     if !on() {
