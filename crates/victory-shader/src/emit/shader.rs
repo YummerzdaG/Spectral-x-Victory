@@ -100,6 +100,8 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// Heap handles annotated as constant buffers.
     pub cbuffer_handles: u32,
+    /// LDS accesses lowered with their bound (for tests).
+    pub lds_bounds: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -176,6 +178,7 @@ impl Shader {
             flags: 0,
             nonuniform_handles: 0,
             cbuffer_handles: 0,
+            lds_bounds: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
