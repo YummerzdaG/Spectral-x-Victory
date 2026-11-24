@@ -181,6 +181,14 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     f(&list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
 }
 
+/// Something other than the title's commands (DLSS) bound its own heaps,
+/// root signature and pipeline on the list: the next draw or dispatch binds
+/// the title's again.
+#[cfg(windows)]
+pub(crate) fn forget_host_bindings(this: This) {
+    with_state(this, |_, state| state.forget_host_bindings());
+}
+
 /// The dynamic descriptor slots of a title list, if there is a host GPU.
 #[cfg(windows)]
 pub(crate) fn lease(this: This) -> Option<std::sync::Arc<crate::descriptor::lease::Lease>> {

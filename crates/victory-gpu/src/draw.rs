@@ -287,6 +287,14 @@ impl State {
         self.lease().take()
     }
 
+    /// The host list's pipeline, root signatures and heaps were changed
+    /// behind our back; bind ours again on the next draw or dispatch.
+    pub(crate) fn forget_host_bindings(&mut self) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+    }
+
     pub(crate) fn resume_on(&mut self, list: &HostList) {
         // The guest state spans the wait. A fresh native list has no bindings,
         // and descriptor leases before the split belong to the closed prefix.
