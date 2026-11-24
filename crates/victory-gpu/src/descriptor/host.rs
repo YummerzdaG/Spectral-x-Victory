@@ -644,6 +644,19 @@ fn buffer_srv(
         return None;
     }
     buffer.FirstElement += offset / element;
+    // A view past its host copy's end is an invalid call (the debug layer
+    // removes the device; drivers may fault): none past the end, the rest
+    // cut to fit.
+    // SAFETY: a live buffer.
+    let capacity = unsafe { shadow.buffer.GetDesc() }.Width / element;
+    if buffer.FirstElement >= capacity {
+        let first = buffer.FirstElement;
+        once!(first, capacity, "buffer view past the end of its host copy");
+        return None;
+    }
+    if buffer.FirstElement + u64::from(buffer.NumElements) > capacity {
+        buffer.NumElements = (capacity - buffer.FirstElement) as u32;
+    }
     if buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 && !raw_start_fits(buffer.FirstElement) {
         let first = buffer.FirstElement;
         once!(first, "raw buffer view not on 16 bytes of its host copy");
@@ -695,6 +708,19 @@ fn buffer_uav(
         return None;
     }
     buffer.FirstElement += offset / element;
+    // A view past its host copy's end is an invalid call (the debug layer
+    // removes the device; drivers may fault): none past the end, the rest
+    // cut to fit.
+    // SAFETY: a live buffer.
+    let capacity = unsafe { shadow.buffer.GetDesc() }.Width / element;
+    if buffer.FirstElement >= capacity {
+        let first = buffer.FirstElement;
+        once!(first, capacity, "buffer view past the end of its host copy");
+        return None;
+    }
+    if buffer.FirstElement + u64::from(buffer.NumElements) > capacity {
+        buffer.NumElements = (capacity - buffer.FirstElement) as u32;
+    }
     if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 && !raw_start_fits(buffer.FirstElement) {
         let first = buffer.FirstElement;
         once!(
