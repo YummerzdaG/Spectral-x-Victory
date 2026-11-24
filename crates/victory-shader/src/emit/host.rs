@@ -291,19 +291,22 @@ impl Host {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
-        // The BVH window table: the root parameter after the stride table's.
+        // The BVH window's range table and acceleration-structure address
+        // table: the two root parameters after the stride table's.
         if stages.iter().any(|(s, _)| s.bvh_window) {
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: 0,
-                        RegisterSpace: super::BVH_WINDOW_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+            for register in 0..2 {
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: register,
+                            RegisterSpace: super::BVH_WINDOW_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
+                        },
                     },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
         }
         let mut samplers = Vec::new();
         for &(s, vis) in stages {

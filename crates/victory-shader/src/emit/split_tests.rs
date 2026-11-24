@@ -714,3 +714,32 @@ fn wave64_whole_wave_sum_of_a_partial_mask() {
     ];
     console_flow_case("wave64 sum over lanes below 40", &body, 64, |t| if t < 40 { 780 } else { 0 });
 }
+
+/// The loop shape of the title's culling producers: a uniform scalar loop
+/// over a partial EXEC whose body holds a whole-wave section, with one pass
+/// branching straight to the latch. The latch reads no EXEC, so the EXEC
+/// the loop header joins by the back edge is the latch's own join, which the
+/// structure leaves unrecorded. Lanes below 40 add 1 in passes 0, 2 and 3.
+#[test]
+fn wave64_loop_latch_joins_exec_without_reading_it() {
+    let body = [
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0xBE82_0380, // s_mov_b32 s2, 0
+        // loop:
+        0xBF06_8102, // s_cmp_eq_u32 s2, 1
+        0xBF85_0004, // s_cbranch_scc1 latch
+        0xBEA4_25C1, // s_or_saveexec_b64 s[36:37], -1
+        0x7E06_0300, // v_mov_b32 v3, v0
+        0xBEFE_0424, // s_mov_b64 exec, s[36:37]
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        // latch:
+        0x8102_8102, // s_add_i32 s2, s2, 1
+        0xBF06_8402, // s_cmp_eq_u32 s2, 4
+        0xBF84_FFF7, // s_cbranch_scc0 loop
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    console_flow_case("wave64 loop whose latch joins EXEC", &body, 64, |t| if t < 40 { 3 } else { 0 });
+}

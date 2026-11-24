@@ -15,10 +15,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// Where the host's runtime stride table is bound: `t0` in this space
 /// (one `u32` element stride per view-heap slot).
 pub const STRIDE_SPACE: u32 = 2;
-/// Where the host's BVH window table is bound: `t0` in this space (a raw
-/// buffer: entry 0 a sentinel, then 16-byte entries `{start low, start high,
-/// bytes, view-heap slot}` sorted by start; see `lower::window`).
+/// Where the host's BVH window is bound (see `lower::window`): `t0` in this
+/// space the range table (a raw buffer: count and arena slot, a sentinel, then
+/// 16-byte entries `{start low, start high, bytes, arena offset}` sorted by
+/// start), `t1` the acceleration-structure address of each view-heap slot
+/// (two dwords per slot).
 pub const BVH_WINDOW_SPACE: u32 = 3;
+/// Binary-search steps of the BVH window lookup: the range table holds at
+/// most `2^BVH_WINDOW_STEPS` entries, the sentinel included.
+pub const BVH_WINDOW_STEPS: u32 = 14;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -85,6 +90,9 @@ pub(crate) struct Shader {
     /// Handle of the runtime stride table (`t0`, [`STRIDE_SPACE`]), if read.
     pub stride_table: Option<V>,
     pub bvh_window: Option<V>,
+    /// Handle of the acceleration-structure address table (`t1`,
+    /// [`BVH_WINDOW_SPACE`]), if read.
+    pub bvh_as: Option<V>,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -162,6 +170,7 @@ impl Shader {
             root_srvs: Vec::new(),
             stride_table: None,
             bvh_window: None,
+            bvh_as: None,
             flags: 0,
             nonuniform_handles: 0,
             cbuffer_handles: 0,
@@ -288,8 +297,26 @@ impl Shader {
         if let Some(h) = self.bvh_window {
             return h;
         }
-        let z = self.m.i32(0);
-        let bind = [z, z, self.m.i32(BVH_WINDOW_SPACE), self.m.i8(0)];
+        let h = self.window_binding(0);
+        self.bvh_window = Some(h);
+        h
+    }
+
+    /// The handle of the host's acceleration-structure address table (`t1`
+    /// in [`BVH_WINDOW_SPACE`]).
+    pub fn bvh_as_handle(&mut self) -> V {
+        if let Some(h) = self.bvh_as {
+            return h;
+        }
+        let h = self.window_binding(1);
+        self.bvh_as = Some(h);
+        h
+    }
+
+    /// A raw buffer SRV at `t<register>` in [`BVH_WINDOW_SPACE`].
+    fn window_binding(&mut self, register: u32) -> V {
+        let r = self.m.i32(register);
+        let bind = [r, r, self.m.i32(BVH_WINDOW_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -299,11 +326,10 @@ impl Shader {
             Attr::ReadNone,
             self.t.handle,
             217,
-            &[bind, z, f],
+            &[bind, r, f],
         );
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
-        self.bvh_window = Some(h);
         h
     }
 
@@ -437,6 +463,7 @@ impl Shader {
             || !self.root_srvs.is_empty()
             || self.stride_table.is_some()
             || self.bvh_window.is_some()
+            || self.bvh_as.is_some()
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -491,7 +518,11 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || self.stride_table.is_some() || self.bvh_window.is_some() {
+            if !self.root_srvs.is_empty()
+                || self.stride_table.is_some()
+                || self.bvh_window.is_some()
+                || self.bvh_as.is_some()
+            {
                 let mut specs: Vec<(u32, u32)> = self
                     .root_srvs
                     .iter()
@@ -502,6 +533,9 @@ impl Shader {
                 }
                 if self.bvh_window.is_some() {
                     specs.push((BVH_WINDOW_SPACE, 0));
+                }
+                if self.bvh_as.is_some() {
+                    specs.push((BVH_WINDOW_SPACE, 1));
                 }
                 let ty = self
                     .m

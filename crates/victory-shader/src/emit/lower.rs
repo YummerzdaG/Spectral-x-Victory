@@ -204,6 +204,22 @@ fn buffer_format(format: u8) -> Option<(&'static [u32], Numeric)> {
     None
 }
 
+thread_local! {
+    /// Set during [`with_exec_joins`] only.
+    static EXEC_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with console-flow joins that take EXEC joined at another block's
+/// entry which the structure left unrecorded (a loop latch reading no EXEC)
+/// as that block's own mask phi. A last retry only, so programs that lower
+/// without it keep their form.
+pub(super) fn with_exec_joins<T>(f: impl FnOnce() -> T) -> T {
+    EXEC_JOINS.with(|j| j.set(true));
+    let r = f();
+    EXEC_JOINS.with(|j| j.set(false));
+    r
+}
+
 /// How far a float channel of `width` bits (16, or the unsigned 11- and
 /// 10-bit floats of the packed formats) shifts up to be a half:
 /// the small floats are a half's exponent (5 bits, biased 15) and the top
@@ -1407,7 +1423,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
-        let bvh_window = self.s.bvh_window.is_some();
+        let bvh_window = self.s.bvh_window.is_some() || self.s.bvh_as.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(cols) = &self.x.linked_cols {
             let elements = if self.s.pixel {
@@ -4688,6 +4704,11 @@ impl<'a> Lower<'a> {
                 (src, first, uav, props, image)
             }
             None => {
+                if self.reads_window() {
+                    // An acceleration-structure SRV: its words give a BVH's
+                    // address (fork, ray tracing).
+                    return self.as_words(inst, site, code, count);
+                }
                 // Read as data and never used: the table's range says what
                 // the entry is, and an entry no range names (one a run-time
                 // index into the heap reaches) is an image if eight dwords
@@ -10325,8 +10346,21 @@ impl<'a> Lower<'a> {
                 // also takes masks that are constants or built from scalars.
                 let arg = &phi.args[n];
                 let others = self.console_cf.then(|| self.x.st.others.get(arg)).flatten();
+                // Console flow: EXEC joined at another block's entry that the
+                // structure left unrecorded (nothing there reads EXEC, e.g. a
+                // loop latch) is that block's own join of the lanes' EXEC
+                // bits, lowered as a mask phi like the structure's joins.
+                let exec_join = self.console_cf
+                    && EXEC_JOINS.with(std::cell::Cell::get)
+                    && self
+                        .phi_at
+                        .get(arg)
+                        .is_some_and(|&(ab, ai)| p.blocks[ab].phis[ai].reg == Reg::S(EXEC));
                 let x = match self.x.st.masks.get(arg).or(others) {
                     Some(&m) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
+                    None if exec_join => self
+                        .atom(Atom::Phi(*arg), qb)
+                        .map_err(|w| unsupported(offset, w))?,
                     // A value the structure did not follow as a mask (the
                     // compiler reuses a saved-EXEC pair as scalar scratch in a
                     // loop, so data comes back by the back edge): a mask
@@ -10337,7 +10371,20 @@ impl<'a> Lower<'a> {
                         let untracked = || unsupported(offset, "a lane-mask join of an untracked mask");
                         let Some(&Val::I32(lo)) = self.vals.get(arg) else {
                             if std::env::var_os("VICTORY_CF_WHY").is_some() {
-                                eprintln!("join at {offset:#x}: value {}", match self.vals.get(arg) { Some(Val::Missing(w)) => w, Some(Val::Bit(_)) => "a bit", None => "none", _ => "?" });
+                                let what = match self.phi_at.get(arg) {
+                                    Some(&(ab, ai)) => format!(
+                                        "phi {:?} at block@{:#x}",
+                                        p.blocks[ab].phis[ai].reg,
+                                        p.blocks[ab].offset
+                                    ),
+                                    None => "no phi".to_string(),
+                                };
+                                eprintln!(
+                                    "join at {offset:#x} (phi {:?}) edge from block@{:#x}: value {} ({what})",
+                                    phi.reg,
+                                    p.blocks[q].offset,
+                                    match self.vals.get(arg) { Some(Val::Missing(w)) => w, Some(Val::Bit(_)) => "a bit", None => "none", _ => "?" }
+                                );
                             }
                             return Err(untracked());
                         };
