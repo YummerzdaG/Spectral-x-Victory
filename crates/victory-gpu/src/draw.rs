@@ -448,8 +448,14 @@ impl State {
                 continue;
             }
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                once!(
+                    resource = format_args!("{:#x}", record.resource as usize),
+                    "render target without a host copy; the draw renders into it as nothing"
+                );
                 continue;
             };
+            // A host copy that lost `ALLOW_RENDER_TARGET` (#1700: `resource::host_texture`
+            // gives up what the host refuses) takes a typed null view, slot kept (#1613).
             if !crate::host::renders_to(texture) {
                 once!(
                     resource = format_args!("{:#x}", record.resource as usize),
@@ -474,7 +480,20 @@ impl State {
             crate::capture::note_target(record.resource);
         }
         self.depth = crate::descriptor::dsv_record(depth).and_then(|record| {
-            crate::resource::host_resource(record.resource)?;
+            let texture = crate::resource::host_resource(record.resource)?;
+            // A copy that lost `ALLOW_DEPTH_STENCIL` (#1700): the draw runs
+            // without depth, and says so.
+            // SAFETY: a live resource.
+            if unsafe { texture.GetDesc() }.Flags.0
+                & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+                == 0
+            {
+                once!(
+                    resource = format_args!("{:#x}", record.resource as usize),
+                    "depth target without the depth permission; the draw runs without depth"
+                );
+                return None;
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some((record.resource as usize, record.depth_desc()))
