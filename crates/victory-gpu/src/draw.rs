@@ -64,6 +64,12 @@ pub(crate) struct State {
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
     depth: usize,
+    /// The host views last bound: render targets, and the depth view's
+    /// description (to bind it read-only for draws that also sample it).
+    rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    depth_desc: Option<D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    /// The depth view bound is read-only (see [`State::prepare_for`]).
+    depth_read_only: bool,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
     /// What the host list has: pipeline, root signature, heaps.
@@ -307,13 +313,17 @@ impl State {
             rtvs.push(host.rtv(texture, record.desc().as_ref()));
         }
         self.depth = 0;
+        self.depth_desc = None;
+        self.depth_read_only = false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
+            self.depth_desc = record.depth_desc();
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, self.depth_desc.as_ref()))
         });
+        self.rtvs.clone_from(&rtvs);
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -439,9 +449,64 @@ impl State {
             crate::producers::live_target(t);
         }
         if self.depth != 0 {
-            crate::list::ensure_state(list, self.depth as This, DEPTH_WRITE);
+            // A draw that samples its own depth target (deferred lights read
+            // the scene's depth while testing against it): a read-only view
+            // and the depth-read and shader-resource states together, else
+            // the shader reads depth in the write state (zeros on NVIDIA).
+            let sampled = self.samples(p, self.depth);
+            if sampled != self.depth_read_only {
+                self.rebind_depth(list, sampled);
+            }
+            const DEPTH_READ: u32 = 0x20;
+            const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+            let state = if self.depth_read_only {
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                DEPTH_WRITE
+            };
+            crate::list::ensure_state(list, self.depth as This, state);
         }
         true
+    }
+
+    /// Whether a graphics pipeline's shaders read title texture `resource`
+    /// through their tables.
+    fn samples(&self, p: &HostPipeline, resource: usize) -> bool {
+        p.stages.iter().any(|stage| {
+            stage.translated().used.iter().any(|u| {
+                u.kind == ResourceType::Srv
+                    && u.root == RootType::Table
+                    && matches!(self.graphics.get(usize::from(u.slot)), Some(&Root::Table(table))
+                        if matches!(crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4),
+                            Some(View::Shader(r, _)) if r == resource))
+            })
+        })
+    }
+
+    /// Binds the render targets again with the depth view read-only (depth
+    /// and stencil) or writable.
+    fn rebind_depth(&mut self, list: &HostList, read_only: bool) {
+        let (Some(host), Some(texture), Some(mut desc)) = (
+            crate::host::host(),
+            crate::resource::host_resource(self.depth as This),
+            self.depth_desc,
+        ) else {
+            return;
+        };
+        if read_only {
+            desc.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        }
+        let dsv = host.dsv(texture, Some(&desc));
+        // SAFETY: an open list; the views name live textures.
+        unsafe {
+            list.list.OMSetRenderTargets(
+                self.rtvs.len() as u32,
+                (!self.rtvs.is_empty()).then_some(self.rtvs.as_ptr()),
+                false,
+                Some(&dsv),
+            )
+        };
+        self.depth_read_only = read_only;
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
