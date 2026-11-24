@@ -464,7 +464,14 @@ fn translate(
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(&container, &p, &program, &s, &i, &r, checks.target) {
+                    // `VICTORY_MESH_POS_GUARD` (as the GPU crate reads it).
+                    let guarded = std::env::var("VICTORY_MESH_POS_GUARD").is_ok_and(|v| {
+                        let hash = blake3::hash(&bytes).to_hex();
+                        v.trim() == "all" || v.split(',').any(|h| h.trim() == &hash[..16])
+                    });
+                    let run = || emit::emit(&container, &p, &program, &s, &i, &r, checks.target);
+                    let emitted = if guarded { emit::with_mesh_pos_guard(run) } else { run() };
+                    match emitted {
                         Ok(shader) => {
                             *counter(t, p.stage, 1) += 1;
                             check(shader, &bytes, t, checks, label);
