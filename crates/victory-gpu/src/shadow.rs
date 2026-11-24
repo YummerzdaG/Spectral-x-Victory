@@ -259,8 +259,10 @@ impl Shadow {
                 if host != old && crate::host::read_into((start + at) as *const u8, title) {
                     if merge_copy_back(title, host, old) {
                         crate::watch::writing(start + at, n);
-                        woken.add(crate::fence::write_and_collect(start + at, n, || {
-                            crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                        woken.add(crate::fence::as_kind("a copy-back of GPU writes", || {
+                            crate::fence::write_and_collect(start + at, n, || {
+                                crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+                            })
                         }));
                         written += n;
                     }
