@@ -330,6 +330,22 @@ fn translate(
         return t.fail("corrupt record".into(), example);
     };
     t.containers += 1;
+    // `VICTORY_DUMP_SRC=<dir>` with `VICTORY_DUMP_SRC_MATCH=<text>`: the
+    // containers whose label holds the text, as files (for offline study).
+    if let (Ok(dir), Ok(want)) = (
+        std::env::var("VICTORY_DUMP_SRC"),
+        std::env::var("VICTORY_DUMP_SRC_MATCH"),
+    ) && example().contains(&want)
+    {
+        let name: String = example()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let _ = std::fs::write(
+            format!("{dir}/{}.dxbc", &name[name.len().saturating_sub(100)..]),
+            &bytes[..],
+        );
+    }
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
