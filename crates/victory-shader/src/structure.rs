@@ -1249,6 +1249,39 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_spilled_to_a_vgpr_lane_keeps_its_mask() {
+        let p = build(
+            &[
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xD761_0001,
+                0x0001_086A, // v_writelane_b32 v1, vcc_lo, 4
+                0xD761_0001,
+                0x0001_0A80, // v_writelane_b32 v1, 0, 5 (another lane)
+                0xD760_0006,
+                0x0001_0901, // v_readlane_b32 s6, v1, 4
+                0xD760_0007,
+                0x0001_0B01, // v_readlane_b32 s7, v1, 5
+                0xD501_0002,
+                0x0019_00F2, // v_cndmask_b32 v2, 1.0, 0, s6
+                0xD501_0003,
+                0x001D_00F2, // v_cndmask_b32 v3, 1.0, 0, s7
+                S_ENDPGM,
+            ],
+            false,
+        );
+        let s = structure(&p).unwrap();
+        let insts = &p.blocks[0].insts;
+        let cmp = insts[0].write(Reg::S(VCC)).unwrap();
+        let read = insts[3].write(Reg::S(6)).unwrap();
+        assert_eq!(insts[3].name(), "v_readlane_b32");
+        assert_eq!(s.masks.get(&read), s.masks.get(&cmp));
+        assert!(s.masks.contains_key(&read));
+        // Lane 5 holds a constant, not a mask derived from a compare.
+        let other = insts[4].write(Reg::S(7)).unwrap();
+        assert!(!s.masks.contains_key(&other));
+    }
+
+    #[test]
     fn exec_narrowed_without_a_branch_leaves_a_guard() {
         let p = build(
             &[
