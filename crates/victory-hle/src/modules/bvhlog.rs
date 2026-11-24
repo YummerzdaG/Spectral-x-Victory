@@ -152,6 +152,15 @@ unsafe fn rehydrate_inputs_unreadable(d: *const u8) -> Option<&'static str> {
         if ty != 0 {
             continue;
         }
+        // rt7: index format 53 holds packed records (a small count, 32768,
+        // sizes, then repeated groups), not indices, and its vertex format
+        // 16 (stride 8) quantized positions; the CPU path reads them as plain
+        // 16-bit indices and builds garbage. Only standard formats here.
+        // SAFETY: readable, checked above.
+        let vf = unsafe { u32_at(at, 20) };
+        if !matches!(ixf, 0 | 42 | 57) || !matches!(vf, 2 | 6 | 10 | 13) {
+            return Some("a packed geometry format (index 53 / vertex 16)");
+        }
         if xf != 0 && !readable(xf, 48) {
             return Some("transform");
         }
