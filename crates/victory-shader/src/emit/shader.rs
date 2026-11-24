@@ -88,6 +88,8 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Heap handles annotated as constant buffers.
+    pub cbuffer_handles: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -162,6 +164,7 @@ impl Shader {
             bvh_window: None,
             flags: 0,
             nonuniform_handles: 0,
+            cbuffer_handles: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -396,6 +399,7 @@ impl Shader {
         let in_bounds = self.m.cmp(block, super::bitcode::pred::IULT, index, limit);
         let index = self.m.select(block, in_bounds, index, zero);
         self.nonuniform_handles += u32::from(nonuniform);
+        self.cbuffer_handles += u32::from(props.0 == 13);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
             block,
