@@ -901,6 +901,7 @@ impl State {
                 crate::pipeline::note_drop(self.pipeline as This);
                 self.note_dropped_writes();
             }
+            uav_barrier(list);
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -914,6 +915,11 @@ impl State {
                 crate::pipeline::note_drop(self.pipeline as This);
                 self.note_dropped_writes();
             }
+            // (#1392) A dropped compute dispatch leaves the UAVs it would have
+            // written without the barrier the next dispatch expects: a global
+            // UAV barrier gives that dispatch a clean hazard slate.
+            #[cfg(windows)]
+            uav_barrier(list);
             return false;
         };
         if !p.compute {
@@ -2192,6 +2198,31 @@ fn describe(view: Option<&View>) -> String {
         }
         Some(v) => format!("{v:?}").chars().take(60).collect(),
     }
+}
+
+/// Emits a global UAV barrier on the host list.
+///
+/// A dropped compute dispatch skips `bind()`, so no `ensure_state` calls are
+/// made for the UAVs it would have written. Without an explicit barrier the
+/// next dispatch that reads those UAVs may see them in a stale resource state,
+/// causing the GPU to fault with DXGI_ERROR_DEVICE_REMOVED (0x887A0006).
+/// Emitting a null-resource UAV barrier forces all prior UAV writes (if any)
+/// to complete and resets the hazard tracker before the next dispatch runs.
+#[cfg(windows)]
+fn uav_barrier(list: &HostList) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    };
+    // SAFETY: an open list; the barrier names no specific resource (global
+    // UAV barrier), so no lifetime concern.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
 }
 
 /// Console rectangle list topology (expanded on vertex inputs in [`crate::primitive`]).
