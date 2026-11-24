@@ -95,6 +95,8 @@ mod lower;
 pub use lower::with_mesh_pos_guard;
 #[cfg(test)]
 mod mesh_tests;
+#[cfg(all(test, windows))]
+mod permlane_tests;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
