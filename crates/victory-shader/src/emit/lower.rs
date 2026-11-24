@@ -8568,13 +8568,12 @@ impl<'a> Lower<'a> {
         }
         let guard = self.guard(b, i)?;
         let mesh = self.s.mesh.is_some();
+        let pixel_done = self.s.pixel && e.done;
         let c = self.cur;
         if let Some(g) = guard
             && !mesh
+            && pixel_done
         {
-            if !(e.done && self.s.pixel) {
-                return Err("a conditional export");
-            }
             let t = self.s.m.bool(true);
             let kill = self.s.m.bin(c, Bin::Xor, g, t);
             self.s
@@ -8708,27 +8707,34 @@ impl<'a> Lower<'a> {
         // A mesh lane writes its own vertex or primitive, where it exports.
         // Lanes past the declared maximums write nothing (from #458): such a
         // write is undefined on the host, and NVIDIA hangs on it.
-        let at = if mesh {
-            let flat = self.mesh_thread();
-            let limit = self.s.mesh.map_or(0, |m| {
-                if primitive {
-                    m.max_primitives
+        // Other conditional exports also run only for their enabled lanes;
+        // a pixel's final `done` export instead discards the other lanes (#655).
+        let at = if mesh || !pixel_done {
+            let guard = if mesh {
+                let flat = self.mesh_thread();
+                let limit = self.s.mesh.map_or(0, |m| {
+                    if primitive {
+                        m.max_primitives
+                    } else {
+                        m.max_vertices
+                    }
+                });
+                let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
+                let mesh_guard = if limit > 0 && threads > limit {
+                    let lim = self.s.m.i32(limit);
+                    let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                    match guard {
+                        Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                        None => Some(in_bounds),
+                    }
                 } else {
-                    m.max_vertices
-                }
-            });
-            let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
-            let mesh_guard = if limit > 0 && threads > limit {
-                let lim = self.s.m.i32(limit);
-                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
-                match guard {
-                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
-                    None => Some(in_bounds),
-                }
+                    guard
+                };
+                mesh_guard
             } else {
                 guard
             };
-            self.begin_guarded(mesh_guard)
+            self.begin_guarded(guard)
         } else {
             None
         };
