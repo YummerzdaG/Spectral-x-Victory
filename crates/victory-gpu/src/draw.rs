@@ -86,8 +86,9 @@ pub(crate) struct State {
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
-    /// Tables made afresh in this list: (table, what it holds) → first
-    /// dynamic slot.
+    /// Tables made afresh in this list: (table, what its used entries hold)
+    /// → where its entry 0 would lie (the first dynamic slot less the first
+    /// used entry, [`fresh_range`]).
     fresh_tables: std::collections::HashMap<(u64, u64), u32>,
     /// The dynamic slots the list holds (title heap, first, count), given
     /// back when the list is reset or released, or earlier when a heap runs
@@ -1312,30 +1313,31 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let n = entries
-                .iter()
-                .map(|u| u.table_offset_dwords / 8 + 1)
-                .max()
-                .unwrap_or(1);
-            // The table and what its entries hold (record words).
+            // Only the entries from the first used one on get slots: those
+            // before it would take dynamic slots no shader reads, and a
+            // capped heap has few.
+            let (start, end) = fresh_range(entries.iter().map(|u| u.table_offset_dwords / 8), host.count());
+            let n = end - start;
+            // The table and what these entries hold (record words).
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                for k in 0..n {
+                (start, end).hash(&mut h);
+                for k in start..end {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
                     unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
                 }
                 (table, h.finish())
             };
-            if let Some(&first) = self.fresh_tables.get(&key) {
+            if let Some(&base) = self.fresh_tables.get(&key) {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u, &view);
                     }
                 }
-                made.push((slot, first * 32));
+                made.push((slot, base * 32));
                 continue;
             }
             let Some(first) = self.take_dynamic(host, std::ptr::from_ref(heap) as usize, n) else {
@@ -1347,11 +1349,16 @@ impl State {
                 self.table_failed = true;
                 continue;
             };
-            self.fresh_tables.insert(key, first);
-            // The whole range: a shader may index past the entries its
-            // used-resource list names (descriptor arrays).
-            for k in 0..n {
-                let index = first + k;
+            // Where the table's entry 0 would lie: `start` slots below the
+            // first one made (dynamic slots follow the title's, and `start`
+            // is at most their count).
+            let base = first - start;
+            self.fresh_tables.insert(key, base);
+            // The whole range from the first used entry: a shader may index
+            // past the entries its used-resource list names (descriptor
+            // arrays).
+            for k in start..end {
+                let index = base + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
@@ -1376,7 +1383,7 @@ impl State {
                     }
                 }
             }
-            made.push((slot, first * 32));
+            made.push((slot, base * 32));
         }
         made
     }
@@ -2265,6 +2272,16 @@ pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     unsafe { list.list.OMSetStencilRef(reference) };
 }
 
+/// The entries `[start, end)` of a table made afresh that get dynamic
+/// slots: from the first of the used `entries` to the last. `start` is at
+/// most `mirrored`, the heap's title slots, so the table's entry 0 keeps an
+/// index: `start` below the first slot taken, which lies at or past them.
+fn fresh_range(entries: impl Iterator<Item = u32> + Clone, mirrored: u32) -> (u32, u32) {
+    let start = entries.clone().min().unwrap_or(0).min(mirrored);
+    let end = entries.max().map_or(1, |last| last + 1).max(start + 1);
+    (start, end)
+}
+
 #[cfg(all(test, feature = "diagnostics"))]
 mod diag_tests {
     use super::*;
@@ -2863,5 +2880,24 @@ mod tests_pr644 {
             ]
         );
         drop((view_heap, sampler_heap));
+    }
+
+    /// A table made afresh takes dynamic slots from its first used entry
+    /// on, and the offset the shader is given still leads each entry to its
+    /// slot.
+    #[test]
+    fn a_fresh_table_takes_slots_from_its_first_used_entry() {
+        assert_eq!(fresh_range([123, 120].into_iter(), 721_469), (120, 124));
+        assert_eq!(fresh_range([0, 7].into_iter(), 721_469), (0, 8));
+        assert_eq!(fresh_range(std::iter::empty(), 4), (0, 1));
+        // Entry 0 never falls below slot 0: dynamic slots start at the
+        // heap's title slots, here 4.
+        assert_eq!(fresh_range([120, 123].into_iter(), 4), (4, 124));
+        // 4 slots from dynamic slot 721,469 on, not 124; shaders index
+        // (the table's byte offset + the entry's) / 32.
+        let (first, (start, end)) = (721_469, fresh_range([120, 123].into_iter(), 721_469));
+        let offset = (first - start) * 32;
+        assert_eq!(end - start, 4);
+        assert_eq!([(offset + 120 * 32) / 32, (offset + 123 * 32) / 32], [first, first + 3]);
     }
 }
