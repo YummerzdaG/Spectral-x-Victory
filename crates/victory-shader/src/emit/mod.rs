@@ -693,6 +693,39 @@ fn declares_structured_buffer(part: &[u8], register: u32, uav: bool) -> bool {
     found
 }
 
+/// The DXIL texture kind (1D, 2D, 3D, 1D array, 2D array) every `PSV0`
+/// declaration of that register class covering `register` gives, if they
+/// all are typed views of that one kind (`uav`: the UAV classes).
+fn declared_texture_kind(part: &[u8], register: u32, uav: bool) -> Option<u32> {
+    use crate::dxbc::u32_at;
+    let info = u32_at(part, 0).ok()? as usize;
+    let header = part.get(4..)?.get(info..)?;
+    let count = u32_at(header, 0).ok()? as usize;
+    let stride = u32_at(header, 4).ok()? as usize;
+    if stride < 20 {
+        return None;
+    }
+    let entries = header.get(8..)?.get(..count.checked_mul(stride)?)?;
+    let mut found = None;
+    for entry in entries.chunks_exact(stride) {
+        let (kind, lo, hi, dxil) = (
+            u32_at(entry, 0).ok()?,
+            u32_at(entry, 8).ok()?,
+            u32_at(entry, 12).ok()?,
+            u32_at(entry, 16).ok()?,
+        );
+        let class = if uav { 6..=9 } else { 3..=5 };
+        if class.contains(&kind) && (lo..=hi).contains(&register) {
+            let typed = kind == if uav { 6 } else { 3 };
+            if !typed || !matches!(dxil, 1 | 2 | 4 | 6 | 7) || found.is_some_and(|k| k != dxil) {
+                return None;
+            }
+            found = Some(dxil);
+        }
+    }
+    found
+}
+
 /// Interpolation modes of the input (for pixel) or output (for vertex/mesh)
 /// signature elements carried in a container's `PSV0` part: `(row, col, kind,
 /// interp)`.

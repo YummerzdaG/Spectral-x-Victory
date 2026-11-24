@@ -483,6 +483,134 @@ fn data_only_structured_srv_reads_its_bound_record_count() {
     assert!(ran > 0, "no SM 6.6 device available");
 }
 
+/// The image counterpart of the #329 case: an eight-dword descriptor no
+/// access uses, read only as data (dwords 2 and 3: sizes, then levels and
+/// type), on a declared Texture2D (t3). Its kind comes from `PSV0`, and the
+/// words are what the console's T# of an 8x4 2D image with one level holds.
+#[test]
+fn data_only_image_descriptor_reads_its_declared_kind() {
+    use super::container::{Binding, Psv};
+    let load8 = [
+        0x3D << 26 | 0x03 << 18 | 12 << 6 | 2, // s_load_dwordx8 s[12:19], s[4:5], 32
+        125 << 25 | 32,
+    ];
+    let mut words = vec![s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&load8);
+    words.push(vop1(0x001, 0, sgpr(15))); // v_mov_b32 v0, s15 (dword 3)
+    words.push(vop1(0x001, 1, sgpr(14))); // v_mov_b32 v1, s14 (dword 2)
+    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    words.extend_from_slice(&buffer_store_dword(1, 8, 4));
+    words.push(S_ENDPGM);
+    let table = |kind, table_offset_dwords, lower_bound, dwords| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound,
+        stride: 0,
+        dwords,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![
+            table(ResourceType::Uav, 0, 0, 4),
+            table(ResourceType::Srv, 8, 3, 8),
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let declarations = |bindings: &[Binding]| {
+        super::container::psv(&Psv {
+            stage: 5,
+            flag: false,
+            inputs: &[],
+            outputs: &[],
+            prims: &[],
+            mesh: None,
+            bindings,
+            threads: [1, 1, 1],
+            wave_size: None,
+        })
+    };
+    let tex2d = |register| Binding {
+        kind: 3,
+        space: 0,
+        register,
+        dxil_kind: 2,
+    };
+    let psv = declarations(&[tex2d(3)]);
+    assert_eq!(super::declared_texture_kind(&psv, 3, false), Some(2));
+    assert_eq!(super::declared_texture_kind(&psv, 4, false), None);
+    let mixed = declarations(&[
+        tex2d(3),
+        Binding {
+            kind: 3,
+            space: 1,
+            register: 3,
+            dxil_kind: 4,
+        },
+    ]);
+    assert_eq!(super::declared_texture_kind(&mixed, 3, false), None);
+    assert!(try_lower_compute(&native).is_err(), "no declarations: refused");
+    let shader = try_lower_compute_with(&native, Some(&psv)).expect("lower");
+    let texels = vec![[0.0f32; 4]; 8 * 4];
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(2), View::Texture(8, 4, &texels)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+        // Dword 3: type 9 (2D) at 28, last level 0 at 16, identity swizzle.
+        assert_eq!(out[0][0], 0x9000_0FAC, "{label}: image dword 3");
+        // Dword 2: width - 1 above bit 2 (bits 0-13), height - 1 at 14.
+        assert_eq!(out[0][1], (7 >> 2) | 3 << 14, "{label}: image dword 2");
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
 #[test]
 fn scalar_buffer_load_uses_byte_offsets_with_a_raw_host_view() {
     let input = s_load_dwordx4(4, 0);
