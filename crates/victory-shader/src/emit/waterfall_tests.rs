@@ -72,6 +72,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         target: super::Target::ANY,
         console_cf: false,
         per_lane_only: false,
+        linked_cols: None,
     })
     .expect("lower");
     // One access with each lane's own heap index, no wave operation.
