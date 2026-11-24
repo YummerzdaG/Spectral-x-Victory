@@ -10,6 +10,7 @@ pub static NvOptimusEnablement: u32 = 0x00000001;
 pub static AmdPowerXpressRequestHighPerformance: i32 = 1;
 
 mod census;
+mod compare;
 mod inspect;
 mod run;
 mod shader;
@@ -97,6 +98,14 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// Compare two `translate --list` outputs program by program: what the
+    /// second run gained and lost, and where it stopped instead.
+    Compare {
+        /// The run to measure against.
+        before: PathBuf,
+        /// The changed run.
+        after: PathBuf,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -166,6 +175,7 @@ fn main() -> Result<()> {
             jobs,
             host_lanes,
         } => translate::run(paths, validate, pipelines, list, jobs, host_lanes),
+        Command::Compare { before, after } => compare::run(before, after),
         Command::Run {
             exe,
             unimplemented,
