@@ -1954,9 +1954,15 @@ mod state {
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
-    /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
-    /// With `indirect != 0`, runs as indirect execution of one mesh dispatch
-    /// (stride 12, kind 10) through State::execute_indirect.
+    /// `DispatchMeshX(x, flags, indirect arguments, payload)`. With
+    /// `indirect` set, the group counts are in GPU memory at that title
+    /// address (console GPU addresses are title addresses): one mesh
+    /// dispatch record, `x, y, z` (12 bytes), run as an indirect execution
+    /// of one record like ExecuteIndirect's mesh signature, so earlier GPU
+    /// work that wrote the counts is seen.
+    /// shortcut: the record layout is assumed to be the mesh dispatch
+    /// arguments the title's ExecuteIndirect signatures use, and `x` is
+    /// ignored then; not yet checked against the title.
     pub(super) extern "system" fn dispatch_mesh_x(
         this: This,
         x: u32,
@@ -1979,6 +1985,13 @@ mod state {
         });
         if !ran {
             super::INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::info!(
+                    address = format!("{indirect:#x}"),
+                    "an indirect mesh dispatch dropped (first time)"
+                )
+            });
         }
     }
     pub(super) extern "system" fn draw_indexed(
