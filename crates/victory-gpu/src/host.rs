@@ -438,6 +438,67 @@ pub(crate) struct HostList {
 #[cfg(feature = "diagnostics")]
 const STAMPS: u32 = 4096;
 
+/// GPU time by command kind and pipeline since the last log, with
+/// `VICTORY_GPU_TIMING` (diagnostics): lists timed, their summed wall time
+/// (submission to fence) and timed span (first to last stamp), and per key
+/// (calls, ms).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct GpuCensus {
+    lists: u64,
+    wall_ms: f64,
+    span_ms: f64,
+    ops: std::collections::BTreeMap<String, (u64, f64)>,
+}
+
+#[cfg(feature = "diagnostics")]
+static GPU_CENSUS: Mutex<GpuCensus> = Mutex::new(GpuCensus {
+    lists: 0,
+    wall_ms: 0.0,
+    span_ms: 0.0,
+    ops: std::collections::BTreeMap::new(),
+});
+
+/// A note's census key: its text before the first ` | ` (the command kind and
+/// pipeline name) with counts and sizes left out, so one pipeline's calls of
+/// any size share a key.
+#[cfg(feature = "diagnostics")]
+fn census_key(note: &str) -> String {
+    let head = note.split(" | ").next().unwrap_or(note);
+    let head: String = head.chars().take(160).collect();
+    head.split(' ')
+        .filter(|w| !w.chars().all(|c| c.is_ascii_digit() || c == 'x' || c == ','))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Logs the GPU census over `frames` frames and starts a new one.
+#[cfg(feature = "diagnostics")]
+fn log_gpu_census(frames: f64) {
+    let census = std::mem::take(&mut *GPU_CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    if census.lists == 0 {
+        return;
+    }
+    let noted: f64 = census.ops.values().map(|v| v.1).sum();
+    tracing::info!(
+        "gpu census per frame: {:.1} lists, {:.1} ms list wall, {:.1} ms timed span, {:.1} ms in noted commands",
+        census.lists as f64 / frames,
+        census.wall_ms / frames,
+        census.span_ms / frames,
+        noted / frames
+    );
+    let mut ops: Vec<_> = census.ops.into_iter().collect();
+    ops.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    for (key, (calls, ms)) in ops.iter().take(40) {
+        tracing::info!(
+            "gpu census: {:8.2} ms/frame {:7.1} calls/frame {:8.3} ms/call  {key}",
+            ms / frames,
+            *calls as f64 / frames,
+            ms / (*calls).max(1) as f64
+        );
+    }
+}
+
 /// A marker's text and the host range its command reads (diagnostics).
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
@@ -717,10 +778,12 @@ impl Host {
                 }
                 lists.push(list.list.cast().ok());
             }
+            batch.fill_now();
             batch.flush();
             batch.copy_back
         };
         let prepared = std::time::Instant::now();
+        victory_profile::record!("gpu", "submission prepare", runs.len(), prepared - started);
         // Slicing: each list (prelude + list) submitted on its own with fence sync.
         // This resets the Windows WDDM 2.0-second TDR watchdog between lists,
         // preventing DXGI_ERROR_DEVICE_RESET / HUNG on large submissions.
@@ -745,6 +808,12 @@ impl Host {
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
+            }
+            #[cfg(feature = "diagnostics")]
+            if timing() {
+                // SAFETY: a plain query.
+                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                runs[i].add_to_census(frequency, list_started.elapsed().as_secs_f64() * 1e3);
             }
             #[cfg(feature = "diagnostics")]
             if list_started.elapsed() > std::time::Duration::from_millis(50) {
@@ -795,6 +864,25 @@ impl Host {
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done.
         let copying = std::time::Instant::now();
+        if victory_profile::on() && !back.is_empty() {
+            let declared: usize = back.iter().map(|b| b.2).sum();
+            let mut by_copy: std::collections::BTreeMap<usize, Ranges> = Default::default();
+            for (shadow, address, len) in &back {
+                by_copy
+                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                    .or_default()
+                    .push((*address, address + len));
+            }
+            let union: usize = by_copy
+                .into_values()
+                .map(|mut r| {
+                    coalesce_ranges(&mut r, 1);
+                    r.iter().map(|(a, b)| b - a).sum::<usize>()
+                })
+                .sum();
+            victory_profile::count!("gpu", "copy back declared", declared);
+            victory_profile::count!("gpu", "copy back union", union);
+        }
         if !back.is_empty() {
             let mut title = vec![0; crate::watch::PAGE];
             for (shadow, address, len) in &back {
@@ -802,6 +890,7 @@ impl Host {
                 COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             }
         }
+        victory_profile::record!("gpu", "copy back", back.len(), copying.elapsed());
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
         for list in runs {
             for &(at, what, bytes) in &list.deferred().writes {
@@ -1036,6 +1125,42 @@ impl HostList {
                 Some((heap?, back?))
             })
             .as_ref()
+    }
+
+    /// Adds the list's timed commands to the GPU census (diagnostics, timing
+    /// on, after the list ran), with the list's wall time from submission to
+    /// its fence (`wall_ms`).
+    #[cfg(feature = "diagnostics")]
+    fn add_to_census(&self, frequency: u64, wall_ms: f64) {
+        let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some((_, back)), count) = (self.stamps(), notes.len().min(STAMPS as usize - 1)) else {
+            return;
+        };
+        let mut census = GPU_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        census.lists += 1;
+        census.wall_ms += wall_ms;
+        if count == 0 {
+            return;
+        }
+        let mut data = std::ptr::null_mut();
+        let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
+        // SAFETY: a read-back buffer the finished list resolved into.
+        let stamps: Vec<u64> = unsafe {
+            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+                return;
+            }
+            let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
+            back.Unmap(0, None);
+            s
+        };
+        let ms = |ticks: u64| ticks as f64 * 1e3 / frequency.max(1) as f64;
+        census.span_ms += ms(stamps[count].saturating_sub(stamps[0]));
+        for i in 0..count {
+            let took = ms(stamps[i + 1].saturating_sub(stamps[i]));
+            let entry = census.ops.entry(census_key(&notes[i].0)).or_default();
+            entry.0 += 1;
+            entry.1 += took;
+        }
     }
 
     /// The noted commands that took longest on the GPU, longest first, as
@@ -1575,8 +1700,10 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                     }
-                    copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    len
+                    // Read with its neighbours before the next step that
+                    // writes title memory (`Batch::fill_now`).
+                    batch.fills.push((dst, src, len));
+                    continue;
                 }
                 Step::Refresh(shadow, address, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -1590,8 +1717,11 @@ impl HostList {
                 Step::Run(work) | Step::Host(work) => {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
+                    } else {
+                        batch.fill_now();
                     }
                     work();
+                    victory_profile::record!("gpu", "run step", 0, started.elapsed());
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
@@ -1610,6 +1740,7 @@ impl HostList {
                     continue;
                 }
             };
+            victory_profile::record!("gpu", "copy step", copied, started.elapsed());
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
@@ -1637,6 +1768,14 @@ struct Batch {
     write_ranges: std::collections::HashSet<(usize, usize, usize)>,
     /// The same ranges, holding the shadows in first-declaration order for copy-back.
     copy_back: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Fills (destination, title source, bytes) not done yet: constant data
+    /// the world's draws copy by the thousand, a few KB each, mostly from
+    /// one ring. Read one kernel call per cluster of sources instead of one
+    /// per fill (each call costs about 10 us), before the next step that
+    /// writes title memory.
+    fills: Vec<(usize, usize, usize)>,
+    /// Room for a cluster of fill sources.
+    fill_scratch: Vec<u8>,
 }
 
 /// `[from, to)` ranges of title memory.
@@ -1694,11 +1833,26 @@ impl Batch {
         }
     }
 
-    /// Before a step that writes title memory: pending refreshes are done
-    /// first, and textures are checked again after it.
+    /// Before a step that writes title memory: pending refreshes and fills
+    /// are done first, and textures are checked again after it.
     fn title_written(&mut self) {
+        self.fill_now();
         self.flush();
         self.textures.clear();
+    }
+
+    /// Does the pending fills.
+    fn fill_now(&mut self) {
+        if self.fills.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let bytes: usize = self.fills.iter().map(|f| f.2).sum();
+        fill_clustered(&mut self.fills, &mut self.fill_scratch);
+        self.fills.clear();
+        victory_profile::record!("gpu", "fill step", bytes, started.elapsed());
+        PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        PREPARING[1].fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     fn flush(&mut self) {
@@ -1707,11 +1861,79 @@ impl Batch {
             for (from, to) in ranges {
                 let started = std::time::Instant::now();
                 let copied = shadow.update(from, to - from);
+                victory_profile::record!("gpu", "shadow update", copied, started.elapsed());
                 let us = started.elapsed().as_micros() as u64;
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::range(from, to - from, us, 0);
                 PREPARING[0].fetch_add(us, Ordering::Relaxed);
                 PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Sources further apart than this start a new cluster (reading the gap
+/// costs about what a kernel call does).
+const FILL_GAP: usize = 64 << 10;
+/// The most one cluster spans.
+const FILL_SPAN: usize = 4 << 20;
+
+/// Does `fills` (destination, title source, bytes; destinations are host
+/// memory), as [`copy_mapped`] does each: sorted by source, sources close
+/// together are read in one kernel call into `scratch` and handed out from
+/// there. A cluster that is not all readable is copied fill by fill, so an
+/// unmapped page still reads as zeros in just the fills it lies in.
+fn fill_clustered(fills: &mut [(usize, usize, usize)], scratch: &mut Vec<u8>) {
+    // Diagnostics: `VICTORY_FILL_EACH=1` reads each fill on its own (the
+    // old way), for A/B runs of one build.
+    #[cfg(feature = "diagnostics")]
+    if crate::copystat::mode() != 0 || {
+        static EACH: OnceLock<bool> = OnceLock::new();
+        *EACH.get_or_init(|| std::env::var_os("VICTORY_FILL_EACH").is_some())
+    } {
+        for &(dst, src, len) in fills.iter() {
+            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        }
+        return;
+    }
+    fills.sort_unstable_by_key(|f| f.1);
+    let mut first = 0;
+    while first < fills.len() {
+        let lo = fills[first].1;
+        let mut hi = lo + fills[first].2;
+        let mut end = first + 1;
+        while end < fills.len() {
+            let (_, src, len) = fills[end];
+            if src > hi + FILL_GAP || (src + len).max(hi) - lo > FILL_SPAN {
+                break;
+            }
+            hi = hi.max(src + len);
+            end += 1;
+        }
+        let cluster = &fills[first..end];
+        first = end;
+        if cluster.len() == 1 {
+            let (dst, src, len) = cluster[0];
+            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            continue;
+        }
+        scratch.clear();
+        scratch.reserve(hi - lo);
+        #[cfg(feature = "diagnostics")]
+        let moved = std::time::Instant::now();
+        let whole = read(lo as *const u8, scratch.as_mut_ptr(), hi - lo);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+        for &(dst, src, len) in cluster {
+            if whole {
+                // SAFETY: the kernel wrote `hi - lo` bytes of the scratch's
+                // capacity; `[src, src + len)` lies in `[lo, hi)`; the
+                // destination is host memory of `len` bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(scratch.as_ptr().add(src - lo), dst as *mut u8, len);
+                }
+            } else {
+                copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         }
     }
@@ -2136,6 +2358,7 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(frames);
+                log_gpu_census(frames);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
@@ -2812,6 +3035,84 @@ fn pump() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod fills {
+    use super::fill_clustered;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    const PAGE: usize = 64 << 10;
+
+    /// Four reserved pages, all committed but page `hole` (if any), filled
+    /// with a pattern; the fills read from it.
+    struct Source(*mut u8);
+
+    impl Source {
+        fn new(hole: Option<usize>) -> Source {
+            // SAFETY: plain reservations and commits of our own pages.
+            unsafe {
+                let base = VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+                assert!(!base.is_null());
+                for page in (0..4).filter(|&p| Some(p) != hole) {
+                    let at = base.add(page * PAGE);
+                    assert!(!VirtualAlloc(at.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+                    for i in 0..PAGE {
+                        *at.add(i) = (page * 7 + i * 13) as u8;
+                    }
+                }
+                Source(base)
+            }
+        }
+
+        fn byte(&self, offset: usize, hole: Option<usize>) -> u8 {
+            let page = offset / PAGE;
+            if Some(page) == hole { 0 } else { (page * 7 + (offset % PAGE) * 13) as u8 }
+        }
+    }
+
+    impl Drop for Source {
+        fn drop(&mut self) {
+            // SAFETY: reserved in `new`.
+            unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    /// Fills of (source offset, bytes), in this order, each to its own
+    /// destination: every destination holds its source, zeros where a
+    /// source page is not committed.
+    fn check(hole: Option<usize>, fills: &[(usize, usize)]) {
+        let source = Source::new(hole);
+        let mut dsts: Vec<Vec<u8>> = fills.iter().map(|&(_, len)| vec![0xAA; len]).collect();
+        let mut list: Vec<(usize, usize, usize)> = fills
+            .iter()
+            .zip(dsts.iter_mut())
+            .map(|(&(offset, len), dst)| (dst.as_mut_ptr() as usize, source.0 as usize + offset, len))
+            .collect();
+        let mut scratch = Vec::new();
+        fill_clustered(&mut list, &mut scratch);
+        for (&(offset, len), dst) in fills.iter().zip(&dsts) {
+            let want: Vec<u8> = (offset..offset + len).map(|o| source.byte(o, hole)).collect();
+            assert!(dst == &want, "fill at {offset:#x}+{len:#x}");
+        }
+    }
+
+    #[test]
+    fn clustered_fills_copy_what_each_fill_would() {
+        // Unordered, overlapping, touching, a lone one and a far one.
+        check(None, &[(0x300, 0x100), (0x100, 0x200), (0x200, 0x80), (0x400, 0x40), (3 * PAGE + 5, 700), (0x10, 1)]);
+        // One cluster crossing pages.
+        check(None, &[(PAGE - 100, 300), (PAGE + 400, 64), (2 * PAGE - 8, 16)]);
+    }
+
+    #[test]
+    fn a_cluster_over_an_unmapped_page_reads_zeros_only_there() {
+        // Page 1 is not committed: the cluster read fails and each fill is
+        // copied on its own.
+        check(Some(1), &[(PAGE - 64, 32), (PAGE + 64, 32), (2 * PAGE + 8, 32), (PAGE - 16, 32)]);
     }
 }
 

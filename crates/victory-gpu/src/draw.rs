@@ -341,6 +341,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        victory_profile::scope!("gpu", "draw prepare");
         #[cfg(windows)]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -468,7 +469,10 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             self.table_failed = false;
-            let made = self.tables(list, &t.used, compute);
+            let made = {
+                victory_profile::scope!("gpu", "descriptor tables", t.used.len());
+                self.tables(list, &t.used, compute)
+            };
             if self.table_failed {
                 static DROPPED_TABLES: AtomicU64 = AtomicU64::new(0);
                 let n = DROPPED_TABLES.fetch_add(1, Ordering::Relaxed) + 1;
