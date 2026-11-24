@@ -1991,10 +1991,12 @@ impl State {
         args.refresh(list, arguments, len);
         if let Some((s, at)) = &counter {
             s.refresh(list, *at, 4);
-            list.transition_buffer(s, 0x200);
+            // Read by the clamp (a shader resource) and by ExecuteIndirect.
+            list.transition_buffer(s, 0x240);
         }
         // Bounded first: the clamp binds a compute pipeline of its own.
-        if !crate::indirect::bound(list, &args, args.gpu(arguments), (kind, stride, max)) {
+        let count_gpu = counter.as_ref().map(|(s, at)| s.gpu(*at));
+        if !crate::indirect::bound(list, &args, args.gpu(arguments), (kind, stride, max), count_gpu) {
             why("not bounded (no clamp, or arguments not 4-byte aligned)");
             return false;
         }
