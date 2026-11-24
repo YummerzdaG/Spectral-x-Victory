@@ -2431,6 +2431,7 @@ mod tests_pr644 {
 
         let host_shader = HostShader {
             stride_table: false,
+            bvh_window: false,
             stage: victory_shader::HwStage::Cs,
             dxil: dxil.clone(),
             user_data: vec![

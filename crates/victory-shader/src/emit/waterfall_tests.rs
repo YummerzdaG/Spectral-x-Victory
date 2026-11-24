@@ -80,6 +80,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     assert!(!lowered.wave_ops);
     let shader = HostShader {
         stride_table: false,
+        bvh_window: false,
         stage: HwStage::Cs,
         dxil: lowered.dxil,
         user_data: lowered.user_data,

@@ -21,20 +21,12 @@ use crate::resource::{Address, CODE, RAW, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 mod bvh;
+mod window;
 
 type Why = &'static str;
 
-/// `VICTORY_RAW_PLACEHOLDER=1` (census only, never for a game run): reads
-/// at [`RAW`] addresses give zeros and BVH steps on a [`Source::Raw`]
-/// descriptor four invalid pointers, so a translation shows what else a
-/// ray-tracing program needs before the BVH window exists.
-pub(super) fn raw_placeholder() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RAW_PLACEHOLDER").is_ok_and(|v| v == "1"))
-}
-
-/// Why a [`RAW`] access does not lower yet.
-const NO_WINDOW: Why = "a BVH read by address (no BVH window yet)";
+/// A [`RAW`] access the BVH window does not serve (a store, say).
+const NO_WINDOW: Why = "a BVH access by address that is no load";
 
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +56,9 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub stride_table: bool,
+    /// The program reads the host's BVH window table (`t0` in
+    /// [`super::BVH_WINDOW_SPACE`]).
+    pub bvh_window: bool,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// Test builds: the property words of each handle annotation, in order.
@@ -929,14 +924,7 @@ impl<'a> Lower<'a> {
             return Err("a global load result");
         };
         if a.param == RAW {
-            if !raw_placeholder() {
-                return Err(NO_WINDOW);
-            }
-            let zero = self.s.m.i32(0);
-            for k in 0..n {
-                self.write(inst, Reg::V(reg + k as u8), zero, guard);
-            }
-            return Ok(());
+            return self.raw_flat(inst, guard, reg, n, sub);
         }
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
@@ -1391,6 +1379,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let stride_table = self.s.stride_table.is_some();
+        let bvh_window = self.s.bvh_window.is_some();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(cols) = &self.x.linked_cols {
             let elements = if self.s.pixel {
@@ -1414,6 +1403,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             stride_table,
+            bvh_window,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -4331,16 +4321,7 @@ impl<'a> Lower<'a> {
             return self.code_smem(inst, a);
         }
         if self.scalar.get(&site).is_some_and(|a| a.param == RAW) {
-            if !raw_placeholder() || !name.contains("_load_") {
-                return Err(NO_WINDOW);
-            }
-            if let Some(Operand::Scalar { code, dwords }) = *data {
-                let zero = self.s.m.i32(0);
-                for k in 0..dwords {
-                    self.write(inst, Reg::S(code + k), zero, None);
-                }
-            }
-            return Ok(());
+            return self.raw_smem(inst);
         }
         let Some(rest) = name.strip_prefix("s_buffer_load_dword") else {
             return self.descriptor_data(inst, site);

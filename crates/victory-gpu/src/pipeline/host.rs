@@ -344,6 +344,15 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
+        // shortcut: ray-tracing programs that read BVHs at addresses they
+        // compute need the BVH window table, which the host does not bind
+        // yet (PORTPort/DESIGN_raytracing.md, stage 2 slice 3): dropped.
+        if stages
+            .iter()
+            .any(|(sh, _)| sh.translated().is_some_and(|t| t.host.bvh_window))
+        {
+            return refuse("a BVH window (no host table yet)", shaders);
+        }
         if mesh.is_some() && !host()?.mesh_shaders() {
             return refuse(
                 "the host GPU has no mesh shaders (or no shader model 6.6)",
