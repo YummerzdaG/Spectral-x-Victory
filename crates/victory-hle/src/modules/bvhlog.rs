@@ -40,6 +40,9 @@ static CPU: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
 /// CPU rehydrations: succeeded, failed, header not dehydrated before,
 /// skipped (a buffer not readable yet).
+/// Geometries whose indices reach past their vertex count.
+static PAST_COUNT: AtomicU64 = AtomicU64::new(0);
+
 static CPU_RESULTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether `len` bytes at `at` are committed and readable now: title memory
@@ -160,8 +163,37 @@ unsafe fn rehydrate_inputs_unreadable(d: *const u8) -> Option<&'static str> {
         if index != 0 && !readable(ib, index * u64::from(ic)) {
             return Some("index buffer");
         }
-        if !readable(vb, vs.max(12) * u64::from(vc)) {
-            return Some("vertex buffer");
+        // The DLL reads the vertex every index names, past VertexCount if
+        // an index is (rt5: index 145 of a 53-vertex buffer, into an
+        // unmapped page): check the largest index's vertex, not the count.
+        let mut top = u64::from(vc.max(1)) - 1;
+        if index != 0 {
+            let mut big = 0u64;
+            for k in 0..u64::from(ic) {
+                let at = (ib + index * k) as *const u8;
+                // SAFETY: the index buffer is readable, checked above.
+                let i = unsafe {
+                    if index == 4 {
+                        u64::from(u32_at(at, 0))
+                    } else {
+                        u64::from(at.cast::<u16>().read_unaligned())
+                    }
+                };
+                big = big.max(i);
+            }
+            if big > top {
+                let total = PAST_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+                if total <= 32 || total.is_power_of_two() {
+                    tracing::info!(
+                        target: "bvh",
+                        "bvh rehydrate geometry {g}: largest index {big} past vertex count {vc}                          (format {ixf}, {ic} indices at {ib:#x}, vertices at {vb:#x} stride {vs}); {total} so far"
+                    );
+                }
+                top = big;
+            }
+        }
+        if !readable(vb, vs.max(1) * top + 12) {
+            return Some("vertex buffer (as far as the indices reach)");
         }
     }
     None
