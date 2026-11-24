@@ -30,27 +30,37 @@ pub(crate) fn listed(n: u64) -> bool {
         || n == NEXT_BUSY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `VICTORY_CAPTURE_BUSY=<draws>[,<count>]`: the frame after one that ran
-/// more than `<draws>` draws and dispatches on the host is listed too (as if
-/// named in `VICTORY_CAPTURE_FRAMES`), up to `<count>` times (default 2),
-/// every 8th frame: the world, whose frame numbers vary run to run.
+/// `VICTORY_CAPTURE_BUSY=<draws>[,<count>[,<from>[,<settled>]]]`: the frame
+/// after one that ran more than `<draws>` draws and dispatches on the host is
+/// listed too (as if named in `VICTORY_CAPTURE_FRAMES`), up to `<count>`
+/// times (default 2), every 8th frame, from frame `<from>` on (default 0)
+/// and, with `<settled>` 1, only while no host pipeline is being made: the
+/// world, whose frame numbers vary run to run, and whose first frames drop
+/// the draws whose pipelines are still being made.
 static NEXT_BUSY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// At the present of `frame`, after `ran` host draws and dispatches since
 /// the last present: lists a later frame if `VICTORY_CAPTURE_BUSY` says so.
 pub(crate) fn note_busy(frame: u64, ran: u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static SETTING: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+    static SETTING: std::sync::OnceLock<Option<(u64, u64, u64, bool)>> = std::sync::OnceLock::new();
     static DONE: AtomicU64 = AtomicU64::new(0);
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let Some((draws, count)) = *SETTING.get_or_init(|| {
+    let Some((draws, count, from, settled)) = *SETTING.get_or_init(|| {
         let v = std::env::var("VICTORY_CAPTURE_BUSY").ok()?;
         let mut it = v.split(',').map(|x| x.trim().parse::<u64>().ok());
-        Some((it.next()??, it.next().flatten().unwrap_or(2)))
+        Some((
+            it.next()??,
+            it.next().flatten().unwrap_or(2),
+            it.next().flatten().unwrap_or(0),
+            it.next().flatten().is_some_and(|s| s != 0),
+        ))
     }) else {
         return;
     };
     if ran > draws
+        && frame >= from
+        && (!settled || crate::pipeline::making() == 0)
         && DONE.load(Relaxed) < count
         && frame >= LAST.load(Relaxed) + 8
         && NEXT_BUSY.load(Relaxed) <= frame
@@ -59,6 +69,36 @@ pub(crate) fn note_busy(frame: u64, ran: u64) {
         LAST.store(frame + 1, Relaxed);
         DONE.fetch_add(1, Relaxed);
         tracing::info!(frame = frame + 1, ran, "VICTORY_CAPTURE_BUSY: capturing the next frame");
+    }
+}
+
+/// `VICTORY_CAPTURE_AFTER=<hash>[,<count>]`: a draw or dispatch whose host
+/// pipeline runs shader `<hash>` lists the frame after the one being built
+/// (as `VICTORY_CAPTURE_BUSY` does), up to `<count>` times (default 3),
+/// 8 frames apart: frames that surely run a pass (lighting, say), whatever
+/// their number in this run.
+pub(crate) fn note_ran(pipeline_name: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SETTING: std::sync::OnceLock<Option<(String, u64)>> = std::sync::OnceLock::new();
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let Some((hash, count)) = SETTING.get_or_init(|| {
+        let v = std::env::var("VICTORY_CAPTURE_AFTER").ok()?;
+        let mut it = v.split(',');
+        let hash = it.next()?.trim().to_ascii_lowercase();
+        Some((hash, it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(3)))
+    }) else {
+        return;
+    };
+    if DONE.load(Relaxed) >= *count || !pipeline_name.contains(hash.as_str()) {
+        return;
+    }
+    let next = crate::queue::presented() + 2;
+    if next >= LAST.load(Relaxed) + 8 && NEXT_BUSY.load(Relaxed) < next {
+        NEXT_BUSY.store(next, Relaxed);
+        LAST.store(next, Relaxed);
+        DONE.fetch_add(1, Relaxed);
+        tracing::info!(frame = next, hash = %hash, "VICTORY_CAPTURE_AFTER: capturing a frame");
     }
 }
 
@@ -250,8 +290,10 @@ fn dump_on() -> bool {
 /// rendered to or wrote (first-use order, the `<i>` of a target dump's file
 /// names) instead of what the title presents; frames with fewer targets show
 /// the title's own picture. `VICTORY_SHOW_TARGET=busiest`: the displayable
-/// target (8-bit, 10-bit or 16-bit float colour, 16:9, at least 1280 wide) the
-/// most draws wrote, which in a world frame is a G-buffer layer. A debugging
+/// target (8-bit, 10-bit or 16-bit float colour, 16:9, at least 1280 wide) bound
+/// most often (render-target binds and UAV uses, not draws), usually a G-buffer layer
+/// in a world frame. Only textures the swap chain copy can take (one mip level,
+/// one array slice) are shown, in either mode. A debugging
 /// view: it shows a buffer as it is (a G-buffer layer unlit, say), not a
 /// finished picture.
 #[derive(Clone, Copy)]
@@ -275,7 +317,8 @@ pub(crate) fn show_index() -> Option<Show> {
     })
 }
 
-/// Draws that wrote each noted target this frame (show mode `busiest`).
+/// Binds (render-target binds and UAV uses) of each noted target this frame
+/// (show mode `busiest`); not draws.
 static HITS: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// At the present of `frame` in show mode: the noted target to show, if the
@@ -292,20 +335,21 @@ pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTe
                 // SAFETY: a live resource.
                 let d = unsafe { c.texture.GetDesc() };
                 let n = hits.iter().find(|h| h.0 == *r).map_or(0, |h| h.1);
-                format!("{i}: {}x{} f{} ({n} draws)", d.Width, d.Height, d.Format.0)
+                format!("{i}: {}x{} f{} ({n} binds)", d.Width, d.Height, d.Format.0)
             })
             .collect();
         tracing::info!(frame, ?list, "VICTORY_SHOW_TARGET: this frame's targets");
     }
     let pick = match show {
-        Show::Index(n) => targets.get(n).map(|(_, c)| c.clone()),
+        Show::Index(n) => targets.get(n).filter(|(_, c)| presentable(c)).map(|(_, c)| c.clone()),
         Show::Busiest => targets
             .iter()
             .filter(|(_, c)| {
                 // SAFETY: a live resource.
                 let d = unsafe { c.texture.GetDesc() };
-                d.Width >= 1280
-                    // Screen-shaped (16:9): not a shadow map, which more draws write.
+                presentable(c)
+                    && d.Width >= 1280
+                    // Screen-shaped (16:9): not a shadow map, which is bound more often.
                     && d.Width * 9 == u64::from(d.Height) * 16
                     && matches!(d.Format.0, 9..=14 | 23..=25 | 27..=32 | 87 | 90 | 91)
             })
@@ -317,6 +361,14 @@ pub(crate) fn shown(frame: u64) -> Option<std::sync::Arc<crate::resource::HostTe
     }
     hits.clear();
     pick
+}
+
+/// Whether the swap chain copy can take `c` (`CopyResource` needs one mip
+/// level and one array slice, like the back buffer's).
+fn presentable(c: &crate::resource::HostTexture) -> bool {
+    // SAFETY: a live resource.
+    let d = unsafe { c.texture.GetDesc() };
+    d.MipLevels == 1 && d.DepthOrArraySize == 1
 }
 
 /// Notes a title texture the frame being built renders to or writes.
@@ -343,8 +395,294 @@ pub(crate) fn note_target(resource: crate::object::This) {
     }
 }
 
+/// `VICTORY_SNAP_AT=<shader hash>,...`: in frames listed for capture, the
+/// textures a draw or dispatch running one of those shaders reads (and the
+/// targets it renders to) are copied just before it runs, and saved at the
+/// frame's present as `snap-<frame>-<n>-<hash>-<resource>-<w>x<h>-f<format>.png`
+/// (scaled as target dumps are). Target dumps show a texture at the end of
+/// the frame, after the title may have cleared it for the next one; a
+/// snapshot shows what the pass actually got.
+pub(crate) fn snap_hash(hashes: &[String]) -> Option<String> {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_SNAP_AT")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if list.is_empty() || folder().is_none() || !listed(crate::queue::presented() + 1) {
+        return None;
+    }
+    // The first run of each named shader in the frame only.
+    let hash = hashes.iter().find(|h| list.contains(h))?;
+    let mut done = SNAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if done.contains(hash) {
+        return None;
+    }
+    done.push(hash.clone());
+    Some(hash.clone())
+}
+
+/// The shaders [`snap_hash`] took a snapshot for since the last present.
+static SNAPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+type Snap = (String, ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+static SNAPS: std::sync::Mutex<Vec<Snap>> = std::sync::Mutex::new(Vec::new());
+
+/// Records a copy of title texture `resource` as it is now on `list`, for
+/// [`snap_hash`]'s pass running shader `hash`.
+pub(crate) fn snapshot(list: &crate::host::HostList, hash: &str, resource: crate::object::This) {
+    const COPY_SOURCE: u32 = 0x800;
+    let Some(host) = crate::host::host() else { return };
+    let Some(texture) = crate::resource::host_resource(resource) else {
+        return;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return;
+    }
+    let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if snaps.len() >= 64 {
+        return;
+    }
+    crate::list::ensure_state(list, resource, COPY_SOURCE);
+    let Some((buffer, footprint)) = read_back(&host.device, &list.list, texture) else {
+        return;
+    };
+    list.keep(&buffer);
+    let name = format!(
+        "snap-{}-{:02}-{hash}-{resource:?}-{}x{}-f{}",
+        crate::queue::presented() + 1,
+        snaps.len(),
+        d.Width,
+        d.Height,
+        d.Format.0
+    );
+    tracing::info!(name, "snapshot recorded");
+    snaps.push((name, buffer, footprint));
+}
+
+/// Pipeline statistics around the passes [`snap_hash`] names: a query heap
+/// and its readback buffer, made once, and the passes queried this frame.
+struct Stats {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    names: Vec<String>,
+}
+// SAFETY: D3D12 objects are free-threaded; access goes through the mutex.
+unsafe impl Send for Stats {}
+static STATS: std::sync::Mutex<Option<Stats>> = std::sync::Mutex::new(None);
+const STATS_MAX: u32 = 64;
+const STATS_SIZE: u64 = size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>() as u64;
+
+/// Starts a pipeline statistics query on `list` for pass `hash`.
+pub(crate) fn stats_begin(list: &crate::host::HostList, hash: &str) -> Option<u32> {
+    let host = crate::host::host()?;
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    if stats.is_none() {
+        let desc = D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS,
+            Count: STATS_MAX,
+            NodeMask: 0,
+        };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        let rdesc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: STATS_SIZE * u64::from(STATS_MAX),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device.CreateQueryHeap(&desc, &mut heap).ok()?;
+            host.device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &rdesc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+                .ok()?;
+        }
+        *stats = Some(Stats {
+            heap: heap?,
+            readback: readback?,
+            names: Vec::new(),
+        });
+    }
+    let s = stats.as_mut()?;
+    let i = s.names.len() as u32;
+    if i >= STATS_MAX {
+        return None;
+    }
+    s.names.push(hash.to_owned());
+    // SAFETY: an open list and a live query heap.
+    unsafe {
+        list.list
+            .BeginQuery(&s.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i)
+    };
+    Some(i)
+}
+
+/// Ends query `i` of [`stats_begin`] and resolves it into the readback buffer.
+pub(crate) fn stats_end(list: &crate::host::HostList, i: u32) {
+    let stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = stats.as_ref() else { return };
+    // SAFETY: an open list, a live heap and buffer; the slot was begun on it.
+    unsafe {
+        list.list
+            .EndQuery(&s.heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS, i);
+        list.list.ResolveQueryData(
+            &s.heap,
+            D3D12_QUERY_TYPE_PIPELINE_STATISTICS,
+            i,
+            1,
+            &s.readback,
+            u64::from(i) * STATS_SIZE,
+        );
+    }
+}
+
+/// At a present: logs the statistics queried this frame.
+fn save_stats() {
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = stats.as_mut() else { return };
+    let names = std::mem::take(&mut s.names);
+    if names.is_empty() {
+        return;
+    }
+    let mut data = std::ptr::null_mut();
+    // SAFETY: every submission has run; the buffer holds STATS_MAX records.
+    unsafe {
+        if s.readback.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let records = std::slice::from_raw_parts(
+            data.cast::<D3D12_QUERY_DATA_PIPELINE_STATISTICS>(),
+            STATS_MAX as usize,
+        );
+        for (name, r) in names.iter().zip(records) {
+            tracing::info!(
+                pass = name,
+                ia_prims = r.IAPrimitives,
+                vs = r.VSInvocations,
+                clip_in = r.CInvocations,
+                clip_out = r.CPrimitives,
+                ps = r.PSInvocations,
+                cs = r.CSInvocations,
+                "pipeline statistics"
+            );
+        }
+        s.readback.Unmap(0, None);
+    }
+}
+
+type BufSnap = (String, ID3D12Resource, usize);
+static BUF_SNAPS: std::sync::Mutex<Vec<BufSnap>> = std::sync::Mutex::new(Vec::new());
+
+/// As [`snapshot`], for a small buffer view (`len` bytes of title memory
+/// at `address`): its host copy just before the pass runs is logged as
+/// floats at the present, next to what title memory held when the pass was
+/// recorded.
+pub(crate) fn snapshot_buffer(list: &crate::host::HostList, hash: &str, address: u64, len: u64) {
+    let Some(host) = crate::host::host() else { return };
+    let len = len.min(256);
+    let Some(shadow) = crate::shadow::find(address, len) else {
+        return;
+    };
+    let floats = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    };
+    // SAFETY: the range lies in a title buffer (found above).
+    let title = unsafe { std::slice::from_raw_parts(address as *const u8, len as usize) };
+    let name = format!("bufsnap-{}-{hash}-{address:#x}+{len:#x}", crate::queue::presented() + 1);
+    tracing::info!(name, title = ?floats(title), "buffer snapshot: title memory at record time");
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation; an open list naming live buffers.
+    unsafe {
+        if host
+            .device
+            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut buffer)
+            .is_err()
+        {
+            return;
+        }
+        let Some(buffer) = buffer else { return };
+        list.transition_buffer(&shadow, 0x800);
+        list.list
+            .CopyBufferRegion(&buffer, 0, &shadow.buffer, shadow.offset(address), len);
+        list.keep(&buffer);
+        BUF_SNAPS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((name, buffer, len as usize));
+    }
+}
+
+/// At a present: saves the snapshots recorded since the last one.
+fn save_snaps() {
+    save_stats();
+    for (name, buffer, len) in std::mem::take(&mut *BUF_SNAPS.lock().unwrap_or_else(|e| e.into_inner())) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: every submission has run; the buffer holds `len` bytes.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let b = std::slice::from_raw_parts(data.cast::<u8>(), len);
+            let host: Vec<f32> = b
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            tracing::info!(name, ?host, "buffer snapshot: host copy as the pass ran");
+            buffer.Unmap(0, None);
+        }
+    }
+    let snaps = std::mem::take(&mut *SNAPS.lock().unwrap_or_else(|e| e.into_inner()));
+    SNAPPED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    for (name, buffer, footprint) in snaps {
+        let f = footprint.Footprint;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: every submission has run; the mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                continue;
+            }
+            let pitch = f.RowPitch as usize;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+            match to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+                Some(rgba) => save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba),
+                None => tracing::info!(format = f.Format.0, name, "snapshot not saved: format"),
+            }
+            buffer.Unmap(0, None);
+        }
+    }
+}
+
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
+    save_snaps();
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
@@ -491,6 +829,24 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
         .flat_map(|y| (0..w).map(move |x| (x, y)))
         .map(|(x, y)| decode(px(x, y, n)))
         .collect();
+    // Tiny targets (exposure, luminance): their values, as floats.
+    if w * h <= 16 && matches!(format, 1..=2 | 9..=11 | 15..=16 | 26 | 33..=34 | 39..=41 | 53..=54) {
+        let raw: Vec<[f32; 4]> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let b = px(x, y, n);
+                match format {
+                    1..=2 => [0, 1, 2, 3].map(|i| f32::from_bits(u32_at(b, i))),
+                    9..=11 => [0, 1, 2, 3].map(|i| half(u16_at(b, i))),
+                    _ => {
+                        let v = decode(b);
+                        [v[0], v[1], v[2], 0.0]
+                    }
+                }
+            })
+            .collect();
+        tracing::info!(format, ?raw, "tiny target values");
+    }
     let grey = matches!(format, 19..=22 | 39..=47 | 53..=65);
     let finite = values.iter().flatten().copied().filter(|v| v.is_finite());
     let (low, high) = if grey {

@@ -127,9 +127,10 @@ fn build_valu_cs(body: &[u32]) -> HostShader {
 
 fn lower_compute(native: &NativeProgram) -> HostShader {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let res = resource::track(&p, &native.layout, native.stage).expect("resource::track");
-    let io = io::raise(&p, native).expect("io::raise");
     let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
     let lowered = lower::lower(&lower::Parts {
         native,
         p: &p,
@@ -143,6 +144,7 @@ fn lower_compute(native: &NativeProgram) -> HostShader {
         target: super::Target::ANY,
         console_cf: false,
         per_lane_only: false,
+        linked_cols: None,
     })
     .expect("lower");
 

@@ -659,3 +659,58 @@ fn whole_wave_sections_in_partial_groups_still_stop() {
         );
     }
 }
+
+/// A waterfall loop over a wave64, as the title's culling producers use
+/// one: take the first remaining lane's value (`v_readfirstlane`), narrow
+/// EXEC to the lanes holding it (`v_cmpx_eq`), handle them once, drop them
+/// from the saved mask, and loop while any lane is left. Every lane is
+/// handled exactly once: v2 = (t & 3) + 16.
+#[test]
+fn waterfall_loops_handle_each_lane_once() {
+    let body = [
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x3602_0083, // v_and_b32 v1, 3, v0
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        // loop:
+        0x7E12_0501, // v_readfirstlane_b32 s9, v1
+        0x7DA4_0209, // v_cmpx_eq_u32 exec, s9, v1
+        0x4A04_0409, // v_add_nc_u32 v2, s9, v2
+        0x4A04_0490, // v_add_nc_u32 v2, 16, v2
+        0x898A_7E0A, // s_xor_b64 s[10:11], s[10:11], exec
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0xBF89_FFF9, // s_cbranch_execnz loop
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    console_flow_case("waterfall over t & 3", &body, 64, |t| (t & 3) + 16);
+}
+
+/// The wave64 sum of the title's culling producer (its words verbatim:
+/// s_or_saveexec_b64 -1, v_cndmask, dpp8 x3, row_mirror, permlanex16,
+/// v_readlane 32 + add, v_readlane 0) over the lanes below 40: those lanes
+/// get 0 + 1 + ... + 39 = 780, the others keep 0.
+#[test]
+fn wave64_whole_wave_sum_of_a_partial_mask() {
+    let body = [
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8A_246A, // s_and_saveexec_b64 s[10:11], vcc
+        0x7E0E_0300, // v_mov_b32 v7, v0
+        0xBEA4_25C1, // s_or_saveexec_b64 s[36:37], -1
+        0xD501_0001, 0x0092_0E80, // v_cndmask_b32 v1, 0, v7, s[36:37]
+        0x4A02_02E9, 0xDE54_C101, // v_add_nc_u32 v1, v1, v1 dpp8:[1,0,3,2,5,4,7,6]
+        0x4A02_02E9, 0x9360_1201, // v_add_nc_u32 v1, v1, v1 dpp8:[2,2,0,0,6,6,4,4]
+        0x4A02_02E9, 0x0009_2401, // v_add_nc_u32 v1, v1, v1 dpp8:[4,4,4,4,0,0,0,0]
+        0x4A02_02FA, 0xFF09_4001, // v_add_nc_u32 v1, v1, v1 row_mirror bound_ctrl:1
+        0xD778_0002, 0x0201_0101, // v_permlanex16_b32 v2, v1, 0, 0
+        0x4A02_0302,              // v_add_nc_u32 v1, v2, v1
+        0xD760_002E, 0x0001_4101, // v_readlane_b32 s46, v1, 32
+        0x4A02_022E,              // v_add_nc_u32 v1, s46, v1
+        0xD760_002E, 0x0001_0101, // v_readlane_b32 s46, v1, 0
+        0xBEFE_0424, // s_mov_b64 exec, s[36:37]
+        0x7E04_022E, // v_mov_b32 v2, s46
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ];
+    console_flow_case("wave64 sum over lanes below 40", &body, 64, |t| if t < 40 { 780 } else { 0 });
+}

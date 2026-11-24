@@ -21,6 +21,8 @@ pub fn run(
     let cfg = victory_core::Config::load()?;
     // `VICTORY_PROFILE`: frame times, memory, caches and loads.
     victory_profile::init();
+    victory_hle::modules::controls::configure(cfg.controls.as_ref())
+        .map_err(anyhow::Error::msg)?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -97,7 +99,9 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // `VICTORY_BVH_LOG=1`: the BVH builder calls the executable makes, logged.
+    let logged = victory_hle::modules::bvhlog::Logged { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&logged, policy)?);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());

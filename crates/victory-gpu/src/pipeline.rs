@@ -116,6 +116,19 @@ impl Shader {
             .get_or_init(|| {
                 victory_profile::scope!("shader", "translate", self.container.len());
                 let done = translate(&self.container);
+                // Diagnostics: `VICTORY_DUMP_HASHES=<hash>,...` with
+                // `VICTORY_DUMP_FAILED=<dir>` keeps those containers too,
+                // translated or not (to study a shader that runs badly).
+                #[cfg(feature = "diagnostics")]
+                if let (Some(dir), Ok(list)) = (
+                    std::env::var_os("VICTORY_DUMP_FAILED"),
+                    std::env::var("VICTORY_DUMP_HASHES"),
+                ) && list.split(',').any(|h| h.trim() == self.hash.to_string())
+                {
+                    let path = std::path::Path::new(&dir)
+                        .join(format!("{}-{}.dxbc", self.stage, self.hash));
+                    let _ = std::fs::write(path, &self.container);
+                }
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,

@@ -454,6 +454,8 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::texture::host_written(dst);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
+            #[cfg(feature = "diagnostics")]
+            crate::draw::op_note(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
         } else if let (Some((to, a)), Some((from, b))) = (
@@ -638,6 +640,7 @@ extern "system" fn copy_texture_region(
                     (src.kind == FOOTPRINT).then_some(src.footprint)
                 )
             };
+            crate::draw::op_note(text);
             match read {
                 Some(range) => list.note_read(text, range),
                 None => list.note_op(text),
@@ -775,6 +778,10 @@ extern "system" fn clear_rtv(
         let rects = (count > 0 && !rects.is_null()).then(|| {
             // SAFETY: the title passes `count` rectangles, laid out as the host's.
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        });
+        #[cfg(feature = "diagnostics")]
+        crate::draw::op_note(|| {
+            format!("clear rtv {:#x} to {color:?} rects {count}", record.resource as usize)
         });
         const RENDER_TARGET: u32 = 0x4;
         let rtv = host.rtv(texture, record.desc().as_ref());
