@@ -389,6 +389,8 @@ uint f32_to_half(float v) {
     uint sgn = (bits >> 16u) & 0x8000u;
     int ex = (int)((bits >> 23u) & 0xffu) - 127 + 15;
     uint man = bits & 0x7fffffu;
+    // A NaN stays a NaN (as #1311 does for primitive.rs).
+    if ((bits & 0x7fffffffu) > 0x7f800000u) return sgn | 0x7e00u;
     if (ex >= 31) return sgn | 0x7c00u;
     if (ex <= 0) return sgn;
     // Added, not or-ed: a rounding carry out of the mantissa raises the
@@ -400,6 +402,9 @@ float read_comp(uint kind, uint pos) {
     if (kind == 0u) return asfloat(load_u32(pos));
     if (kind == 1u) return half_to_f32(load_u16(pos));
     if (kind == 2u) return (float)load_u16(pos) / 65535.0f;
+    // Signed normalized: the lowest integer is -1 too.
+    if (kind == 4u) return max((float)(((int)(load_u16(pos) << 16u)) >> 16) / 32767.0f, -1.0f);
+    if (kind == 5u) return max((float)(((int)(load_u8(pos) << 24u)) >> 24) / 127.0f, -1.0f);
     return (float)load_u8(pos) / 255.0f;
 }
 
@@ -410,6 +415,15 @@ void write_comp(uint kind, uint pos, float v) {
         store_u16(pos, f32_to_half(v));
     } else if (kind == 2u) {
         store_u16(pos, (uint)(saturate(v) * 65535.0f + 0.5f));
+    } else if (kind == 4u || kind == 5u) {
+        // Rounded half away from zero, as primitive.rs's `round`.
+        float c = clamp(v, -1.0f, 1.0f) * (kind == 4u ? 32767.0f : 127.0f);
+        uint q = (uint)(int)(c + (c < 0.0f ? -0.5f : 0.5f));
+        if (kind == 4u) {
+            store_u16(pos, q & 0xffffu);
+        } else {
+            store_u8(pos, q & 0xffu);
+        }
     } else {
         store_u8(pos, (uint)(saturate(v) * 255.0f + 0.5f));
     }
@@ -445,7 +459,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             uint offset = desc.x;
             uint kind = desc.y & 0xffu;
             uint comp_count = desc.y >> 8u;
-            uint comp_bytes = kind == 0u ? 4u : (kind == 3u ? 1u : 2u);
+            uint comp_bytes = kind == 0u ? 4u : ((kind == 3u || kind == 5u) ? 1u : 2u);
             for (uint c = 0u; c < comp_count; c++) {
                 uint at = offset + c * comp_bytes;
                 float a = read_comp(kind, v0_src + at);
@@ -977,7 +991,6 @@ mod tests {
         let Some(s) = shaders() else {
             panic!("rectangle expander shaders failed to build on a live host");
         };
-        let list = host.new_list().expect("host command list");
 
         // Synthetic 24-byte vertex layout:
         //  0: R32G32_FLOAT (8 bytes)
@@ -1101,137 +1114,142 @@ mod tests {
         .concat();
         assert_eq!(src_bytes.len(), 9 * STRIDE);
 
-        let inputs = [
-            input(0, 0, 16, false),
-            input(0, 8, 34, false),
-            input(0, 12, 35, false),
-            input(0, 16, 28, false),
-            input(0, 20, 42, false),
-            input(0, 24, 28, false),
-        ];
-        let raw_elements: Vec<(u32, u32)> = inputs.iter().map(|i| (i.offset, i.format)).collect();
-        let (has_pv, gpu_elems) = slot_elements(&inputs, 0, STRIDE as u32);
-        assert!(has_pv);
-
-        // 5 indirect records, count buffer = 4 (record 4 must not allocate):
-        // 0: 6 verts (2 rects) from 0, 1 instance
-        // 1: 3 verts (1 rect) from 6, 3 instances, start_instance 7
-        // 2: out of bounds (start 8, 3 verts > 9) -> count' = 0
-        // 3: 0 instances (3 verts, 0 instances) -> count' = 0
-        // 4: past live count (3 verts, 1 instance) -> count' = 0
-        let records: [[u32; 4]; 5] = [
-            [6, 1, 0, 0],
-            [3, 3, 6, 7],
-            [3, 1, 8, 0],
-            [3, 0, 0, 0],
-            [3, 1, 0, 0],
-        ];
-        let (src_args_buf, src_args_ptr) = host.shared_buffer(256).expect("src_args");
-        let (count_buf, count_ptr) = host.shared_buffer(256).expect("count");
-        let (alloc_buf, alloc_ptr) = host.shared_buffer(256).expect("alloc");
-        let (dst_args_buf, dst_args_ptr) = host.shared_buffer(256).expect("dst_args");
-        let (src_vb_buf, src_vb_ptr) = host.shared_buffer(4096).expect("src_vb");
-        let (dst_vb_buf, dst_vb_ptr) = host.shared_buffer(4096).expect("dst_vb");
-        let (elem_gpu, elem_ptr) = list.scratch(256).expect("elems");
-
-        // SAFETY: freshly mapped host buffers of sufficient size.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                records.as_ptr().cast::<u8>(),
-                src_args_ptr,
-                size_of_val(&records),
-            );
-            (count_ptr as *mut u32).write(4);
-            (alloc_ptr as *mut u32).write(0);
-            std::ptr::write_bytes(dst_args_ptr, 0xaa, 256);
-            std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), src_vb_ptr, src_bytes.len());
-            std::ptr::write_bytes(dst_vb_ptr, 0x55, 4096);
-            std::ptr::copy_nonoverlapping(
-                gpu_elems.as_ptr().cast::<u8>(),
-                elem_ptr,
-                gpu_elems.len() * size_of::<Element>(),
-            );
-
-            let rewrite_consts = [5u32, 16, 1, 9, 64, 1, 0, 0];
-            let l = &list.list;
-            l.SetComputeRootSignature(&s.rewrite.root);
-            l.SetPipelineState(&s.rewrite.pso);
-            l.SetComputeRoot32BitConstants(0, 8, rewrite_consts.as_ptr().cast(), 0);
-            l.SetComputeRootUnorderedAccessView(1, src_args_buf.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(2, count_buf.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(3, alloc_buf.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(4, dst_args_buf.GetGPUVirtualAddress());
-            l.Dispatch(1, 1, 1);
-
-            l.ResourceBarrier(&[uav_barrier()]);
-
-            let expand_consts = [
-                5u32,
-                16,
-                5,
-                0,
-                STRIDE as u32,
-                STRIDE as u32,
-                gpu_elems.len() as u32,
-                0,
+        // The same bytes read as UNORM, then (#1311) as SNORM at 12 (R16G16) and 16 (R8G8B8A8).
+        for (f12, f16) in [(35, 28), (37, 31)] {
+            let list = host.new_list().expect("host command list");
+            let inputs = [
+                input(0, 0, 16, false),
+                input(0, 8, 34, false),
+                input(0, 12, f12, false),
+                input(0, 16, f16, false),
+                input(0, 20, 42, false),
+                input(0, 24, 28, false),
             ];
-            l.SetComputeRootSignature(&s.expand.root);
-            l.SetPipelineState(&s.expand.pso);
-            l.SetComputeRoot32BitConstants(0, 8, expand_consts.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, elem_gpu);
-            l.SetComputeRootUnorderedAccessView(2, src_args_buf.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(3, dst_args_buf.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(4, src_vb_buf.GetGPUVirtualAddress());
-            l.SetComputeRootUnorderedAccessView(5, dst_vb_buf.GetGPUVirtualAddress());
-            l.Dispatch(5, 1, 1);
-        }
-        list.close();
-        host.execute(&[&list]);
+            let raw_elements: Vec<(u32, u32)> =
+                inputs.iter().map(|i| (i.offset, i.format)).collect();
+            let (has_pv, gpu_elems) = slot_elements(&inputs, 0, STRIDE as u32);
+            assert!(has_pv);
 
-        // SAFETY: execution finished; buffers are mapped and readable.
-        let (out_recs, allocated, gpu_out) = unsafe {
-            let mut out = [[0u32; 4]; 5];
-            std::ptr::copy_nonoverlapping(
-                dst_args_ptr,
-                out.as_mut_ptr().cast::<u8>(),
-                size_of_val(&out),
+            // 5 indirect records, count buffer = 4 (record 4 must not allocate):
+            // 0: 6 verts (2 rects) from 0, 1 instance
+            // 1: 3 verts (1 rect) from 6, 3 instances, start_instance 7
+            // 2: out of bounds (start 8, 3 verts > 9) -> count' = 0
+            // 3: 0 instances (3 verts, 0 instances) -> count' = 0
+            // 4: past live count (3 verts, 1 instance) -> count' = 0
+            let records: [[u32; 4]; 5] = [
+                [6, 1, 0, 0],
+                [3, 3, 6, 7],
+                [3, 1, 8, 0],
+                [3, 0, 0, 0],
+                [3, 1, 0, 0],
+            ];
+            let (src_args_buf, src_args_ptr) = host.shared_buffer(256).expect("src_args");
+            let (count_buf, count_ptr) = host.shared_buffer(256).expect("count");
+            let (alloc_buf, alloc_ptr) = host.shared_buffer(256).expect("alloc");
+            let (dst_args_buf, dst_args_ptr) = host.shared_buffer(256).expect("dst_args");
+            let (src_vb_buf, src_vb_ptr) = host.shared_buffer(4096).expect("src_vb");
+            let (dst_vb_buf, dst_vb_ptr) = host.shared_buffer(4096).expect("dst_vb");
+            let (elem_gpu, elem_ptr) = list.scratch(256).expect("elems");
+
+            // SAFETY: freshly mapped host buffers of sufficient size.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    records.as_ptr().cast::<u8>(),
+                    src_args_ptr,
+                    size_of_val(&records),
+                );
+                (count_ptr as *mut u32).write(4);
+                (alloc_ptr as *mut u32).write(0);
+                std::ptr::write_bytes(dst_args_ptr, 0xaa, 256);
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), src_vb_ptr, src_bytes.len());
+                std::ptr::write_bytes(dst_vb_ptr, 0x55, 4096);
+                std::ptr::copy_nonoverlapping(
+                    gpu_elems.as_ptr().cast::<u8>(),
+                    elem_ptr,
+                    gpu_elems.len() * size_of::<Element>(),
+                );
+
+                let rewrite_consts = [5u32, 16, 1, 9, 64, 1, 0, 0];
+                let l = &list.list;
+                l.SetComputeRootSignature(&s.rewrite.root);
+                l.SetPipelineState(&s.rewrite.pso);
+                l.SetComputeRoot32BitConstants(0, 8, rewrite_consts.as_ptr().cast(), 0);
+                l.SetComputeRootUnorderedAccessView(1, src_args_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(2, count_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(3, alloc_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, dst_args_buf.GetGPUVirtualAddress());
+                l.Dispatch(1, 1, 1);
+
+                l.ResourceBarrier(&[uav_barrier()]);
+
+                let expand_consts = [
+                    5u32,
+                    16,
+                    5,
+                    0,
+                    STRIDE as u32,
+                    STRIDE as u32,
+                    gpu_elems.len() as u32,
+                    0,
+                ];
+                l.SetComputeRootSignature(&s.expand.root);
+                l.SetPipelineState(&s.expand.pso);
+                l.SetComputeRoot32BitConstants(0, 8, expand_consts.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, elem_gpu);
+                l.SetComputeRootUnorderedAccessView(2, src_args_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(3, dst_args_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(4, src_vb_buf.GetGPUVirtualAddress());
+                l.SetComputeRootUnorderedAccessView(5, dst_vb_buf.GetGPUVirtualAddress());
+                l.Dispatch(5, 1, 1);
+            }
+            list.close();
+            host.execute(&[&list]);
+
+            // SAFETY: execution finished; buffers are mapped and readable.
+            let (out_recs, allocated, gpu_out) = unsafe {
+                let mut out = [[0u32; 4]; 5];
+                std::ptr::copy_nonoverlapping(
+                    dst_args_ptr,
+                    out.as_mut_ptr().cast::<u8>(),
+                    size_of_val(&out),
+                );
+                let allocated = (alloc_ptr as *const u32).read();
+                let gpu_out = std::slice::from_raw_parts(dst_vb_ptr, 4096).to_vec();
+                (out, allocated, gpu_out)
+            };
+
+            // Total allocated vertices: 12 (record 0) + 6 (record 1) = 18.
+            assert_eq!(allocated, 18);
+            assert_eq!(out_recs[0][0], 12);
+            assert_eq!(out_recs[0][1], 1);
+            assert_eq!(out_recs[0][3], 0);
+            assert_eq!(out_recs[1][0], 6);
+            assert_eq!(out_recs[1][1], 3);
+            assert_eq!(out_recs[1][3], 7);
+            assert_eq!(out_recs[2][0], 0);
+            assert_eq!(out_recs[3][0], 0);
+            assert_eq!(out_recs[4], [0, 0, 0, 0]);
+
+            // Compare expanded vertices byte-for-byte with primitive::expand_rects.
+            let mut expected0 = vec![0u8; 12 * STRIDE];
+            primitive::expand_rects(
+                &src_bytes[0..6 * STRIDE],
+                &mut expected0,
+                STRIDE,
+                &raw_elements,
             );
-            let allocated = (alloc_ptr as *const u32).read();
-            let gpu_out = std::slice::from_raw_parts(dst_vb_ptr, 4096).to_vec();
-            (out, allocated, gpu_out)
-        };
+            let start0 = out_recs[0][2] as usize * STRIDE;
+            assert_eq!(&gpu_out[start0..start0 + 12 * STRIDE], &expected0[..]);
 
-        // Total allocated vertices: 12 (record 0) + 6 (record 1) = 18.
-        assert_eq!(allocated, 18);
-        assert_eq!(out_recs[0][0], 12);
-        assert_eq!(out_recs[0][1], 1);
-        assert_eq!(out_recs[0][3], 0);
-        assert_eq!(out_recs[1][0], 6);
-        assert_eq!(out_recs[1][1], 3);
-        assert_eq!(out_recs[1][3], 7);
-        assert_eq!(out_recs[2][0], 0);
-        assert_eq!(out_recs[3][0], 0);
-        assert_eq!(out_recs[4], [0, 0, 0, 0]);
-
-        // Compare expanded vertices byte-for-byte with primitive::expand_rects.
-        let mut expected0 = vec![0u8; 12 * STRIDE];
-        primitive::expand_rects(
-            &src_bytes[0..6 * STRIDE],
-            &mut expected0,
-            STRIDE,
-            &raw_elements,
-        );
-        let start0 = out_recs[0][2] as usize * STRIDE;
-        assert_eq!(&gpu_out[start0..start0 + 12 * STRIDE], &expected0[..]);
-
-        let mut expected1 = vec![0u8; 6 * STRIDE];
-        primitive::expand_rects(
-            &src_bytes[6 * STRIDE..9 * STRIDE],
-            &mut expected1,
-            STRIDE,
-            &raw_elements,
-        );
-        let start1 = out_recs[1][2] as usize * STRIDE;
-        assert_eq!(&gpu_out[start1..start1 + 6 * STRIDE], &expected1[..]);
+            let mut expected1 = vec![0u8; 6 * STRIDE];
+            primitive::expand_rects(
+                &src_bytes[6 * STRIDE..9 * STRIDE],
+                &mut expected1,
+                STRIDE,
+                &raw_elements,
+            );
+            let start1 = out_recs[1][2] as usize * STRIDE;
+            assert_eq!(&gpu_out[start1..start1 + 6 * STRIDE], &expected1[..]);
+        }
     }
 }
