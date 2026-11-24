@@ -138,6 +138,9 @@ pub(crate) fn dispatched() -> u64 {
 /// shortcut: a root view has no size; constant buffers are taken as 64 KiB,
 /// other views as 1 MiB (both cut at their buffer's end).
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+    if address == 0 {
+        return None;
+    }
     let shadow = crate::shadow::find(address, 1)?;
     let len = root_view_len(&shadow, address, srv);
     let gpu = shadow.gpu(address);
@@ -655,12 +658,16 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
-                    let Some(Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
-                    else {
-                        once!(slot, "a shader reads a root view the title did not set");
-                        continue;
+                    let gpu = match self.roots_ref(compute).get(usize::from(slot)) {
+                        Some(Root::View(address)) => root_view(list, *address, srv),
+                        _ => {
+                            once!(slot, "a shader reads a root view the title did not set");
+                            None
+                        }
                     };
-                    let Some(gpu) = root_view(list, *address, srv) else {
+                    // Unset or null: a zeroed buffer, never an undefined root
+                    // descriptor (#583).
+                    let Some(gpu) = gpu.or_else(|| crate::host::host()?.null_root_view()) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -1409,7 +1416,18 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let len = u64::from(stride) * u64::from(max.max(1));
+        // #583: no records run nothing; the length never wraps.
+        if max == 0 {
+            return true;
+        }
+        let Some(len) = u64::from(stride).checked_mul(u64::from(max)) else {
+            why("arguments overflow");
+            return false;
+        };
+        if len == 0 {
+            why("zero stride");
+            return false;
+        }
         let Some(args) = crate::shadow::find(arguments, len) else {
             why("arguments outside title buffers");
             return false;
