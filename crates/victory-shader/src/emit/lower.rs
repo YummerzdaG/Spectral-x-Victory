@@ -50,6 +50,12 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+    /// Linked mesh and pixel programs: the columns each mesh output or
+    /// pixel input declares in the signature (0: left out; those come last).
+    /// All of them stay while the program is lowered (16-bit halves are
+    /// placed from every element of a row); exports past them are dropped,
+    /// reads past them stop the program.
+    pub linked_cols: Option<Vec<u8>>,
 }
 
 enum Stop {
@@ -896,6 +902,21 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        if let Some(cols) = &self.x.linked_cols {
+            let elements = if self.s.pixel {
+                &mut self.s.inputs
+            } else {
+                &mut self.s.outputs
+            };
+            for (e, &n) in elements.iter_mut().zip(cols) {
+                if u32::from(e.usage) >> n != 0 {
+                    return Err(unsupported(0, "a linked input or output past its columns"));
+                }
+                e.cols = n;
+            }
+            let kept = cols.iter().take_while(|&&n| n != 0).count();
+            elements.truncate(kept);
+        }
         Ok(Lowered {
             cmp_samplers,
             root_cbvs,
@@ -1933,7 +1954,13 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when they do not
         // fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+        let mut outputs = self.s.outputs.clone();
+        if let Some(cols) = &self.x.linked_cols {
+            for (e, &n) in outputs.iter_mut().zip(cols) {
+                e.cols = n;
+            }
+        }
+        let (outputs, prims) = (&outputs, &self.s.prims);
         let fits = |m: super::shader::Mesh| {
             mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
         };
@@ -6493,6 +6520,14 @@ impl<'a> Lower<'a> {
             (true, true) => ("storePrimitiveOutput", 172),
         };
         for (id, col, value, half) in stores {
+            // Linked to a pixel program that reads no more of the element.
+            if mesh
+                && !primitive
+                && let Some(cols) = &self.x.linked_cols
+                && col >= cols[id]
+            {
+                continue;
+            }
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.
@@ -6834,6 +6869,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            linked_cols: None,
         })
         .map(|_| ())
     }
@@ -6928,6 +6964,7 @@ mod tests {
             outputs: vec![],
             prims: vec![],
             mesh_stride: 0,
+            linked_cols: None,
         }).unwrap();
 
         let container =
