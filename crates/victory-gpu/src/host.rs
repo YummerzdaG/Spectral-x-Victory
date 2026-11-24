@@ -1051,7 +1051,9 @@ impl Host {
         let value = *submitted;
         // SAFETY: closed lists; the fence is ours.
         let sent = unsafe {
-            if crate::switches::ONE_WAIT.on() {
+            if commands.is_empty() {
+                // Leases only: nothing for the card but the signal.
+            } else if crate::switches::ONE_WAIT.on() {
                 self.queue.ExecuteCommandLists(&commands);
             } else {
                 // Each list on its own call, as `execute` sends them.
