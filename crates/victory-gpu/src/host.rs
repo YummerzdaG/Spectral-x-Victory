@@ -5351,6 +5351,14 @@ impl HostList {
         self.deferred().arg_writes
     }
 
+    /// Shaders of the list write title memory in place (no host copy, so
+    /// nothing to defer): counted all the same, since the bytes may be
+    /// indirect arguments a later draw reads (a run of hoisted clamps ends
+    /// there, `crate::list::hoist`).
+    pub(crate) fn note_shader_write(&self) {
+        self.deferred().arg_writes += 1;
+    }
+
     /// Room for `bytes` of clamped indirect arguments in this list's buffers
     /// of hoisted clamps (`crate::indirect::bound_before`), writable by
     /// shaders from here on in the list: the buffer and the offset (16-byte
