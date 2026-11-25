@@ -456,7 +456,7 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
 
 /// `VICTORY_UPLOAD_POOL=1` (off by default): the upload buffers textures'
 /// staging is made in are kept when a staging goes and used again by the
-/// next of their size class, up to [`POOL_MOST`] bytes. Without it every
+/// next of their size class, up to [`pool_most`] bytes. Without it every
 /// texture upload makes a committed buffer of its own, maps it, and lets it
 /// go when the lists that copied from it are reset: 54,000 of them in the
 /// first 95 s of a run, 200 to 560 ms a frame of "lists reset" while the
@@ -467,9 +467,18 @@ pub(crate) fn upload_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_some_and(|v| v == "1"))
 }
 
-/// The smallest class of pooled upload buffers, and the most bytes kept.
+/// The smallest class of pooled upload buffers.
 const POOL_LEAST: u64 = 64 << 10;
-const POOL_MOST: u64 = 1 << 30;
+
+/// The most bytes the pool keeps (`VICTORY_UPLOAD_POOL_MB`, 1024): a buffer
+/// given back beyond that is let go as without the pool. The pool stands
+/// at this after a streaming stretch (1,023 MB in run d1).
+fn pool_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
 
 /// Upload buffers given back, by size class (a power of two), each with
 /// its mapping's address; and their bytes.
@@ -500,7 +509,7 @@ pub(crate) fn give_upload_buffer(buffer: ID3D12Resource, data: *mut u8, class: u
         return;
     }
     let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.bytes + class > POOL_MOST {
+    if pool.bytes + class > pool_most() {
         return;
     }
     pool.bytes += class;

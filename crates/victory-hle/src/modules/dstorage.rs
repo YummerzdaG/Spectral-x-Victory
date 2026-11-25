@@ -618,6 +618,7 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request);
+        kept_after();
         walls_request(&job.request, &result, started);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
@@ -654,6 +655,8 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                kept_mb = KEPT_NOW.load(Ordering::Relaxed) >> 20,
+                kept_over = KEPT_OVER.swap(0, Ordering::Relaxed),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -967,7 +970,59 @@ fn keep_buffers() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_KEEP").is_some_and(|v| v == "1"))
 }
 
+/// The most a worker keeps of each of its three buffers from one request
+/// to the next (`VICTORY_DSTORAGE_KEEP_MB`, 8): a larger one is freed when
+/// its request is done, as without [`keep_buffers`]. The 32 workers so
+/// keep 768 MiB at the very most, whatever the title asks for; without
+/// this each kept its largest ever. The 5 s line says what they hold
+/// (`kept_mb`) and how many requests had a buffer above this (`kept_over`).
+fn keep_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8) << 20
+    })
+}
+
+/// Bytes the workers' kept buffers hold now; and requests since the last
+/// 5 s line that had a buffer above [`keep_most`].
+static KEPT_NOW: AtomicU64 = AtomicU64::new(0);
+static KEPT_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// After a worker's request: frees its kept buffers that grew past
+/// [`keep_most`] and counts what it holds.
+fn kept_after() {
+    if !keep_buffers() {
+        return;
+    }
+    let (mut now, mut over) = (0, false);
+    let mut one = |buffer: &mut Vec<u8>| {
+        if buffer.capacity() > keep_most() {
+            *buffer = Vec::new();
+            over = true;
+        }
+        now += buffer.capacity();
+    };
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        one(&mut kept.0);
+        one(&mut kept.1);
+    });
+    KEPT_OUT.with(|out| one(&mut out.borrow_mut()));
+    if over {
+        KEPT_OVER.fetch_add(1, Ordering::Relaxed);
+    }
+    let was = KEPT_HELD.replace(now);
+    if now >= was {
+        KEPT_NOW.fetch_add((now - was) as u64, Ordering::Relaxed);
+    } else {
+        KEPT_NOW.fetch_sub((was - now) as u64, Ordering::Relaxed);
+    }
+}
+
 thread_local! {
+    /// What this worker's kept buffers held after its last request
+    /// ([`kept_after`]).
+    static KEPT_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// A worker's kept buffers: the source read from the file, and what
     /// zlib inflates before BCPack ([`keep_buffers`]).
     static KEPT: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
