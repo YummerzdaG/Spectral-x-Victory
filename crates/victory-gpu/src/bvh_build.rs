@@ -147,7 +147,13 @@ fn built(c: C) {
             .zip(&COUNTS)
             .map(|(name, c)| format!("{name} {}", c.load(Ordering::Relaxed)))
             .collect();
-        tracing::info!(target: "bvh", "BVH builder: {}", all.join(", "));
+        tracing::info!(
+            target: "bvh",
+            "BVH builder: {}, waited_us {}, threads {}",
+            all.join(", "),
+            WAIT_US.load(Ordering::Relaxed),
+            threads()
+        );
     }
 }
 
@@ -479,6 +485,132 @@ fn instances(n: u32, layout: u32, at: u64) -> Option<Vec<(Instance, Option<BlasI
     Some(out)
 }
 
+/// Worker threads for bottom levels (`VICTORY_BVH_THREADS`, default half the
+/// logical processors, 2 to 8); 1 builds them on the submitting thread, one
+/// after another, as before.
+fn threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_BVH_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8))
+            .clamp(1, 32)
+    })
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// The workers' queue, started on first use.
+fn pool() -> &'static std::sync::mpsc::Sender<Work> {
+    static POOL: std::sync::OnceLock<std::sync::mpsc::Sender<Work>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Work>();
+        let receive = Arc::new(Mutex::new(receive));
+        for i in 0..threads() {
+            let receive = receive.clone();
+            let _ = std::thread::Builder::new().name(format!("bvh builder {i}")).spawn(move || {
+                loop {
+                    let work = match receive.lock().unwrap_or_else(|e| e.into_inner()).recv() {
+                        Ok(w) => w,
+                        Err(_) => return,
+                    };
+                    work();
+                }
+            });
+        }
+        send
+    })
+}
+
+/// One bottom level of a list: what makes it and where its result goes.
+struct Job {
+    make: Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>,
+    dest: u64,
+    /// None: not done; Some(out): done.
+    done: Mutex<Option<Option<Vec<u8>>>>,
+    ready: std::sync::Condvar,
+}
+
+/// The bottom levels a list records since its reset: all are started when
+/// the list's first one would be built, so they build side by side.
+#[derive(Default)]
+struct Group(Mutex<Vec<Arc<Job>>>);
+
+/// Per list (by address): its group of the current recording.
+static GROUPS: Mutex<Option<std::collections::HashMap<usize, Arc<Group>>>> = Mutex::new(None);
+
+/// What a submitting thread waited for the workers, in microseconds.
+static WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+fn run_job(job: &Job, kind: C) {
+    let started = std::time::Instant::now();
+    let dest = job.dest;
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.make)())).unwrap_or_else(|_| {
+        failed(C::Failed, || format!("the builder panicked on the structure at {dest:#x}"));
+        None
+    });
+    let us = started.elapsed().as_micros() as u64;
+    add(C::Micros, us);
+    add(kind, us);
+    COUNTS[C::LongestUs as usize].fetch_max(us, Ordering::Relaxed);
+    *job.done.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+    job.ready.notify_all();
+}
+
+/// As [`at_submission`], with the build on a worker: the list's first such
+/// step starts every bottom level the list recorded; each is still written
+/// at its own place among the list's steps (after waiting for it). Inputs
+/// are read when the group starts, not at each structure's own step.
+fn on_workers(
+    list: &HostList,
+    kind: C,
+    dest: u64,
+    len: usize,
+    make: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
+) {
+    const GROUP: usize = usize::MAX - 0x6f;
+    let job = Arc::new(Job {
+        make: Arc::new(make),
+        dest,
+        done: Mutex::new(None),
+        ready: std::sync::Condvar::new(),
+    });
+    let key = std::ptr::from_ref(list) as usize;
+    let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
+    let groups = groups.get_or_insert_with(Default::default);
+    if list.first_use(GROUP) || !groups.contains_key(&key) {
+        let group = Arc::new(Group::default());
+        groups.insert(key, group.clone());
+        list.defer_host(move || {
+            let jobs = group.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for job in jobs {
+                *job.done.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let started = job.clone();
+                if pool().send(Box::new(move || run_job(&started, kind))).is_err() {
+                    run_job(&job, kind);
+                }
+            }
+        });
+    }
+    groups[&key].0.lock().unwrap_or_else(|e| e.into_inner()).push(job.clone());
+    list.defer(move || {
+        let started = std::time::Instant::now();
+        let mut done = job.done.lock().unwrap_or_else(|e| e.into_inner());
+        while done.is_none() {
+            done = job.ready.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+        let out = done.as_mut().and_then(Option::take);
+        drop(done);
+        WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some(out) = out
+            && out.len() <= len
+        {
+            store(dest, &out);
+        }
+    });
+}
+
 /// At submission: `make` computes the structure (off any lock), then it is
 /// written over `[dest, dest + len)` in order with the list's other steps.
 fn at_submission(
@@ -626,7 +758,8 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
         if flags & 0x4 != 0 {
             add(C::Updates, 1);
         }
-        at_submission(hl, C::BottomUs, dest, size, move || {
+        let place = if threads() > 1 { on_workers } else { at_submission };
+        place(hl, C::BottomUs, dest, size, move || {
             match triangles(&geoms) {
                 Ok(tris) => {
                     add(C::Triangles, tris.len() as u64);
