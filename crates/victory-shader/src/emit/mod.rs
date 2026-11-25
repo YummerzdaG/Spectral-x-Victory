@@ -568,6 +568,31 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let (shader, wave_size, mixed_rows) = emit_program_with(c, native, p, st, io, res, false)?;
+    // Elements the console packs into one register with the default modes
+    // differing (a float beside an integer, say): DXIL wants one mode per
+    // row. The container's own declarations (`PSV0`) say which; a retry, so
+    // programs whose rows agree keep their form.
+    if mixed_rows
+        && let Ok((declared, wave_size, false)) = emit_program_with(c, native, p, st, io, res, true)
+    {
+        return Ok((declared, wave_size));
+    }
+    Ok((shader, wave_size))
+}
+
+/// [`emit_program`]; `declared` starts each interpolated element with the
+/// mode the container's `PSV0` part declares for it ([`psv_interp`]) where
+/// it has one. Also returns whether a row holds two modes.
+fn emit_program_with(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    declared: bool,
+) -> Result<(HostShader, Option<u32>, bool), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -579,6 +604,11 @@ fn emit_program(
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
+    let psv_modes = if declared {
+        c.part(FourCC::PSV0).and_then(|p| psv_interp(p.data, pixel))
+    } else {
+        None
+    };
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
     for e in interpolated {
         e.interp = match (e.kind, e.comp) {
@@ -592,6 +622,13 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         };
+        if let Some(modes) = &psv_modes
+            && let Some(&(_, _, _, m)) = modes
+                .iter()
+                .find(|&&(row, col, kind, m)| row == e.row && col == e.col && kind == e.kind && m != 0)
+        {
+            e.interp = m;
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -637,6 +674,7 @@ fn emit_program(
         mesh_stride,
     })?;
     let wave_size = l.wave_size;
+    let mixed_rows = l.mixed_rows;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -659,7 +697,54 @@ fn emit_program(
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, mixed_rows))
+}
+
+/// One declared signature element: packing row (if allocated), start
+/// column, semantic kind, interpolation mode.
+type DeclaredMode = (Option<u32>, u8, u8, u8);
+
+/// Interpolation modes of the input (for pixel) or output (for vertex and
+/// mesh) signature elements a container's `PSV0` part declares. From
+/// Marvisak/VIctory fork work by Dom (8ae232f1).
+fn psv_interp(part: &[u8], pixel: bool) -> Option<Vec<DeclaredMode>> {
+    use crate::dxbc::u32_at;
+    let info_sz = u32_at(part, 0).ok()? as usize;
+    if info_sz < 32 {
+        return None;
+    }
+    let info = part.get(4..4 + info_sz)?;
+    let (n_in, n_out, n_prim) = (info[28] as usize, info[29] as usize, info[30] as usize);
+    let mut pos = 4 + info_sz;
+    let n_bind = u32_at(part, pos).ok()? as usize;
+    pos += 4;
+    if n_bind > 0 {
+        let bsz = u32_at(part, pos).ok()? as usize;
+        pos = pos.checked_add(4)?.checked_add(n_bind.checked_mul(bsz)?)?;
+    }
+    let str_sz = u32_at(part, pos).ok()? as usize;
+    pos = pos.checked_add(4)?.checked_add(str_sz)?;
+    let idx_cnt = u32_at(part, pos).ok()? as usize;
+    pos = pos.checked_add(4)?.checked_add(idx_cnt.checked_mul(4)?)?;
+    if n_in + n_out + n_prim == 0 {
+        return Some(Vec::new());
+    }
+    let esz = u32_at(part, pos).ok()? as usize;
+    pos += 4;
+    if esz < 14 {
+        return None;
+    }
+    let (start_i, count) = if pixel { (0, n_in) } else { (n_in, n_out) };
+    let mut out = Vec::with_capacity(count);
+    for i in start_i..start_i + count {
+        let off = pos.checked_add(i.checked_mul(esz)?)?;
+        let e = part.get(off..off + esz)?;
+        let alloc = e[10] & 0x40 != 0;
+        let row = alloc.then_some(u32::from(e[9]));
+        let col = if alloc { (e[10] >> 4) & 3 } else { 0 };
+        out.push((row, col, e[11], e[13]));
+    }
+    Some(out)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1542,6 +1627,93 @@ mod barycentric_tests {
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
         emit(&c, &native, &p, &st, &io, &res)
+    }
+
+    /// Translates the program of [`barycentrics_read_as_values_are_sv_barycentrics`]
+    /// with a float2 TEXCOORD0 and a uint2 TEXCOORD1 packed into row 0 (the
+    /// console packs them into one register), and with `declared` the
+    /// container's `PSV0` declaring both with that interpolation mode.
+    /// Returns the translation and the modes its own `PSV0` declares for them.
+    fn packed_row(declared: Option<u8>) -> (HostShader, Vec<u8>) {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0b1111,
+                    attr: 0,
+                    flat: false,
+                    fp16: false,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: PERSP_CENTER,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut float2 = element("TEXCOORD", 0, 0);
+        float2.cols = 2;
+        let mut uint2 = element("TEXCOORD", 0, 0);
+        (uint2.index, uint2.comp, uint2.col, uint2.cols) = (1, 5, 2, 2);
+        let mut target = element("SV_Target", 16, 0);
+        target.usage = 15;
+        let isg1 = container::signature(&[float2.clone(), uint2.clone()], true);
+        let osg1 = container::signature(&[target.clone()], false);
+        let psv0 = declared.map(|mode| {
+            (float2.interp, uint2.interp) = (mode, mode);
+            container::psv(&container::Psv {
+                stage: 0,
+                flag: false,
+                inputs: &[float2.clone(), uint2.clone()],
+                outputs: &[target],
+                prims: &[],
+                mesh: None,
+                geometry: None,
+                bindings: &[],
+                threads: [0; 3],
+                wave_size: None,
+            })
+        });
+        let mut parts = vec![(FourCC::ISG1, &isg1[..]), (FourCC::OSG1, &osg1[..])];
+        if let Some(psv0) = &psv0 {
+            parts.push((FourCC::PSV0, &psv0[..]));
+        }
+        let bytes = crate::dxbc::build(&parts);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let shader = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        let out = Container::parse(&shader.dxil).unwrap();
+        let modes = psv_interp(out.part(FourCC::PSV0).unwrap().data, true)
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.0 == Some(0))
+            .map(|m| m.3)
+            .collect();
+        (shader, modes)
+    }
+
+    /// A float and an integer element the console packs into one row: the
+    /// default modes (linear, constant) differ, which DXIL does not allow in
+    /// one row; the modes the container declares are taken then.
+    #[test]
+    fn a_row_of_two_default_modes_takes_the_declared_ones() {
+        // Without declarations the row keeps the defaults (as before).
+        assert_eq!(packed_row(None).1, [2, 1]);
+        let (shader, modes) = packed_row(Some(1));
+        assert_eq!(modes, [1, 1]);
+        validate(&shader);
     }
 
     /// The translation's `SFI0` features and `ISG1` rows.
