@@ -306,6 +306,116 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Memory caps on this process, if asked (mem-budget 11-25: a test of how
+/// the port runs on a machine with less memory, without any change to
+/// Windows' settings):
+/// - `VICTORY_JOB_WORKING_SET_MB`: the most of the process's memory that
+///   may be in physical memory at once, a hard working-set limit on our
+///   own process (`SetProcessWorkingSetSizeEx` with the hard maximum; our
+///   token's "increase a process working set" privilege, which every user
+///   has, is switched on for it). The system takes pages back past it, as
+///   on a PC that has no more. (A job object's working-set limit asks for a
+///   privilege users do not hold: error 1314.)
+/// - `VICTORY_JOB_MEMORY_MB`: the most private memory the process may
+///   commit, through a job object of its own (allocations past it fail, as
+///   when a PC's page file is full).
+///
+/// Unset, nothing is done.
+pub fn limit_memory() {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_INC_WORKING_SET_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Memory::{
+        QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE, SetProcessWorkingSetSizeEx,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mb = |name: &str| {
+        std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| v > 0)
+    };
+    let (ws, commit) = (mb("VICTORY_JOB_WORKING_SET_MB"), mb("VICTORY_JOB_MEMORY_MB"));
+    let report = |what: &str, result: Result<(), &str>| {
+        let error = std::io::Error::last_os_error();
+        match result {
+            Ok(()) => {
+                println!("memory caps    {what}: set");
+                tracing::info!("memory cap set: {what}");
+            }
+            Err(call) => {
+                println!("memory caps    {what}: NOT set, {call} failed: {error}");
+                tracing::warn!(call, %error, "memory cap NOT set: {what}");
+            }
+        }
+    };
+    if let Some(ws) = ws {
+        // SAFETY: our own process and token; plain structures.
+        let result = unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            let mut luid = LUID { LowPart: 0, HighPart: 0 };
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
+                Err("OpenProcessToken")
+            } else if LookupPrivilegeValueW(std::ptr::null(), SE_INC_WORKING_SET_NAME, &mut luid) == 0 {
+                CloseHandle(token);
+                Err("LookupPrivilegeValueW")
+            } else {
+                let privileges = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }],
+                };
+                let adjusted =
+                    AdjustTokenPrivileges(token, 0, &privileges, 0, std::ptr::null_mut(), std::ptr::null_mut());
+                CloseHandle(token);
+                if adjusted == 0 {
+                    Err("AdjustTokenPrivileges")
+                } else if SetProcessWorkingSetSizeEx(
+                    GetCurrentProcess(),
+                    64 << 20,
+                    (ws << 20) as usize,
+                    QUOTA_LIMITS_HARDWS_MAX_ENABLE | QUOTA_LIMITS_HARDWS_MIN_DISABLE,
+                ) == 0
+                {
+                    Err("SetProcessWorkingSetSizeEx")
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        report(&format!("hard working-set limit {ws} MB"), result);
+    }
+    if let Some(commit) = commit {
+        // SAFETY: plain data, filled in below.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+        info.ProcessMemoryLimit = (commit << 20) as usize;
+        // SAFETY: a new unnamed job; a sized structure; our own process. The
+        // job's handle stays open for the process's life.
+        let result = unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                Err("CreateJobObjectW")
+            } else if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                Err("SetInformationJobObject")
+            } else if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+                Err("AssignProcessToJobObject")
+            } else {
+                Ok(())
+            }
+        };
+        report(&format!("job object, private memory at most {commit} MB"), result);
+    }
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
