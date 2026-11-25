@@ -1551,6 +1551,16 @@ impl<'a> Lower<'a> {
             }
         };
         if self.console_cf && self.split {
+            // A float sum of both halves: the console reads each half's sum
+            // (`v_readlane` 32 and 0) and adds the two, as here.
+            if op == Op::AddF && prefix.is_none() {
+                let ri = self.as_int(r);
+                let (lo, hi) = self.exchange(c, ri);
+                let (lo, hi) = (self.as_float(lo), self.as_float(hi));
+                let c = self.cur;
+                let sum = self.s.m.bin(c, Bin::Add, lo, hi);
+                return Ok(self.as_int(sum));
+            }
             if float {
                 return Err("a floating-point whole-wave operation across 32-lane halves");
             }
