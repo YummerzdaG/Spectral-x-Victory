@@ -422,6 +422,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// What became of the askings that found their pipeline not made, since the
+/// last call, and the title's pipelines created so far (`make::take_outcomes`).
+#[cfg(windows)]
+pub(crate) fn take_outcomes() -> ([[u64; 4]; 2], [u64; 2]) {
+    make::take_outcomes()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
