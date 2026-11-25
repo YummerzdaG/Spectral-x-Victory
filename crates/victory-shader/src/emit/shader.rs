@@ -26,6 +26,22 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Where a [`SLOT_STRIDES`] dword keeps the bytes (0, 4, 8 or 12) the
+/// host's raw view of a structured buffer view starts before the view's
+/// first byte; the stride is in the bits below. A raw view starts on 16
+/// bytes, a console view on any dword (element 1 of a 12-, 24- or 456-byte
+/// stride is not on 16): the host makes such a view raw from the 16 bytes
+/// below, in its buffer's own copy, and translated programs add these
+/// bytes to every byte they address through it. From astrosteveo's review
+/// of upstream Marvisak/VIctory#1762: a copy of the view's own bytes
+/// instead missed writes made through the buffer's view in the same list,
+/// and the reverse.
+pub const SKIP_SHIFT: u32 = 24;
+/// The root SRV `t<SLOT_SKIPS>` in [`ROOT_CBV_SPACE`]: the [`SLOT_STRIDES`]
+/// table again, read for [`SKIP_SHIFT`]'s bytes by programs that read
+/// structured buffers (through tables too). Unlike [`SLOT_STRIDES`] it does
+/// not ask the host to make the heap's buffer views ready.
+pub const SLOT_SKIPS: u8 = 252;
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -163,6 +179,10 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// The heap index (as asked for) of each handle of a raw buffer view,
+    /// shader resource or unordered access: its [`SLOT_SKIPS`] entry gives
+    /// the bytes the host's view starts early.
+    pub buffer_index: std::collections::HashMap<V, V>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -219,6 +239,7 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            buffer_index: std::collections::HashMap::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -408,6 +429,7 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let asked = index;
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -446,7 +468,11 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        let h = self.annotate(block, h, props.0, props.1);
+        if !sampler && props.0 & 0xFF == 11 {
+            self.buffer_index.insert(h, asked);
+        }
+        h
     }
 
     /// The finished container.

@@ -210,6 +210,8 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// [`Lower::view_skip`] of a handle, by block and handle.
+    skips: HashMap<(usize, V), V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1511,6 +1513,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             strides: HashMap::new(),
+            skips: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -5518,6 +5521,8 @@ impl<'a> Lower<'a> {
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
+            // A structured view may start early (`view_skip`).
+            let addr = self.skipped(h, addr);
             let mut raw = Vec::new();
             for k in 0..count {
                 let b = self.cur;
@@ -5557,6 +5562,11 @@ impl<'a> Lower<'a> {
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
             let h = self.handle(site, src, false, (11, 0))?;
+            // A structured view (a stride in its entry) may start early.
+            let addr = match kind {
+                Some(u) if u.stride >= 4 && u.stride.is_multiple_of(4) => self.skipped(h, addr),
+                _ => addr,
+            };
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
@@ -5849,8 +5859,14 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = field(self, 0);
+                let mut n = field(self, 0);
                 let stride = used.map_or(0, |u| u.stride);
+                // A structured view's raw view may start early: those bytes are not its.
+                if props.0 & 0xFF == 11 && (used.is_none() || stride >= 4 && stride.is_multiple_of(4))
+                    && let Some(skip) = self.view_skip(h)
+                {
+                    n = self.s.m.bin(c, Bin::Sub, n, skip);
+                }
                 let n = if props.0 & 0xFF == 11 && stride > 1 {
                     let k = self.s.m.i32(stride);
                     self.s.m.bin(c, Bin::UDiv, n, k)
@@ -6479,8 +6495,51 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
+        // The bits below the skip (`SKIP_SHIFT`).
+        let low = self.s.m.i32((1 << super::shader::SKIP_SHIFT) - 1);
+        let v = self.s.m.bin(c, Bin::And, v, low);
         self.strides.insert(key, v);
         Ok(Some(v))
+    }
+
+    /// The bytes the host's raw view at heap handle `h` starts before the
+    /// title's view: the top bits of its slot's stride-table entry
+    /// ([`super::shader::SKIP_SHIFT`], read through root SRV
+    /// [`super::shader::SLOT_SKIPS`]); non-zero only for a structured view
+    /// off 16 bytes of its buffer's copy. `None` for handles that are no
+    /// heap view. Callers ask only for accesses that may read a structured
+    /// view: constant and raw views start at their first byte.
+    fn view_skip(&mut self, h: V) -> Option<V> {
+        let &index = self.s.buffer_index.get(&h)?;
+        let c = self.cur;
+        if let Some(&skip) = self.skips.get(&(c, h)) {
+            return Some(skip);
+        }
+        // Inside the table whatever the index: a root view has no bounds.
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let i32t = self.s.t.i32;
+        let slot = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(slot, Tag::Clamp);
+        let two = self.s.m.i32(2);
+        let byte = self.s.m.bin(c, Bin::Shl, slot, two);
+        let table = self.s.root_srv_handle(super::shader::SLOT_SKIPS);
+        let iu = self.s.m.undef(i32t);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[table, byte, iu, mask, align]);
+        let f = self.s.m.extract(c, r, 0);
+        let word = self.as_int(f);
+        let shift = self.s.m.i32(super::shader::SKIP_SHIFT);
+        let skip = self.s.m.bin(c, Bin::LShr, word, shift);
+        self.skips.insert((c, h), skip);
+        Some(skip)
+    }
+
+    /// `off` plus [`Lower::view_skip`] of `h`.
+    fn skipped(&mut self, h: V, off: V) -> V {
+        match self.view_skip(h) {
+            Some(skip) => self.s.m.bin(self.cur, Bin::Add, off, skip),
+            None => off,
+        }
     }
 
     /// The heap index of a descriptor that may differ between lanes,
@@ -10331,6 +10390,13 @@ impl<'a> Lower<'a> {
             off = self.s.m.bin(c, Bin::Add, at, off);
             index = None;
         }
+        // A structured view (by its used-resource entry's stride, or one the
+        // program picks from the heap) may start a few bytes before the
+        // host's raw view of it: those bytes are added (`view_skip`).
+        let structured = used.is_none_or(|u| {
+            u.kind != ResourceType::Cbv && u.stride >= 4 && u.stride.is_multiple_of(4)
+        });
+        let skip_raw = index.is_none() && !typed && structured;
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
@@ -10373,6 +10439,7 @@ impl<'a> Lower<'a> {
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
+            let byte = if skip_raw { self.skipped(h, byte) } else { byte };
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -10464,7 +10531,11 @@ impl<'a> Lower<'a> {
                     let h = self.handle(site, src, false, (12 | u, stride))?;
                     (h, [index, off, iu])
                 }
-                None => (self.handle(site, src, false, (11 | u, 0))?, [off, iu, iu]),
+                None => {
+                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = if skip_raw { self.skipped(h, off) } else { off };
+                    (h, [off, iu, iu])
+                }
             };
             let Operand::Vector { reg, .. } = *d else {
                 return Err("buffer atomic data");
@@ -10554,7 +10625,9 @@ impl<'a> Lower<'a> {
                         args.extend([index, off]);
                     }
                     None => {
-                        args.push(self.handle(site, src, false, (11 | u, 0))?);
+                        let h = self.handle(site, src, false, (11 | u, 0))?;
+                        let off = if skip_raw { self.skipped(h, off) } else { off };
+                        args.push(h);
                         args.extend([off, iu]);
                     }
                 }
@@ -10636,6 +10709,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let off = if skip_raw { self.skipped(h, off) } else { off };
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",

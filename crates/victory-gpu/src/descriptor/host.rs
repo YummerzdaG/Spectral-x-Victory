@@ -1370,11 +1370,28 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
-        let kept = make(view, self.cpu(index));
+        let (kept, skip) = make_skipped(view, self.cpu(index));
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
         self.keep(index, kept.flatten());
+        self.note_skip(index, view, skip);
+    }
+
+    /// Enters the bytes host slot `index`'s raw view of `view` starts
+    /// before the title's view ([`raw_window`]) in the slot's dword of the
+    /// stride table, above its stride (`victory_shader::emit::SKIP_SHIFT`):
+    /// translated shaders add them to the bytes they address through it.
+    fn note_skip(&self, index: u32, view: &View, skip: u32) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+            && let Some(stride) = view_stride(view)
+        {
+            let word = stride | skip << victory_shader::emit::SKIP_SHIFT;
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had).
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -1596,15 +1613,18 @@ impl HostHeap {
                 return Some(view);
             }
             made[index as usize] = if later { 0 } else { key };
-            let kept = if later {
-                None
+            let (kept, skip) = if later {
+                (None, 0)
             } else {
-                make(&view, self.cpu(index))
+                make_skipped(&view, self.cpu(index))
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
+            if skip > 0 {
+                self.note_skip(index, &view, skip);
+            }
         }
         Some(view)
     }
@@ -1799,16 +1819,26 @@ type Kept = Option<ID3D12Resource>;
 /// by index), and a raw read through a structured view gives zeros on
 /// NVIDIA (reported upstream with PR #193; structured reads through raw
 /// views were right there). So the host's view is raw whenever it can be:
-/// the bytes must start on 16 (the host's raw view alignment) and be whole
-/// dwords. A view that cannot stays structured.
-fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32)> {
+/// the bytes must start on a dword and be whole dwords. A view that cannot
+/// stays structured. Returns the raw view's first dword and dwords, and the
+/// bytes it starts early: a raw view starts on 16 bytes (the host's raw
+/// view alignment), the console's on any dword (element 1 of the culling's
+/// 456-byte constants, of 12- and 24-byte strides), so the view starts on
+/// the 16 bytes below in the same copy and translated shaders add the
+/// bytes skipped, which the stride table keeps for the slot
+/// (`victory_shader::emit::SKIP_SHIFT`). From astrosteveo's review of
+/// upstream Marvisak/VIctory#1762: a copy of the view's own bytes (the
+/// first fix) did not see writes made through the buffer's view earlier
+/// in the same list, nor that view its writes.
+fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32, u32)> {
     if stride == 0 {
         return None;
     }
     let start = first.checked_mul(u64::from(stride))?.checked_add(offset)?;
     let bytes = u64::from(count) * u64::from(stride);
-    (start % 16 == 0 && bytes % 4 == 0)
-        .then(|| u32::try_from(bytes / 4).ok().map(|dwords| (start / 4, dwords)))
+    let skip = start % 16;
+    (start % 4 == 0 && bytes % 4 == 0)
+        .then(|| u32::try_from((skip + bytes) / 4).ok().map(|dwords| ((start - skip) / 4, dwords, skip as u32)))
         .flatten()
 }
 
@@ -1893,13 +1923,10 @@ fn left_null(why: &'static str, unordered: bool, address: u64, len: u64, element
 }
 
 /// Counts and logs (the first, then every 4096th) structured views the host
-/// leaves structured: their bytes do not start on 16 bytes of their copy or
+/// leaves structured: their bytes do not start on a dword of their copy or
 /// are not whole dwords. Translated shaders read them through raw handles,
 /// which reads the wrong bytes on NVIDIA (marquezinii and rminzao, reviews
 /// of upstream Marvisak/VIctory#1762).
-/// shortcut: such a view needs a copy of its own bytes starting on 16
-/// (upstream's `shadow::for_view` with the raw alignment, as the v2 of
-/// #1762 does); this tree has no per-view copies yet.
 fn left_structured(format: DXGI_FORMAT, stride: u32, offset: u64) {
     static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if format == DXGI_FORMAT_UNKNOWN && stride > 0 {
@@ -1924,7 +1951,7 @@ fn buffer_srv(
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
         .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
         .flatten();
-    if let Some((first, count)) = window {
+    if let Some((first, count, _)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
         desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
             FirstElement: first,
@@ -1975,7 +2002,24 @@ fn buffer_srv(
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
+    SKIP.with(|s| s.set(window.map_or(0, |w| w.2)));
     Some(Some(shadow.buffer.clone()))
+}
+
+thread_local! {
+    /// The bytes the raw buffer view [`make`] last made on this thread
+    /// starts before the title's view ([`raw_window`]).
+    static SKIP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// [`make`], and the bytes the host's view starts before the title's
+/// ([`raw_window`]; 0 for any other view), for the stride table.
+fn make_skipped(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> (Option<Kept>, u32) {
+    SKIP.with(|s| s.set(0));
+    let kept = make(view, at);
+    let skip = SKIP.with(std::cell::Cell::take);
+    let skip = if kept.is_some() { skip } else { 0 };
+    (kept, skip)
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -2010,7 +2054,7 @@ fn buffer_uav(
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
         .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
         .flatten();
-    if let Some((first, count)) = window {
+    if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;
         buffer.StructureByteStride = 0;
@@ -2056,6 +2100,7 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    SKIP.with(|s| s.set(window.map_or(0, |w| w.2)));
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -2727,14 +2772,18 @@ mod tests {
     fn a_structured_view_made_raw_passes_the_host_check() {
         // 100 elements of 20 bytes from element 8, in a copy that starts 32
         // bytes before the view's memory: bytes 192..2192.
-        let (first, count) = raw_window(32, 8, 100, 20).unwrap();
-        assert_eq!((first, count), (48, 500));
+        let (first, count, skip) = raw_window(32, 8, 100, 20).unwrap();
+        assert_eq!((first, count, skip), (48, 500, 0));
         assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 4096));
         // the format a raw view must name; the structured one's is refused
         assert!(!buffer_view_ok(DXGI_FORMAT_UNKNOWN, first, count, 0, true, 4096));
         // past the buffer, not on 16 bytes, no elements
         assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 2000));
-        assert!(raw_window(4, 0, 100, 20).is_none());
+        // Off 16 bytes: from the 16 below, 4 bytes early (astrosteveo's
+        // review of #1762); off a dword: left structured.
+        assert_eq!(raw_window(4, 0, 100, 20), Some((0, 501, 4)));
+        assert_eq!(raw_window(0, 1, 4, 12), Some((0, 15, 12)));
+        assert!(raw_window(6, 0, 100, 20).is_none());
         assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096));
         // a structured view the host takes as it is
         assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));

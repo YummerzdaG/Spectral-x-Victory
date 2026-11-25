@@ -17,6 +17,20 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
+/// Root signatures with the skips' table (`super::SLOT_SKIPS`), by their
+/// pointer, and its root parameter.
+static SKIP_TABLES: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// The root parameter of `root`'s skips' table, if `binds` (the parameters
+/// a test binds) leaves it out: such a test gets a table of zeros, as the
+/// host's holds for views on 16 bytes (no bytes skipped).
+fn skip_table(root: &ID3D12RootSignature, binds: impl Iterator<Item = u32>) -> Option<u32> {
+    let known = SKIP_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    let &(_, param) = known.iter().find(|&&(r, _)| r == root.as_raw() as usize)?;
+    let mut binds = binds;
+    (!binds.any(|p| p == param)).then_some(param)
+}
+
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
@@ -168,6 +182,12 @@ impl Host {
             .collect();
         views.sort_unstable();
         views.dedup();
+        // The skips' table parameter: a dispatch or draw that does not bind
+        // it gets a table of zeros (`skip_table`).
+        let skips = views
+            .iter()
+            .position(|&(slot, kind)| slot == super::SLOT_SKIPS && kind == 1)
+            .map(|i| (params.len() + i) as u32);
         for (slot, kind) in views {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: match kind {
@@ -231,7 +251,13 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            let mut known = SKIP_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+            known.retain(|&(r, _)| r != root.as_raw() as usize);
+            if let Some(param) = skips {
+                known.push((root.as_raw() as usize, param));
+            }
+            Ok(root)
         }
     }
 
@@ -858,6 +884,11 @@ impl Host {
                     Root::View { .. } => return Err("root views in a draw".into()),
                 }
             }
+            if let Some(param) = skip_table(root, d.roots.iter().map(|r| r.0)) {
+                let b = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(1 << 16), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                list.SetGraphicsRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                keep.push(b);
+            }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 Width: w as f32,
@@ -1426,6 +1457,11 @@ impl Host {
                         keep.push(b);
                     }
                 }
+            }
+            if let Some(param) = skip_table(root, d.roots.iter().map(|r| r.0)) {
+                let b = upload(&vec![0; 1 << 14])?;
+                list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
+                keep.push(b);
             }
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
