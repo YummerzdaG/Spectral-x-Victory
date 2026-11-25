@@ -3010,11 +3010,6 @@ impl Shadow {
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// The title address the copy starts at (fps-next's fills log).
-    pub(crate) fn title_start(&self) -> usize {
-        self.start as usize
-    }
-
     /// Whether shaders of a submission not yet copied back may be writing
     /// title memory `[address, address + len)` of the copy.
     pub(crate) fn writes_pending_at(&self, address: usize, len: usize) -> bool {
