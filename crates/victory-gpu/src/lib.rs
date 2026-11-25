@@ -52,6 +52,8 @@ mod memory;
 mod shadow;
 pub mod signature;
 #[cfg(windows)]
+mod skip_passes;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod watch;

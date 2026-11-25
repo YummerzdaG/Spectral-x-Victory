@@ -282,6 +282,19 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+/// Whether the draws and dispatches of the title's pipeline `this` are dropped now: a part
+/// of `VICTORY_SKIP_PASSES` that holds at the frame being recorded names it
+/// ([`crate::skip_passes`]).
+#[cfg(windows)]
+pub(crate) fn pass_skipped(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let parts = pipeline(this).skip;
+    parts != 0
+        && crate::skip_passes::plan().is_some_and(|plan| parts & plan.holding(crate::queue::presented() + 1) != 0)
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -375,6 +388,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// The parts of `VICTORY_SKIP_PASSES` that name it, one bit each
+    /// ([`crate::skip_passes`]).
+    #[cfg(windows)]
+    skip: u64,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -476,6 +493,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
+            .or_else(|| pass_skipped(this).then(|| format!("named in VICTORY_SKIP_PASSES {:?}", p.shaders)))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
@@ -533,6 +551,14 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
+    #[cfg(windows)]
+    let skip = crate::skip_passes::plan().map_or(0, |plan| {
+        let parts = plan.naming(shaders.iter().map(|s| (s.hash.as_str(), &s.container[..])));
+        if parts != 0 {
+            tracing::info!(?shaders, parts, "a pass named in VICTORY_SKIP_PASSES");
+        }
+        parts
+    });
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -540,6 +566,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skip,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
