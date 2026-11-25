@@ -2945,6 +2945,13 @@ impl Shadow {
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Whether shaders of a submission not yet copied back may be writing
+    /// title memory `[address, address + len)` of the copy.
+    pub(crate) fn writes_pending_at(&self, address: usize, len: usize) -> bool {
+        let end = address.saturating_add(len);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, to)| from < end && address < to)
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
     /// title bytes behind: a range shaders may be writing holds a page the
     /// title wrote since the copy last took it. The answer comes from the
