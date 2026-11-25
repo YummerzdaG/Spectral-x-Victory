@@ -3207,6 +3207,16 @@ impl Host {
                 }
             }
         }
+        // Experiment (`VICTORY_SKIP_WC_COMPARE=1`, #868): declared writes to
+        // write-combining title memory are left out of the hashing and the
+        // compare (nothing of them is fetched back). The landing still closes
+        // them (`declared_writes`).
+        if crate::wc::skip_compare() {
+            for (_, ranges) in &mut declared {
+                ranges.retain(|&(lo, hi)| !crate::wc::leave_range(lo, hi));
+            }
+            declared.retain(|(_, ranges)| !ranges.is_empty());
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3489,7 +3499,8 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && seen.insert((copy, lo, hi)) {
+                        let at = r.shadow.title_start();
+                        if lo < hi && !crate::wc::leave_piece(at + lo, at + hi) && seen.insert((copy, lo, hi)) {
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
@@ -3722,7 +3733,11 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                let at = r.shadow.title_start();
+                if lo < hi
+                    && !crate::wc::leave_piece(at + lo, at + hi)
+                    && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi))
+                {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
                 }
