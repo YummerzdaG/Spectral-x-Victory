@@ -17,20 +17,37 @@ pub struct Host {
     pub device: ID3D12Device,
 }
 
-/// Root signatures with the view-stride table (`super::VIEW_STRIDES`), by their
-/// pointer, and its root parameter.
-static STRIDE_TABLES: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+/// The private data (`ID3D12Object::SetPrivateData`) under which a root
+/// signature made here keeps the root parameter of its view-stride table
+/// (`super::VIEW_STRIDES`), a `u32`. Kept on the object, the entry goes
+/// with it: a list by pointer (the first form) gave a signature made later
+/// at a released one's address that one's entry (r4tedx's review of
+/// #1762: under the debug layer a root view was bound past such a
+/// signature's parameters, and WARP crashed).
+const STRIDE_TABLE_PARAM: windows::core::GUID =
+    windows::core::GUID::from_u128(0x7b1e_42c6_8d30_4f5a_9e17_6c2d_0a1f_1762);
 
 /// The root parameter of `root`'s view-stride table, if `binds` (the
 /// parameters a test binds) leaves it out: such a test gets a table of
-/// zeros, as the host's holds for views on 16 bytes (no bytes skipped).
+/// zeros ([`zero_table`]), as the host's holds for views on 16 bytes (no
+/// bytes skipped).
 #[cfg(test)]
 fn stride_table(root: &ID3D12RootSignature, binds: impl Iterator<Item = u32>) -> Option<u32> {
-    let known = STRIDE_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-    let &(_, param) = known.iter().find(|&&(r, _)| r == root.as_raw() as usize)?;
+    let (mut param, mut size) = (0u32, 4u32);
+    // SAFETY: a live object; `size` bytes at `param` are ours to write.
+    unsafe { root.GetPrivateData(&STRIDE_TABLE_PARAM, &mut size, Some((&raw mut param).cast())) }.ok()?;
     let mut binds = binds;
-    (!binds.any(|p| p == param)).then_some(param)
+    (size == 4 && !binds.any(|p| p == param)).then_some(param)
 }
+
+/// Bytes of the table of zeros a test that does not bind the view-stride
+/// table gets: a dword for every index shaders clamp heap indices to
+/// ([`super::HEAP_VIEWS`]), so no read of it leaves the buffer (a root view
+/// has no bounds). A committed upload buffer starts zeroed. (r4tedx's
+/// review of #1762: the first form's 16,384 dwords ended below the null
+/// views and the heap indices of larger heaps.)
+#[cfg(test)]
+const ZERO_TABLE_BYTES: u64 = super::HEAP_VIEWS as u64 * 4;
 
 /// What the stage declares that a pipeline must match.
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
@@ -290,10 +307,9 @@ impl Host {
                 blob.GetBufferSize(),
             );
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
-            let mut known = STRIDE_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-            known.retain(|&(r, _)| r != root.as_raw() as usize);
             if let Some(param) = strides {
-                known.push((root.as_raw() as usize, param));
+                root.SetPrivateData(&STRIDE_TABLE_PARAM, 4, Some((&raw const param).cast()))
+                    .map_err(err)?;
             }
             Ok(root)
         }
@@ -1122,7 +1138,7 @@ impl Host {
                 }
             }
             if let Some(param) = stride_table(root, d.roots.iter().map(|r| r.0)) {
-                let b = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(1 << 16), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
+                let b = make(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(ZERO_TABLE_BYTES), D3D12_RESOURCE_STATE_GENERIC_READ, None)?;
                 list.SetGraphicsRootShaderResourceView(param, b.GetGPUVirtualAddress());
                 keep.push(b);
             }
@@ -1884,7 +1900,11 @@ impl Host {
                 }
             }
             if let Some(param) = stride_table(root, d.roots.iter().map(|r| r.0)) {
-                let b = upload(&vec![0; 1 << 14])?;
+                let b = make(
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    &buffer(ZERO_TABLE_BYTES, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                )?;
                 list.SetComputeRootShaderResourceView(param, b.GetGPUVirtualAddress());
                 keep.push(b);
             }
