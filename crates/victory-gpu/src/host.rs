@@ -454,6 +454,65 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// `VICTORY_UPLOAD_POOL=1` (off by default): the upload buffers textures'
+/// staging is made in are kept when a staging goes and used again by the
+/// next of their size class, up to [`POOL_MOST`] bytes. Without it every
+/// texture upload makes a committed buffer of its own, maps it, and lets it
+/// go when the lists that copied from it are reset: 54,000 of them in the
+/// first 95 s of a run, 200 to 560 ms a frame of "lists reset" while the
+/// title streams, and each one a mapping made and taken away in the
+/// process beside the title's own (lod-streaming 11-25).
+pub(crate) fn upload_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The smallest class of pooled upload buffers, and the most bytes kept.
+const POOL_LEAST: u64 = 64 << 10;
+const POOL_MOST: u64 = 1 << 30;
+
+/// Upload buffers given back, by size class (a power of two), each with
+/// its mapping's address; and their bytes.
+struct UploadPool {
+    by_class: std::collections::HashMap<u64, Vec<(ID3D12Resource, usize)>>,
+    bytes: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the address is a mapping that
+// lives as long as its buffer.
+unsafe impl Send for UploadPool {}
+
+static UPLOAD_POOL: std::sync::LazyLock<Mutex<UploadPool>> = std::sync::LazyLock::new(|| {
+    Mutex::new(UploadPool {
+        by_class: std::collections::HashMap::new(),
+        bytes: 0,
+    })
+});
+
+/// Since the start: staging buffers taken from the pool, made new for it,
+/// and given back to it; for the memory line.
+pub(crate) static POOLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A staging's upload buffer goes: kept for the next staging of its class
+/// if it is a pooled one (`class` bytes, not 0) and the pool has room.
+pub(crate) fn give_upload_buffer(buffer: ID3D12Resource, data: *mut u8, class: u64) {
+    if class == 0 {
+        return;
+    }
+    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.bytes + class > POOL_MOST {
+        return;
+    }
+    pool.bytes += class;
+    pool.by_class.entry(class).or_default().push((buffer, data as usize));
+    POOLED[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Bytes the pool of staging buffers holds now (for the memory line).
+pub(crate) fn upload_pool_bytes() -> u64 {
+    UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes
+}
+
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
 /// memory) and the graphics card's own (indirect arguments, twins' copies).
@@ -5654,6 +5713,36 @@ impl Host {
         }
     }
 
+    /// An upload buffer of at least `size` bytes for a texture's staging:
+    /// one given back earlier ([`give_upload_buffer`]) if the pool is on and
+    /// has one of the size's class, its first `size` bytes zeroed as a new
+    /// one's are; else a new one. With it, the bytes to give back with it
+    /// (0: not a pooled one).
+    pub(crate) fn staging_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+        if !upload_pool() {
+            return self.upload_buffer(size).map(|(buffer, data)| (buffer, data, 0));
+        }
+        let class = size.max(POOL_LEAST).next_power_of_two();
+        let kept = {
+            let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = pool.by_class.get_mut(&class).and_then(Vec::pop);
+            if kept.is_some() {
+                pool.bytes -= class;
+            }
+            kept
+        };
+        if let Some((buffer, data)) = kept {
+            POOLED[0].fetch_add(1, Ordering::Relaxed);
+            let data = data as *mut u8;
+            // SAFETY: a mapped upload buffer of `class >= size` bytes that
+            // nothing else holds.
+            unsafe { data.write_bytes(0, size as usize) };
+            return Some((buffer, data, class));
+        }
+        POOLED[1].fetch_add(1, Ordering::Relaxed);
+        self.upload_buffer(class).map(|(buffer, data)| (buffer, data, class))
+    }
+
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -5789,6 +5878,13 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        if upload_pool() {
+            let [taken, new, given] = [0, 1, 2].map(|i| POOLED[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "staging buffers since the start: {taken} taken from the pool, {new} made new, {given} given back; the pool holds {} MB",
+                upload_pool_bytes() >> 20
+            );
+        }
         {
             let (outcomes, created) = crate::pipeline::take_outcomes();
             if outcomes.iter().flatten().any(|&n| n > 0) {

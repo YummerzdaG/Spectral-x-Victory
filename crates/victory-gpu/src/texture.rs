@@ -34,6 +34,9 @@ macro_rules! once {
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
     buffer: ID3D12Resource,
+    /// The buffer's bytes if it is a pooled one, given back with it when
+    /// the staging goes (`crate::host::give_upload_buffer`); else 0.
+    pooled: u64,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     total: u64,
@@ -407,6 +410,11 @@ impl Drop for Staging {
         use std::sync::atomic::Ordering::Relaxed;
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
+        // No list holds the staging any more (each that copied from it
+        // held it until its reset): the buffer can serve the next one.
+        if self.pooled != 0 {
+            crate::host::give_upload_buffer(self.buffer.clone(), self.data, self.pooled);
+        }
     }
 }
 
@@ -1279,7 +1287,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
             Some(&mut total),
         );
     }
-    let (buffer, data) = host.upload_buffer(total)?;
+    let (buffer, data, pooled) = host.staging_buffer(total)?;
     crate::host::name(&buffer, || {
         format!(
             "staging of {resource:?} {}x{}x{} f{}",
@@ -1291,6 +1299,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
     let s = Arc::new(Staging {
         buffer,
+        pooled,
         #[cfg(feature = "diagnostics")]
         total,
         data,
