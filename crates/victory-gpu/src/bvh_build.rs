@@ -1,4 +1,4 @@
-//! Stage 3 of PORTPort/DESIGN_raytracing.md: the title's acceleration
+//! Stage 3 of the ray-tracing design notes: the title's acceleration
 //! structures, built on the CPU in the console's XDXR layout
 //! (`victory_formats::xdxr`) at the title's destinations, so the translated
 //! traversal programs read real structures (through title memory by
@@ -193,11 +193,11 @@ const CHECK_FIRST: u64 = 32;
 /// Checks the first few structures of each kind (0 bottom, 1 top, 2
 /// rehydrated) with `xdxr::validate_runtime` and logs what it finds. A
 /// rehydrated box may be tighter than its child's (the console's stored
-/// overrides), so that report does not count there.
-fn check(kind: usize, out: &[u8]) {
+/// overrides), so that report does not count there. Whether it found some.
+fn check(kind: usize, out: &[u8]) -> bool {
     let n = CHECKED[kind][0].fetch_add(1, Ordering::Relaxed);
     if n >= CHECK_FIRST {
-        return;
+        return false;
     }
     let problems: Vec<String> = xdxr::validate_runtime(out)
         .into_iter()
@@ -217,6 +217,38 @@ fn check(kind: usize, out: &[u8]) {
             problems.first().map(|p| format!(", first: {p}")).unwrap_or_default()
         );
     }
+    !problems.is_empty()
+}
+
+/// The first two rehydrations the check finds problems in, written to the
+/// capture folder (`VICTORY_CAPTURE`) to be replayed outside the game: the
+/// dehydrated structure as the title gave it and what we made of it
+/// (`bvh-rehydrated-<address>-src.bin`, `-out.bin`). Only in builds with
+/// diagnostics.
+#[cfg(not(feature = "diagnostics"))]
+fn dump_rehydration(_dest: u64, _src: &[u8], _out: &[u8]) {}
+
+#[cfg(feature = "diagnostics")]
+fn dump_rehydration(dest: u64, src: &[u8], out: &[u8]) {
+    static DUMPED: AtomicU64 = AtomicU64::new(0);
+    let Some(folder) = crate::capture::folder() else {
+        return;
+    };
+    if DUMPED.fetch_add(1, Ordering::Relaxed) >= 2 {
+        return;
+    }
+    let written = [("src", src), ("out", out)]
+        .iter()
+        .all(|(what, bytes)| std::fs::write(folder.join(format!("bvh-rehydrated-{dest:x}-{what}.bin")), bytes).is_ok());
+    let h = Header::read(src);
+    tracing::info!(
+        target: "bvh",
+        dest = format_args!("{dest:#x}"),
+        bytes = src.len(),
+        written,
+        header = ?h.map(|h| (h.flags, h.units, h.elements, h.nodes_off, h.prim_remap, h.root, h.elements_off, h.parents_off, h.compression)),
+        "BVH builder check: a rehydration with problems, dumped"
+    );
 }
 
 /// Logs a failure, the first few in full.
@@ -887,7 +919,9 @@ pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
         match xdxr::rehydrate(&src, &refs) {
             Ok(out) => {
                 built(C::Rehydrated);
-                check(2, &out);
+                if check(2, &out) {
+                    dump_rehydration(dest, &src, &out);
+                }
                 Some(out)
             }
             Err(e) => {
