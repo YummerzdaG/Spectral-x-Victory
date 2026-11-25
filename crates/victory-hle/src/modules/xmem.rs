@@ -342,7 +342,9 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
-struct Section(HANDLE);
+/// A section: its handle, and the address of our standing view of all of
+/// it once one was asked for (0: the host refused it).
+struct Section(HANDLE, std::sync::OnceLock<usize>);
 
 // SAFETY: a section handle may be used from any thread.
 unsafe impl Send for Section {}
@@ -351,8 +353,58 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        if let Some(&at) = self.1.get()
+            && at != 0
+        {
+            // SAFETY: our standing view.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }) };
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// `VICTORY_STANDING_VIEWS=1` (off by default): what we write into physical
+/// pages ourselves (DirectStorage destinations) goes through one view of
+/// the whole section that stays mapped, not through a view mapped for the
+/// write and unmapped after it. While the title streams, every such write
+/// on each of the storage workers mapped, committed and unmapped a view per
+/// run of pages (an unmapping flushes every core), beside the title's own
+/// 1,000 to 8,000 remappings a frame of the same sections, and each of
+/// these calls took 0.05 to 0.56 ms there against 0.003 to 0.01 ms in a
+/// quiet process (lod-streaming 11-25).
+fn standing_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STANDING_VIEWS").is_some_and(|v| v == "1"))
+}
+
+impl Section {
+    /// Our standing view of the whole section, mapped at the first asking:
+    /// its address, or `None` if the host refused it. Its pages are
+    /// reserved until committed ([`commit`]), as in any view.
+    fn standing(&self) -> Option<usize> {
+        use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
+        let at = *self.1.get_or_init(|| {
+            // SAFETY: a view of all of a section we own, ours until the
+            // section goes.
+            let at = unsafe { MapViewOfFile(self.0, FILE_MAP_WRITE, 0, 0, 0) };
+            if at.Value.is_null() {
+                tracing::warn!(error = %std::io::Error::last_os_error(), "no standing view of a section of physical pages");
+            }
+            at.Value as usize
+        });
+        (at != 0).then_some(at)
+    }
+
+    /// `n` committed pages from `slice` on in the standing view: their
+    /// address, if [`standing_views`] is on and the host gives them.
+    fn standing_pages(slice: &Slice, n: usize) -> Option<usize> {
+        if !standing_views() {
+            return None;
+        }
+        let at = slice.section.standing()? + slice.index * PAGE;
+        commit(at, n * PAGE).then_some(at)
     }
 }
 
@@ -440,7 +492,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
-    let section = Arc::new(Section(handle));
+    let section = Arc::new(Section(handle, std::sync::OnceLock::new()));
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -562,11 +614,18 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
     };
     let (mut within, mut done) = (offset % PAGE, 0);
     for (slice, n) in &runs {
-        let Some(mut view) = View::map(slice, *n) else {
-            return false;
-        };
         let k = (n * PAGE - within).min(data.len() - done);
-        view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        if let Some(at) = Section::standing_pages(slice, *n) {
+            // SAFETY: `n` committed read-write pages of our standing view;
+            // `within + k` lies inside them.
+            unsafe { std::ptr::copy_nonoverlapping(data[done..done + k].as_ptr(), (at + within) as *mut u8, k) };
+        } else {
+            let Some(mut view) = View::map(slice, *n) else {
+                return false;
+            };
+            victory_gpu::remap_part(23, 1);
+            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+        }
         (within, done) = (0, done + k);
         written(slice, *n);
     }
@@ -595,7 +654,12 @@ fn written(slice: &Slice, n: usize) {
 /// until dropped: DirectStorage decodes into it instead of a buffer it
 /// would then copy.
 pub(crate) struct PageWindow {
-    view: View,
+    /// The view mapped for this window, unless it lies in the section's
+    /// standing view.
+    _view: Option<View>,
+    /// The window's pages: address and count.
+    at: usize,
+    pages: usize,
     within: usize,
     len: usize,
     slice: Slice,
@@ -603,14 +667,16 @@ pub(crate) struct PageWindow {
 
 impl Drop for PageWindow {
     fn drop(&mut self) {
-        written(&self.slice, self.view.len / PAGE);
+        written(&self.slice, self.pages);
     }
 }
 
 impl PageWindow {
     pub(crate) fn bytes(&mut self) -> &mut [u8] {
-        let (within, len) = (self.within, self.len);
-        &mut self.view.bytes()[within..within + len]
+        // SAFETY: `pages` committed read-write pages at `at` (a view held
+        // by `self._view`, or the section's standing one), ours to write
+        // while `self` lives; `within + len` lies inside them.
+        unsafe { std::slice::from_raw_parts_mut((self.at + self.within) as *mut u8, self.len) }
     }
 }
 
@@ -624,8 +690,19 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     let [(slice, n)] = runs.as_slice() else {
         return None;
     };
+    let (view, at) = match Section::standing_pages(slice, *n) {
+        Some(at) => (None, at),
+        None => {
+            let view = View::map(slice, *n)?;
+            victory_gpu::remap_part(23, 1);
+            let at = view.at.Value as usize;
+            (Some(view), at)
+        }
+    };
     Some(PageWindow {
-        view: View::map(slice, *n)?,
+        _view: view,
+        at,
+        pages: *n,
         within: offset % PAGE,
         len,
         slice: slice.clone(),

@@ -804,7 +804,8 @@ impl Drop for Remapping {
 /// their bytes, 17 calls that map a run of pages, 18 scatter calls, 19
 /// page-mapping copies of the card's, 20 pages asked for where they
 /// already were shown, 21 splitting the placeholder alone (part of 2), 22
-/// placeholder splits asked for.
+/// placeholder splits asked for, 23 views mapped and unmapped for one write
+/// of ours into physical pages (a DirectStorage destination).
 pub static REMAP_PARTS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
 
 /// Adds `n` to part `i` of the remapping account ([`REMAP_PARTS`]).
