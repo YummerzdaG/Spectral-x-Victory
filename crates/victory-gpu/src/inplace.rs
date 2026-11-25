@@ -1188,6 +1188,26 @@ mod tests {
         }
     }
 
+    /// The probe on the default adapter (the card), with its cost
+    /// measurement: how fast the card copies out of title-like memory
+    /// opened in place, against a shared buffer of today's kind. Ignored:
+    /// run it alone, through the GPU queue (`gpu_slot.sh <out> <test exe>
+    /// card_probe_costs --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn card_probe_costs() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device on the card");
+        let device = device.expect("a device");
+        for mb in [64, 256] {
+            for line in probe(&device, &|| None, mb).lines {
+                println!("card probe {mb} MB: {line}");
+            }
+        }
+    }
+
     /// The probe, whole, on the software adapter: the same calls the card
     /// gets. The runtime's and the kernel's rules hold there; the card's
     /// driver is what a run with `VICTORY_INPLACE_PROBE=1` adds.
