@@ -601,12 +601,12 @@ impl State {
         crate::draw::stencil_ref(list, reference);
     }
 
-    /// The host list's pipeline, root signatures and heaps were changed
-    /// behind our back (DLSS); bind ours again on the next draw or dispatch.
-    pub(crate) fn forget_host_bindings(&mut self) {
-        self.host_pipeline = 0;
-        self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+    /// Others recorded into the host list (`crate::external`, DLSS): its
+    /// heaps, root signatures and pipeline are set again before the next
+    /// draw or dispatch.
+    pub(crate) fn host_state_lost(&mut self) {
+        // No title heaps (0) differ from what the host list has, too.
+        (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
     }
 
     /// `list` is a new host list that continues the title's list (it was

@@ -14,6 +14,11 @@ game_dir = 'D:\victory-data\game'
 # Default: %LOCALAPPDATA%\victory\data.   env: VICTORY_DATA_DIR
 # data_dir = 'D:\victory-data\data'
 
+# A folder with the PC build of AMD FidelityFX (the SDK's Kits/FidelityFX/signedbin),
+# which then upscales on the host GPU in place of the title's console FidelityFX.
+# env: VICTORY_FIDELITYFX_DIR
+# fidelityfx_dir = 'D:\FidelityFX-SDK\Kits\FidelityFX\signedbin'
+
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []

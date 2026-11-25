@@ -19,6 +19,8 @@ pub mod dstorage;
 #[cfg(windows)]
 pub mod ffx;
 #[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
@@ -72,9 +74,15 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    // Ours first: with DLSS (or a trace) it answers for the loader; the
+    // host's FidelityFX serves otherwise, when given a folder.
     #[cfg(windows)]
     if ffx::installed() {
         all.push(ffx::module());
+    }
+    #[cfg(windows)]
+    if fidelityfx::serving() {
+        all.push(fidelityfx::module());
     }
     all
 }

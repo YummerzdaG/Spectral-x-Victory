@@ -24,6 +24,9 @@ pub struct Config {
     pub test_titles: Vec<PathBuf>,
     /// Graphics pacing and presentation settings.
     pub graphics: GraphicsConfig,
+    /// A folder with the PC build of AMD FidelityFX (the SDK's signed
+    /// DLLs), which then serves the title's FidelityFX calls on the host GPU.
+    pub fidelityfx_dir: Option<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -199,6 +202,7 @@ struct FilePaths {
     data_dir: Option<PathBuf>,
     #[serde(default)]
     test_titles: Vec<PathBuf>,
+    fidelityfx_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -293,6 +297,7 @@ impl Config {
         };
         let graphics = resolve_graphics(fps_limit, allow_tearing, file.graphics, &env)?;
         Ok(Config {
+            fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.paths.fidelityfx_dir),
             game_dir: env_path("VICTORY_GAME_DIR").or(file.paths.game_dir),
             cache_dir,
             data_dir,

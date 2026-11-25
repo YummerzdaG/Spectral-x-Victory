@@ -26,6 +26,8 @@ pub mod device;
 mod draw;
 #[cfg(windows)]
 pub mod dlss;
+#[cfg(windows)]
+pub mod external;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

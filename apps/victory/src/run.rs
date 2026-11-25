@@ -23,6 +23,11 @@ pub fn run(
     // Before anything builds the import table: the FidelityFX shim is one of
     // its modules only when wanted.
     graphics_settings(&cfg.graphics, cfg.cache_subdir("ngx")?);
+    // The host's PC FidelityFX serves the title's upscaler when given a folder
+    // (not with DLSS, which takes the same calls).
+    if cfg.graphics.upscaler != victory_core::Upscaler::Dlss {
+        victory_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
+    }
     use victory_core::ConsoleModel;
     let series_s = match console {
         Some(c) => matches!(c, Console::SeriesS),
