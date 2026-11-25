@@ -3060,6 +3060,86 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     Some(shadow)
 }
 
+/// The copy a buffer view of `len` bytes at `address` reads, given `copy`,
+/// the copy its slot's buffer has ([`find`] by the whole buffer): that copy,
+/// unless the view does not start on `align` bytes of it. A host view
+/// counts its first element from its buffer's start, and the host makes a
+/// structured view raw only on 16 bytes; a console view starts at any
+/// address (the title places structured views at ring positions inside its
+/// big GPU heap, and strides like 24 and 1,580 put element 1 off 16 bytes).
+/// Such a view gets a copy of its own bytes, starting at its address.
+/// Ported from Marvisak/VIctory 86a5ed6b (`for_view`, `exact`), which
+/// finds the buffer's copy itself; here the caller does, by the buffer.
+pub(crate) fn for_view(copy: Arc<Shadow>, address: u64, len: u64, align: u64) -> Option<Arc<Shadow>> {
+    if align == 0 || len == 0 || copy.offset(address).is_multiple_of(align) {
+        return Some(copy);
+    }
+    VIEWS[0].fetch_add(1, Ordering::Relaxed);
+    exact(address, len)
+}
+
+/// Asks for own copies, copies made, their bytes, the largest, and copies
+/// made again for a view whose earlier copy was let go (its slot may show
+/// the old one).
+static VIEWS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Logs [`VIEWS`] per frame over `frames`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn log_views(frames: f64) {
+    let [asks, made, bytes, largest, again] = [0, 1, 2, 3, 4].map(|i| VIEWS[i].swap(0, Ordering::Relaxed));
+    let kept = EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.len();
+    if asks > 0 {
+        tracing::info!(
+            "buffer views off 16 bytes of their copy: {:.0} asked for/frame, {:.1} copies made/frame ({:.1} KB), largest {largest} bytes, {kept} kept, {again} made again",
+            asks as f64 / frames.max(1.0),
+            made as f64 / frames.max(1.0),
+            bytes as f64 / frames.max(1.0) / 1e3
+        );
+    }
+}
+
+/// Copies of single views' bytes ([`for_view`]), by (start, length), with
+/// the ask that last used each, and the keys let go.
+#[allow(clippy::type_complexity)]
+static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>, std::collections::BTreeSet<(u64, u64)>)> =
+    Mutex::new((0, BTreeMap::new(), std::collections::BTreeSet::new()));
+
+/// Copies [`EXACT`] keeps: ring positions change, so the least recently
+/// asked for go (a slot that shows one keeps its buffer alive).
+const EXACT_KEPT: usize = 1024;
+
+fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    let (tick, map, gone) = &mut *guard;
+    *tick += 1;
+    if let Some((shadow, used)) = map.get_mut(&(address, len)) {
+        *used = *tick;
+        return Some(shadow.clone());
+    }
+    if map.len() >= EXACT_KEPT
+        && let Some(&oldest) = map.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| k)
+    {
+        map.remove(&oldest);
+        if gone.len() >= 64 * EXACT_KEPT {
+            gone.clear();
+        }
+        gone.insert(oldest);
+    }
+    if gone.remove(&(address, len)) {
+        VIEWS[4].fetch_add(1, Ordering::Relaxed);
+    }
+    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    map.insert((address, len), (shadow.clone(), *tick));
+    VIEWS[1].fetch_add(1, Ordering::Relaxed);
+    VIEWS[2].fetch_add(len, Ordering::Relaxed);
+    VIEWS[3].fetch_max(len, Ordering::Relaxed);
+    Some(shadow)
+}
+
 #[cfg(test)]
 mod window_tests {
     use super::{WINDOW, cover, grid, holder, longest_tail, tail_of, window_of};

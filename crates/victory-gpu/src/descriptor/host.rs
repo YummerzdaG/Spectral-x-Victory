@@ -524,6 +524,32 @@ pub(crate) fn device_removed() -> Option<String> {
 pub(crate) static PLACED_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static OBJECT_TEXTURE_SLOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A buffer view's format, structure stride, first element and element
+/// count; `None` if `view` is not a buffer view.
+fn buffer_fields(view: &View) -> Option<(DXGI_FORMAT, u32, u64, u32)> {
+    const BUFFER: u32 = 1;
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => {
+            (d[..10].try_into().ok()?, *unordered)
+        }
+        _ => return None,
+    };
+    // SAFETY: buffer views' union members.
+    Some(unsafe {
+        if unordered {
+            let d = uav_desc(words);
+            let b = d.Anonymous.Buffer;
+            (d.Format, b.StructureByteStride, b.FirstElement, b.NumElements)
+        } else {
+            let d = srv_desc(words);
+            let b = d.Anonymous.Buffer;
+            (d.Format, b.StructureByteStride, b.FirstElement, b.NumElements)
+        }
+    })
+}
+
 /// Bytes per element of a buffer view, as the console's descriptor holds
 /// them for indexed reads (structured: the stride; raw: 1, the index is the
 /// byte; typed: the format's); `None` if `view` is not a buffer view.
@@ -1758,6 +1784,15 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     if len == 0 {
         return None;
     }
+    // A structured view [`make`] gave a copy of its own bytes.
+    if let Some((format, stride, first, count)) = buffer_fields(view)
+        && raw_stride(format, stride) > 0
+        && let Some((base, width)) = buffer_extent(view)
+        && let Some(copy) = crate::shadow::find(base, width)
+        && let Some((own, count)) = own_bytes(&copy, base, width, first, count, stride)
+    {
+        return Some((own, address, u64::from(count) * u64::from(stride)));
+    }
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
         // (The console is lax: a view may begin past its buffer's end.)
@@ -1790,6 +1825,51 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 type Kept = Option<ID3D12Resource>;
+
+/// Where a raw view may start in its buffer, in bytes.
+const RAW_ALIGN: u64 = D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT as u64;
+
+/// The stride of a structured buffer view the host makes raw (see
+/// [`raw_window`]): its structure stride when that is a whole number of
+/// dwords, else 0 (left structured).
+fn raw_stride(format: DXGI_FORMAT, stride: u32) -> u32 {
+    if format == DXGI_FORMAT_UNKNOWN && stride > 0 && stride.is_multiple_of(4) {
+        stride
+    } else {
+        0
+    }
+}
+
+/// A structured view of `first`, `count` elements of `stride` bytes (a
+/// whole number of dwords) of the buffer at `base` (`width` bytes) whose
+/// bytes `copy`, the buffer's copy, does not start on 16 bytes: the copy
+/// of the view's own bytes ([`crate::shadow::for_view`]), where they start
+/// on byte 0, and how many of its elements lie in the buffer. The host
+/// makes a structured view raw only on 16 bytes
+/// (`D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT`); left structured, the raw reads of
+/// the translation read the wrong bytes on NVIDIA (element 1 of a 24-byte
+/// or 1,580-byte stride). After Marvisak/VIctory#1762 (c43e934c,
+/// marquezinii's fix idea). [`buffer_copy`] asks the same, so that draws
+/// bring up to date the copy the slot shows.
+fn own_bytes(
+    copy: &std::sync::Arc<crate::shadow::Shadow>,
+    base: u64,
+    width: u64,
+    first: u64,
+    count: u32,
+    stride: u32,
+) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u32)> {
+    let stride = u64::from(stride);
+    let skip = first.checked_mul(stride)?;
+    let room = width.checked_sub(skip)? / stride;
+    let count = u64::from(count).min(room);
+    let address = base + skip;
+    if count == 0 || copy.offset(address).is_multiple_of(RAW_ALIGN) {
+        return None;
+    }
+    let own = crate::shadow::for_view(copy.clone(), address, count * stride, RAW_ALIGN)?;
+    Some((own, u32::try_from(count).ok()?))
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
@@ -1896,10 +1976,9 @@ fn left_null(why: &'static str, unordered: bool, address: u64, len: u64, element
 /// leaves structured: their bytes do not start on 16 bytes of their copy or
 /// are not whole dwords. Translated shaders read them through raw handles,
 /// which reads the wrong bytes on NVIDIA (marquezinii and rminzao, reviews
-/// of upstream Marvisak/VIctory#1762).
-/// shortcut: such a view needs a copy of its own bytes starting on 16
-/// (upstream's `shadow::for_view` with the raw alignment, as the v2 of
-/// #1762 does); this tree has no per-view copies yet.
+/// of upstream Marvisak/VIctory#1762). Views of whole dwords get a copy of
+/// their own bytes ([`own_bytes`]); what is left is odd strides and views
+/// past their buffer.
 fn left_structured(format: DXGI_FORMAT, stride: u32, offset: u64) {
     static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if format == DXGI_FORMAT_UNKNOWN && stride > 0 {
@@ -1917,7 +1996,24 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
-    let offset = shadow.offset(address);
+    // Not on 16 bytes of the buffer's copy: a copy of the view's own bytes.
+    // SAFETY: a buffer view's union member.
+    let fields = unsafe { &mut desc.Anonymous.Buffer };
+    let stride = raw_stride(desc.Format, fields.StructureByteStride);
+    let own = (stride > 0)
+        .then(|| own_bytes(&shadow, address, len, fields.FirstElement, fields.NumElements, stride))
+        .flatten();
+    let (shadow, offset) = match own {
+        Some((own, count)) => {
+            fields.FirstElement = 0;
+            fields.NumElements = count;
+            (own, 0)
+        }
+        None => {
+            let offset = shadow.offset(address);
+            (shadow, offset)
+        }
+    };
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
@@ -1990,6 +2086,24 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<Kept> {
     let shadow = crate::shadow::find(address, len)?;
+    // Not on 16 bytes of the buffer's copy: a copy of the view's own bytes.
+    // SAFETY: a buffer view's union member.
+    let fields = unsafe { &mut desc.Anonymous.Buffer };
+    let stride = raw_stride(desc.Format, fields.StructureByteStride);
+    let own = (stride > 0)
+        .then(|| own_bytes(&shadow, address, len, fields.FirstElement, fields.NumElements, stride))
+        .flatten();
+    let (shadow, offset) = match own {
+        Some((own, count)) => {
+            fields.FirstElement = 0;
+            fields.NumElements = count;
+            (own, 0)
+        }
+        None => {
+            let offset = shadow.offset(address);
+            (shadow, offset)
+        }
+    };
     // SAFETY: a live buffer.
     let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -2005,7 +2119,6 @@ fn buffer_uav(
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     };
-    let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
         .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
@@ -2738,6 +2851,57 @@ mod tests {
         assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096));
         // a structured view the host takes as it is
         assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));
+    }
+
+    /// Which structured views are made raw: strides of whole dwords; odd
+    /// strides and typed views stay as they are.
+    #[test]
+    fn structured_views_of_whole_dwords_are_made_raw() {
+        assert_eq!(raw_stride(DXGI_FORMAT_UNKNOWN, 24), 24);
+        assert_eq!(raw_stride(DXGI_FORMAT_UNKNOWN, 1580), 1580);
+        assert_eq!(raw_stride(DXGI_FORMAT_UNKNOWN, 6), 0);
+        assert_eq!(raw_stride(DXGI_FORMAT_R32G32B32A32_FLOAT, 0), 0);
+        assert_eq!(raw_stride(DXGI_FORMAT_R32G32B32A32_FLOAT, 16), 0);
+        // element 1 of a 24-byte stride is not on 16 bytes: no raw window
+        assert!(raw_window(0, 1, 10, 24).is_none());
+        assert_eq!(raw_window(0, 0, 10, 24), Some((0, 60)));
+    }
+
+    /// A structured view not on 16 bytes of its buffer's copy gets a copy
+    /// of its own bytes, cut to the buffer; draws find the same copy
+    /// ([`buffer_copy`]); one on 16 bytes keeps the buffer's copy.
+    #[test]
+    fn structured_views_off_16_bytes_get_a_copy_of_their_own_bytes() {
+        if host().is_none() {
+            return; // no host GPU
+        }
+        let memory = vec![0u128; 256]; // 4096 bytes of "title memory"
+        let base = memory.as_ptr() as u64;
+        crate::shadow::register(0x5eed_0001, base, 4096);
+        let copy = crate::shadow::find(base, 4096).expect("the buffer's copy");
+        let aligned = |first: u64| copy.offset(base + first * 24).is_multiple_of(RAW_ALIGN);
+        let (off, on) = if aligned(2) { (1, 2) } else { (2, 4) };
+        assert!(!aligned(off) && aligned(on));
+        assert!(own_bytes(&copy, base, 4096, on, 10, 24).is_none(), "on 16 bytes: the buffer's copy");
+        let (own, count) = own_bytes(&copy, base, 4096, off, 1000, 24).expect("its own copy");
+        let room = (4096 - off * 24) / 24;
+        assert_eq!(u64::from(count), room, "cut to the buffer");
+        assert_eq!(own.span(), (base + off * 24, room * 24));
+        assert_eq!(own.offset(base + off * 24), 0);
+        // The slot's view as the title placed it, and what draws refresh.
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (1, 4096);
+        let mut desc = [0u32; 16];
+        (desc[1], desc[4], desc[6], desc[7]) = (1, off as u32, 1000, 24);
+        (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+        let (seen, address, len) = buffer_copy(&View::Placed(false, resource, desc)).expect("the view's copy");
+        assert!(std::sync::Arc::ptr_eq(&seen, &own), "the copy the slot shows");
+        assert_eq!((address, len), (base + off * 24, room * 24));
+        desc[4] = on as u32;
+        let (seen, _, _) = buffer_copy(&View::Placed(false, resource, desc)).expect("the buffer's copy");
+        assert!(std::sync::Arc::ptr_eq(&seen, &copy));
+        drop((seen, own, copy));
+        crate::shadow::unregister(0x5eed_0001, base);
     }
 
     /// The queue of textures picked by index serves the slots looked at
