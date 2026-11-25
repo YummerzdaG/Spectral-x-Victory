@@ -207,10 +207,24 @@ fn sweep() {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_as(object, false);
+}
+
+/// [`retire`] for an object whose end is slow: the host copy of a texture
+/// or of a title buffer, whose allocation on the card and address range go
+/// with it (two calls into the kernel). With `VICTORY_DESTROY_APART=1` one
+/// dropped at once is handed to the destroying thread too (most retired
+/// objects are a reference to something that lives on: those are dropped
+/// where they are, 32 million of them in a four-minute run, h3).
+pub(crate) fn retire_slow<T: 'static>(object: T) {
+    retire_as(object, true);
+}
+
+fn retire_as<T: 'static>(object: T, slow: bool) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        if destroy_apart() {
+        if slow && destroy_apart() {
             destroy(vec![Retired(Box::new(object))]);
         } else {
             drop(object);
