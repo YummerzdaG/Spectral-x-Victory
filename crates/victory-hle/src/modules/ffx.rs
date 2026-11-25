@@ -38,6 +38,9 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 static TRACE: AtomicBool = AtomicBool::new(false);
 /// `f32` bits of the render scale; 0 = the title's own choice.
 static RENDER_SCALE: AtomicU32 = AtomicU32::new(0);
+/// Every call goes to AMD's PC FidelityFX on the host (`victory_gpu::fsr`),
+/// none to the title's console upscaler.
+static HOST_FSR: AtomicBool = AtomicBool::new(false);
 /// Upscale dispatches go to DLSS (until one fails, then FSR again).
 static DLSS: AtomicBool = AtomicBool::new(false);
 /// The DLSS feature the title's upscale context asks for.
@@ -57,6 +60,18 @@ pub fn install(trace: bool, render_scale: Option<f32>) {
 pub fn use_dlss(dll: Option<std::path::PathBuf>, data: std::path::PathBuf) {
     victory_gpu::dlss::configure(dll, data);
     DLSS.store(true, Ordering::Relaxed);
+}
+
+/// Hands the title's FidelityFX calls to AMD's PC loader in `dir` (a folder
+/// with `amd_fidelityfx_loader_dx12.dll` and its upscaler). Call with
+/// [`install`]; not together with [`use_dlss`].
+pub fn use_host_fsr(dir: std::path::PathBuf) {
+    victory_gpu::fsr::use_dir(dir);
+    HOST_FSR.store(true, Ordering::Relaxed);
+}
+
+fn host_fsr() -> bool {
+    HOST_FSR.load(Ordering::Relaxed)
 }
 
 pub fn installed() -> bool {
@@ -251,6 +266,10 @@ pub extern "system" fn ffxCreateContext(
     desc: *mut Header,
     memory: *const c_void,
 ) -> ReturnCode {
+    if host_fsr() {
+        // SAFETY: the title's arguments, passed on.
+        return unsafe { victory_gpu::fsr::create(context, desc.cast()) };
+    }
     let Some(p) = provider() else {
         return RETURN_NO_PROVIDER;
     };
@@ -285,6 +304,10 @@ pub extern "system" fn ffxCreateContext(
 }
 
 pub extern "system" fn ffxDestroyContext(context: *mut Context, memory: *const c_void) -> ReturnCode {
+    if host_fsr() {
+        // SAFETY: the title's arguments, passed on.
+        return unsafe { victory_gpu::fsr::destroy(context) };
+    }
     let Some(p) = provider() else {
         return RETURN_NO_PROVIDER;
     };
@@ -296,6 +319,10 @@ pub extern "system" fn ffxDestroyContext(context: *mut Context, memory: *const c
 }
 
 pub extern "system" fn ffxConfigure(context: *mut Context, desc: *const Header) -> ReturnCode {
+    if host_fsr() {
+        // SAFETY: the title's arguments, passed on.
+        return unsafe { victory_gpu::fsr::configure(context, desc.cast()) };
+    }
     let Some(p) = provider() else {
         return RETURN_NO_PROVIDER;
     };
@@ -306,6 +333,10 @@ pub extern "system" fn ffxConfigure(context: *mut Context, desc: *const Header) 
 }
 
 pub extern "system" fn ffxQuery(context: *mut Context, desc: *mut Header) -> ReturnCode {
+    if host_fsr() {
+        // SAFETY: the title's arguments, passed on.
+        return unsafe { victory_gpu::fsr::query(context, desc.cast()) };
+    }
     static JITTER_LOGGED: AtomicU32 = AtomicU32::new(0);
     let Some(p) = provider() else {
         return RETURN_NO_PROVIDER;
@@ -362,6 +393,10 @@ pub extern "system" fn ffxQuery(context: *mut Context, desc: *mut Header) -> Ret
 }
 
 pub extern "system" fn ffxDispatch(context: *mut Context, desc: *const Header) -> ReturnCode {
+    if host_fsr() {
+        // SAFETY: the title's arguments, passed on.
+        return unsafe { victory_gpu::fsr::dispatch(context, desc.cast()) };
+    }
     static COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST_SIZE: AtomicU64 = AtomicU64::new(0);
     let Some(p) = provider() else {

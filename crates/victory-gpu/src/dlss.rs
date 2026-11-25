@@ -577,6 +577,15 @@ pub fn upscale_title(list: *const c_void, create: Create, u: &TitleUpscale) -> R
         pre_exposure: u.pre_exposure,
     };
     let result = ngx.evaluate(&host_list.list, f, &e);
+    if result.is_ok() {
+        // The output's contents are on the host now, not in title memory.
+        crate::texture::host_written(u.output.cast());
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::capture::note_target(u.color.cast());
+            crate::capture::note_target(u.output.cast());
+        }
+    }
     // NGX bound its own heaps, root signature and pipeline: the next draw or
     // dispatch binds the title's again.
     crate::list::forget_host_bindings(list.cast());

@@ -30,6 +30,8 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 #[cfg(windows)]
+pub mod fsr;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod indirect;

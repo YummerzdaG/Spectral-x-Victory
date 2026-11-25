@@ -39,7 +39,19 @@ pub fn run(
         }
         victory_hle::modules::ffx::use_dlss(dll, cfg.cache_subdir("ngx")?);
     }
-    if ffx_trace || dlss || std::env::var("VICTORY_FFX").is_ok_and(|v| v == "1") {
+    // AMD's PC FidelityFX on the host in place of it: VICTORY_FFX_DIR = a
+    // folder with amd_fidelityfx_loader_dx12.dll and its upscaler (the
+    // FidelityFX SDK's signedbin, or a game that ships them). DLSS wins if
+    // both are asked for.
+    let fsr_dir = std::env::var_os("VICTORY_FFX_DIR")
+        .filter(|v| !v.is_empty() && !dlss)
+        .map(std::path::PathBuf::from);
+    let fsr = fsr_dir.is_some();
+    if let Some(dir) = fsr_dir {
+        println!("upscaler       AMD FidelityFX on the host ({}) in place of the title's", dir.display());
+        victory_hle::modules::ffx::use_host_fsr(dir);
+    }
+    if ffx_trace || dlss || fsr || std::env::var("VICTORY_FFX").is_ok_and(|v| v == "1") {
         victory_hle::modules::ffx::install(ffx_trace, None);
         println!("fidelityfx     answered by victory (trace {ffx_trace})");
     }
