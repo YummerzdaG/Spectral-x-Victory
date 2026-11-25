@@ -709,9 +709,12 @@ impl<'a> Lower<'a> {
                     )
                 } else if insts().any(|i| i.name().contains("permute")) {
                     Some("ds_permute across the halves of a wave64 on a host without 64-lane waves")
-                } else if !n.is_multiple_of(64)
+                } else if !(n.is_multiple_of(64) || n <= 32)
                     && !(0..p.blocks.len()).all(|b| super::wave::sections(p, b).is_empty())
                 {
+                    // (A group of 32 threads or fewer is the lower half
+                    // alone: its one host wave holds the whole console
+                    // wave, and a section's results are that wave's own.)
                     Some("a whole-wave section of a wave64 on a host without 64-lane waves")
                 } else {
                     None
@@ -1288,7 +1291,11 @@ impl<'a> Lower<'a> {
                 )
             }
         };
-        if self.console_cf && self.split {
+        let halves = self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() > 32);
+        if self.console_cf && self.split && halves {
             // The halves exchange dwords: a float goes as its bits. (The
             // console adds a wave's floats in its own order, the host's
             // wave operations in theirs, and the halves' sums are added

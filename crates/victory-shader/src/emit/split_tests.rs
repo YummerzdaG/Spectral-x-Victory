@@ -725,8 +725,9 @@ fn masked_whole_wave_sum_straddles_the_halves() {
     });
 }
 
-/// A whole-wave section crosses the halves only in a group of exactly one
-/// console wave: with a partial upper half, or none, it still stops.
+/// A whole-wave section crosses the halves only in groups of whole console
+/// waves: with a partial upper half it still stops. A group of the lower
+/// half alone translates (see the test below).
 #[test]
 fn whole_wave_sections_in_partial_groups_still_stop() {
     let nvidia = super::Target {
@@ -736,15 +737,31 @@ fn whole_wave_sections_in_partial_groups_still_stop() {
     let mut body = reduction_scan(37, 0x80);
     body.push(0x7E04_020A); // v_mov_b32 v2, s10
     assert!(emit_for(&program(&body, 64), nvidia).is_ok());
-    for threads in [48, 32] {
-        assert_eq!(
-            emit_for(&program(&body, threads), nvidia),
-            Err(crate::ShaderError::Unsupported {
-                offset: 0,
-                what: "a whole-wave section of a wave64 on a host without 64-lane waves",
-            }),
-            "{threads} threads"
-        );
+    assert!(emit_for(&program(&body, 32), nvidia).is_ok());
+    assert_eq!(
+        emit_for(&program(&body, 48), nvidia),
+        Err(crate::ShaderError::Unsupported {
+            offset: 0,
+            what: "a whole-wave section of a wave64 on a host without 64-lane waves",
+        })
+    );
+}
+
+/// A wave64 program in groups of 32 threads: the lower half is the whole
+/// group (the console's upper lanes are inactive and hold the identity), so
+/// a reduction over the console wave is the one host wave's own: the sum of
+/// the lane ids 0..31, their maximum, minimum and bitwise or.
+#[test]
+fn whole_wave_reductions_in_a_group_of_the_lower_half() {
+    for (label, opcode, ident, want) in [
+        ("v_add_nc_u32", 37, 0x80, 496),
+        ("v_max_u32", 20, 0x80, 31),
+        ("v_min_u32", 19, 0xC1, 0),
+        ("v_or_b32", 28, 0x80, 31),
+    ] {
+        let mut body = reduction_scan(opcode, ident);
+        body.push(0x7E04_020A); // v_mov_b32 v2, s10
+        console_flow_case(&format!("lower-half {label}"), &body, 32, |_| want);
     }
 }
 
