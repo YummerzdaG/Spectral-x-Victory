@@ -1016,6 +1016,39 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_PLAIN_FLOATS`: which of the console's f32 corner rules are left to the host's own
+/// arithmetic instead of being rebuilt from compares and selects around every such operation
+/// (a set of bits; unset or unreadable: none, the exact translation):
+/// - `1`: `v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32` multiply as IEEE does. What
+///   changes: 0 times infinity or NaN is NaN where the console gives 0, and a zero product
+///   keeps its sign where the console gives +0.
+/// - `2`: `v_max_f32`, `v_min_f32`, `v_max3_f32`, `v_min3_f32`, `v_med3_f32` are the host's
+///   FMax/FMin of the operands as they are. What changes: a denormal operand is not read as
+///   zero, of two zeros of different sign either may come back, and a NaN among a median's
+///   operands gives what FMax/FMin make of it instead of the minimum of the three.
+///
+/// For measuring what those rules cost on the card. Part of the translation: the shader cache
+/// keys on it (`victory-gpu`'s does).
+pub fn plain_floats() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_PLAIN_FLOATS.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("VICTORY_PLAIN_FLOATS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(0, |n| n & 3)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`plain_floats`], for its thread only.
+    pub(super) static TEST_PLAIN_FLOATS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// What [`set_host_max_wave`] was told (0: nothing).
 pub fn host_max_wave() -> u32 {
     #[cfg(test)]
@@ -3317,6 +3350,15 @@ impl<'a> Lower<'a> {
         self.max_min_flushed(max, a, b)
     }
 
+    /// [`Self::max_min`] of f32 operands; the host's FMax/FMin alone with
+    /// `VICTORY_PLAIN_FLOATS` bit 2 ([`plain_floats`]).
+    fn max_min_f32(&mut self, max: bool, a: V, b: V) -> V {
+        if plain_floats() & 2 != 0 {
+            return self.binary(if max { 35 } else { 36 }, a, b);
+        }
+        self.max_min(max, a, b)
+    }
+
     /// [`Self::max_min`] of operands without denormals.
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
@@ -3454,6 +3496,12 @@ impl<'a> Lower<'a> {
     /// among them the hardware gives the minimum of the three instead (the
     /// host's minimum skips NaNs, so that is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
+        if plain_floats() & 2 != 0 {
+            let lo = self.binary(36, a, b);
+            let hi = self.binary(35, a, b);
+            let t = self.binary(36, hi, third);
+            return self.binary(35, lo, t);
+        }
         let c = self.cur;
         let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
         let lo = self.max_min_flushed(false, a, b);
@@ -3528,6 +3576,9 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        if plain_floats() & 1 != 0 {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -7007,8 +7058,8 @@ impl<'a> Lower<'a> {
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
                     "v_mul_legacy_f32" => self.legacy_mul(a, bb),
-                    "v_max_f32" => self.max_min(true, a, bb),
-                    _ => self.max_min(false, a, bb),
+                    "v_max_f32" => self.max_min_f32(true, a, bb),
+                    _ => self.max_min_f32(false, a, bb),
                 };
                 float(self, r)
             }
@@ -7207,12 +7258,12 @@ impl<'a> Lower<'a> {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let r = match name {
                     "v_max3_f32" => {
-                        let t = self.max_min(true, a, bb);
-                        self.max_min(true, t, cc)
+                        let t = self.max_min_f32(true, a, bb);
+                        self.max_min_f32(true, t, cc)
                     }
                     "v_min3_f32" => {
-                        let t = self.max_min(false, a, bb);
-                        self.max_min(false, t, cc)
+                        let t = self.max_min_f32(false, a, bb);
+                        self.max_min_f32(false, t, cc)
                     }
                     _ => self.med3(a, bb, cc),
                 };
