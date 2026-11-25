@@ -84,6 +84,7 @@ mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
 mod diff_tests;
+mod group_reach;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
@@ -474,6 +475,37 @@ pub fn emit(
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
+                }
+                // `VICTORY_GROUP_REACH=last`: no exact form above made it. Once more with
+                // [`ir::group_reach`] on, built again from its code (a lane pair that parks
+                // a lane mask may now move as a pair), in the forms above and their order.
+                // Only what would stop here or go on to an approximate form gets this far,
+                // so nothing an exact form made today changes.
+                if ir::group_reach_last() {
+                    let again = ir::with_group_reach(|| {
+                        let p = crate::spill::build(native)?;
+                        let mut last = Err(ShaderError::Unsupported { offset: 0, what: "no form with group reach" });
+                        for (name, q) in [
+                            ("without early-outs", ir::without_early_outs(&p)),
+                            ("without skips", ir::without_skips(&p, false)),
+                            ("without skips, scalars followed", ir::without_skips(&p, true)),
+                        ] {
+                            if let Some((q, st, io, res)) = form(q) {
+                                let r = emit_program(c, native, &q, &st, &io, &res);
+                                report(&format!("{name} (group reach)"), &r);
+                                if done(&r) {
+                                    return r;
+                                }
+                                last = r;
+                            }
+                        }
+                        last
+                    });
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                    // (what the refused attempts left behind)
+                    lower::take_needs();
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
