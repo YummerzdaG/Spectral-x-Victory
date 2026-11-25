@@ -908,7 +908,10 @@ impl<'a> Lanes<'a> {
     /// that a chain of `v_writelane_b32` filled (the compiler's SGPR spill
     /// slots): the scalar written to that lane, the writes to other lanes
     /// skipped. `v` itself when it is no such read; `None` when the chain
-    /// ends elsewhere (a phi, another write to the register).
+    /// ends elsewhere (another write to the register). A slot the program
+    /// fills on several paths is a phi of the register: every edge is
+    /// followed, and all must end at the same scalar, which no path may
+    /// compute again on its way to the read without spilling it again.
     fn spilled(&self, v: Value) -> Option<Value> {
         let lane = |op: Option<&Operand>| match op? {
             &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
@@ -928,26 +931,81 @@ impl<'a> Lanes<'a> {
         let (Some(&Operand::Vector { reg, .. }), Some(want)) = (f.src.first(), lane(f.src.get(1))) else {
             return Some(v);
         };
-        let mut slot = read.read(crate::ir::Reg::V(reg))?;
+        let start = read.read(crate::ir::Reg::V(reg))?;
         // Bounded: a spill slot's chain is the writes since the register was
         // last written whole.
-        for _ in 0..256 {
-            let write = def(slot).filter(|i| i.name() == "v_writelane_b32")?;
-            let Fields::Valu(w) = &write.fields else {
+        let mut found: Option<(Value, usize)> = None;
+        let mut joined = false;
+        let mut seen: Set<Value> = Set::default();
+        let mut todo = vec![start];
+        let mut joins = 0;
+        while let Some(mut slot) = todo.pop() {
+            joins += 1;
+            if joins > 64 {
                 return None;
-            };
-            let Some(&Operand::Vector { reg: to, .. }) = w.dst.as_ref() else {
-                return None;
-            };
-            if lane(w.src.get(1))? == want {
-                let Some(&Operand::Scalar { code, .. }) = w.src.first() else {
+            }
+            let mut steps = 0;
+            loop {
+                steps += 1;
+                if steps > 256 {
+                    return None;
+                }
+                if let Some(&(b, i)) = self.phis.get(&slot) {
+                    joined = true;
+                    if seen.insert(slot) {
+                        todo.extend(self.p.blocks[b].phis[i].args.iter().copied());
+                    }
+                    break;
+                }
+                let &(wb, _) = self.defs.get(&slot)?;
+                let write = def(slot).filter(|i| i.name() == "v_writelane_b32")?;
+                let Fields::Valu(w) = &write.fields else {
                     return None;
                 };
-                return write.read(crate::ir::Reg::S(code));
+                let Some(&Operand::Vector { reg: to, .. }) = w.dst.as_ref() else {
+                    return None;
+                };
+                if lane(w.src.get(1))? == want {
+                    let Some(&Operand::Scalar { code, .. }) = w.src.first() else {
+                        return None;
+                    };
+                    let s = write.read(crate::ir::Reg::S(code))?;
+                    match found {
+                        None => found = Some((s, wb)),
+                        Some(f) if f == (s, wb) => {}
+                        Some(_) => return None,
+                    }
+                    break;
+                }
+                slot = write.read(crate::ir::Reg::V(to))?;
             }
-            slot = write.read(crate::ir::Reg::V(to))?;
         }
-        None
+        let (s, wb) = found?;
+        if joined {
+            // The lane holds the scalar as of the write's last run: the
+            // scalar's own block must not reach the read around the write
+            // (a loop computing it again, the slot left stale).
+            let rb = self.defs.get(&v)?.0;
+            let sb = match (self.defs.get(&s), self.phis.get(&s)) {
+                (Some(&(b, _)), _) | (None, Some(&(b, _))) => b,
+                (None, None) => return None,
+            };
+            if sb != wb {
+                let mut reach = vec![false; self.p.blocks.len()];
+                let mut todo = vec![sb];
+                reach[wb] = true;
+                while let Some(b) = todo.pop() {
+                    if b == rb {
+                        return None;
+                    }
+                    if std::mem::replace(&mut reach[b], true) {
+                        continue;
+                    }
+                    todo.extend(self.p.blocks[b].exit.successors());
+                }
+            }
+        }
+        Some(s)
     }
 
     /// A mask joined by phis at a block entry, and whether a mask coming in
@@ -1449,6 +1507,46 @@ mod tests {
         // Lane 5 holds a constant, not a mask derived from a compare.
         let other = insts[4].write(Reg::S(7)).unwrap();
         assert!(!s.masks.contains_key(&other));
+    }
+
+    #[test]
+    fn a_spill_slot_joined_after_a_branch_keeps_its_mask() {
+        // The slot's register is a phi where the read is: one path wrote
+        // another lane of it. Every path still ends at the one write of
+        // lane 4.
+        let words = |other: [u32; 2]| {
+            [
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0xD761_0001,
+                0x0001_086A, // v_writelane_b32 v1, vcc_lo, 4
+                0xBF88_0002, // s_cbranch_execz over the next instruction
+                other[0],
+                other[1],
+                0xD760_0006,
+                0x0001_0901, // v_readlane_b32 s6, v1, 4
+                0xD501_0002,
+                0x0019_00F2, // v_cndmask_b32 v2, 1.0, 0, s6
+                S_ENDPGM,
+            ]
+        };
+        // v_writelane_b32 v1, 0, 5 (another lane)
+        let p = build(&words([0xD761_0001, 0x0001_0A80]), false);
+        let s = structure_spills(&p).unwrap();
+        let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        let last = p.blocks.iter().rposition(|b| !b.insts.is_empty()).unwrap();
+        let read = &p.blocks[last].insts[0];
+        assert_eq!(read.name(), "v_readlane_b32");
+        assert_eq!(p.blocks[last].preds.len(), 2);
+        let read = read.write(Reg::S(6)).unwrap();
+        assert!(s.masks.contains_key(&read));
+        assert_eq!(s.masks.get(&read), s.masks.get(&cmp));
+        // v_writelane_b32 v1, 0, 4: the lane differs by path, no one mask.
+        let p = build(&words([0xD761_0001, 0x0001_0880]), false);
+        let s = structure_spills(&p).unwrap();
+        let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
+        let last = p.blocks.iter().rposition(|b| !b.insts.is_empty()).unwrap();
+        let read = p.blocks[last].insts[0].write(Reg::S(6)).unwrap();
+        assert_ne!(s.masks.get(&read), s.masks.get(&cmp));
     }
 
     #[test]
