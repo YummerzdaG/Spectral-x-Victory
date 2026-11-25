@@ -5972,6 +5972,8 @@ impl Meter {
         let slow = crate::watch::slow_asks();
         #[cfg(feature = "diagnostics")]
         let sources = crate::watch::sources().map(|v| v as f64 / frames);
+        #[cfg(feature = "diagnostics")]
+        let known_view = crate::watch::KNOWN_VIEW.swap(0, Ordering::Relaxed) as f64 / frames;
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
@@ -6024,9 +6026,10 @@ impl Meter {
             {
                 let n = sources;
                 tracing::info!(
-                    "write-watch askings per frame by source (count / ms; refused in brackets): runs asked ahead {:.0} / {:.1} [{:.0} / {:.1}], lone ranges {:.0} / {:.1} [{:.0} / {:.1}], writes {:.0} / {:.1} [{:.0} / {:.1}], echo {:.0} / {:.1} [{:.0} / {:.1}]",
+                    "write-watch askings per frame by source (count / ms; refused in brackets): runs asked ahead {:.0} / {:.1} [{:.0} / {:.1}], lone ranges {:.0} / {:.1} [{:.0} / {:.1}], writes {:.0} / {:.1} [{:.0} / {:.1}], echo {:.0} / {:.1} [{:.0} / {:.1}]; not asked, known guarded view memory {:.0} (VICTORY_VIEW_SKIP=1)",
                     n[0], n[8] / 1e3, n[1], n[9] / 1e3, n[2], n[10] / 1e3, n[3], n[11] / 1e3,
-                    n[4], n[12] / 1e3, n[5], n[13] / 1e3, n[6], n[14] / 1e3, n[7], n[15] / 1e3
+                    n[4], n[12] / 1e3, n[5], n[13] / 1e3, n[6], n[14] / 1e3, n[7], n[15] / 1e3,
+                    known_view
                 );
             }
             if crate::shadow::cards() {

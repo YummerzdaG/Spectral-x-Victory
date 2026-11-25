@@ -68,6 +68,20 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+
+/// [`AHEAD_GAP`], or `VICTORY_ASK_GAP_MB` (in MB) if set: ranges closer than
+/// it are one asking. A wider gap makes fewer kernel askings a submission
+/// (each takes the process's address-space lock, which the runtime's
+/// remaps also need) over more pages between the ranges.
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_ASK_GAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |mb| (mb << 20) / PAGE)
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -103,7 +117,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + ahead_gap()
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -416,20 +430,30 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory the guards already hold cannot be write-watched: the
+    // kernel asking would only fail. Copies of it are flushed many times a
+    // frame, each time paying that failed call before the guards answer
+    // (`VICTORY_VIEW_SKIP=1`, [`known_view`]).
+    let known = guarded && known_view(first * PAGE);
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
-    j.resets += 1;
+    let failed = known
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+    j.resets += u64::from(!known);
     #[cfg(feature = "diagnostics")]
-    tally(SRC_WRITES, failed, started);
+    if known {
+        KNOWN_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        tally(SRC_WRITES, failed, started);
+    }
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -468,6 +492,27 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Whether the block holding `start` is view memory the guards already
+/// hold (read-only by our hand, or noted absent), so that asking the
+/// kernel's write watch about it can only fail: `VICTORY_VIEW_SKIP=1`
+/// (off by default here). Ported by hand from fxceless/victory-fork
+/// 9376fd60 (pull request #670 by Jonirulah), where it is on by default
+/// (`VICTORY_VIEW_ASK=1` asks anyway).
+fn known_view(start: usize) -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SKIP.get_or_init(|| std::env::var_os("VICTORY_VIEW_SKIP").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let g = guards();
+    let first = start / BLOCK;
+    g.protected.contains(&first) || g.absent.contains(&first)
+}
+
+/// Since the last frame line: [`writes`] askings not made because the
+/// range's first block is known guarded view memory ([`known_view`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) static KNOWN_VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct Guards {
     /// Blocks we made read-only.
