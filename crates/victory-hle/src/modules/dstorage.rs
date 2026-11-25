@@ -145,7 +145,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
     WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
@@ -260,6 +262,118 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Which file object this is, for the workers' own handles on it
+    /// ([`unbuffered`]); never used again.
+    id: u64,
+}
+
+/// `VICTORY_DSTORAGE_UNBUFFERED=1` (off by default): the storage files are
+/// read without the system's file cache, as the console's storage reads
+/// them. Through the cache, a title that streams 100 to 900 MB a second
+/// turns that much of the PC's memory over each second (standby pages
+/// taken and given back, 200,000 to 450,000 page-ins a second in a
+/// cutscene), beside its own mapping and unmapping of memory, which then
+/// took 0.1 to 3 ms a call against 3 to 10 us in a quiet process
+/// (lod-streaming 11-25).
+fn unbuffered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_UNBUFFERED").is_some_and(|v| v == "1"))
+}
+
+/// The sector size unbuffered reads are made in (a multiple of every
+/// disk's own).
+const SECTOR: usize = 4096;
+
+/// A worker's buffer for unbuffered reads: sector-aligned, grown as needed.
+struct Sectors {
+    at: *mut u8,
+    len: usize,
+}
+
+impl Sectors {
+    /// `len` bytes (a multiple of [`SECTOR`]) of the buffer.
+    fn bytes(&mut self, len: usize) -> &mut [u8] {
+        if len == 0 {
+            return &mut [];
+        }
+        if self.len < len {
+            self.free();
+            let layout = std::alloc::Layout::from_size_align(len, SECTOR).expect("a sector-aligned size");
+            // SAFETY: a non-zero size.
+            let at = unsafe { std::alloc::alloc(layout) };
+            assert!(!at.is_null(), "no memory for a storage read of {len} bytes");
+            (self.at, self.len) = (at, len);
+        }
+        // SAFETY: `self.len >= len` bytes of ours.
+        unsafe { std::slice::from_raw_parts_mut(self.at, len) }
+    }
+
+    fn free(&mut self) {
+        if !self.at.is_null() {
+            let layout = std::alloc::Layout::from_size_align(self.len, SECTOR).expect("as allocated");
+            // SAFETY: allocated with this layout.
+            unsafe { std::alloc::dealloc(self.at, layout) };
+            (self.at, self.len) = (std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+impl Drop for Sectors {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+thread_local! {
+    static SECTORS: std::cell::RefCell<Sectors> = const { std::cell::RefCell::new(Sectors { at: std::ptr::null_mut(), len: 0 }) };
+    /// This worker's own unbuffered handles, by [`File::id`] (`None`: the
+    /// file system refused one, and the shared handle is read).
+    static DIRECT: std::cell::RefCell<HashMap<u64, Option<std::fs::File>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Fills `out` from the file at `offset` through this worker's own
+/// unbuffered handle on it: the sectors that hold the bytes are read into
+/// the worker's aligned buffer and the bytes copied out. `None` if the file
+/// cannot be opened that way (the caller reads the shared handle).
+fn read_direct(state: &File, offset: u64, out: &mut [u8]) -> Option<Result<(), HRESULT>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    DIRECT.with(|direct| {
+        let mut direct = direct.borrow_mut();
+        let file = direct
+            .entry(state.id)
+            .or_insert_with(|| {
+                // SAFETY: a handle the title's file object keeps open.
+                let handle =
+                    unsafe { ReOpenFile(state.file.as_raw_handle().cast(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING) };
+                // SAFETY: a handle we just opened and nobody else owns.
+                (handle as isize != -1 && !handle.is_null()).then(|| unsafe { std::fs::File::from_raw_handle(handle.cast()) })
+            })
+            .as_ref()?;
+        let start = offset - offset % SECTOR as u64;
+        let lead = (offset - start) as usize;
+        let want = lead + out.len();
+        Some(SECTORS.with(|sectors| {
+            let mut sectors = sectors.borrow_mut();
+            let buffer = sectors.bytes(want.next_multiple_of(SECTOR));
+            let mut done = 0;
+            while done < want {
+                // Whole sectors from a sector's start; a count that is not
+                // whole sectors is the file's end.
+                match file.seek_read(&mut buffer[done..], start + done as u64) {
+                    Ok(0) => return Err(END_OF_FILE),
+                    Ok(n) => done += n,
+                    Err(error) => return Err(from_win32(&error)),
+                }
+                if done % SECTOR != 0 && done < want {
+                    return Err(END_OF_FILE);
+                }
+            }
+            out.copy_from_slice(&buffer[lead..want]);
+            Ok(())
+        }))
+    })
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -422,7 +536,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `VICTORY_DSTORAGE_WORKERS=<n>` sets their number (1 to 64).
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -499,6 +618,7 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         let started = std::time::Instant::now();
         let result = execute(&job.request);
+        kept_after();
         walls_request(&job.request, &result, started);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
@@ -535,6 +655,8 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                kept_mb = KEPT_NOW.load(Ordering::Relaxed) >> 20,
+                kept_over = KEPT_OVER.swap(0, Ordering::Relaxed),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -833,6 +955,81 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// `VICTORY_DSTORAGE_KEEP=1` (off by default): a worker keeps the buffers it
+/// reads a request's source into, inflates into before unpacking, and
+/// fills before a destination that is not one run of pages, from one
+/// request to the next. Without it each request allocates and frees them:
+/// while the title streams that is some thousand allocations a second on
+/// 32 workers, and with more threads ready to run than the PC has cores,
+/// threads that allocate and free memory make every mapping and unmapping
+/// in the process wait (measured apart from the game, lod\remap_native.rs:
+/// MapViewOfFile3 of 64 KiB 1.7 us alone, 880 to 2,900 us beside 48 to 96
+/// such threads; in the game 100 to 560 us, 1,000 to 8,000 times a frame).
+fn keep_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// The most a worker keeps of each of its three buffers from one request
+/// to the next (`VICTORY_DSTORAGE_KEEP_MB`, 8): a larger one is freed when
+/// its request is done, as without [`keep_buffers`]. The 32 workers so
+/// keep 768 MiB at the very most, whatever the title asks for; without
+/// this each kept its largest ever. The 5 s line says what they hold
+/// (`kept_mb`) and how many requests had a buffer above this (`kept_over`).
+fn keep_most() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_KEEP_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(8) << 20
+    })
+}
+
+/// Bytes the workers' kept buffers hold now; and requests since the last
+/// 5 s line that had a buffer above [`keep_most`].
+static KEPT_NOW: AtomicU64 = AtomicU64::new(0);
+static KEPT_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// After a worker's request: frees its kept buffers that grew past
+/// [`keep_most`] and counts what it holds.
+fn kept_after() {
+    if !keep_buffers() {
+        return;
+    }
+    let (mut now, mut over) = (0, false);
+    let mut one = |buffer: &mut Vec<u8>| {
+        if buffer.capacity() > keep_most() {
+            *buffer = Vec::new();
+            over = true;
+        }
+        now += buffer.capacity();
+    };
+    KEPT.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        one(&mut kept.0);
+        one(&mut kept.1);
+    });
+    KEPT_OUT.with(|out| one(&mut out.borrow_mut()));
+    if over {
+        KEPT_OVER.fetch_add(1, Ordering::Relaxed);
+    }
+    let was = KEPT_HELD.replace(now);
+    if now >= was {
+        KEPT_NOW.fetch_add((now - was) as u64, Ordering::Relaxed);
+    } else {
+        KEPT_NOW.fetch_sub((was - now) as u64, Ordering::Relaxed);
+    }
+}
+
+thread_local! {
+    /// What this worker's kept buffers held after its last request
+    /// ([`kept_after`]).
+    static KEPT_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A worker's kept buffers: the source read from the file, and what
+    /// zlib inflates before BCPack ([`keep_buffers`]).
+    static KEPT: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// And the bytes of a destination that is not one run of pages.
+    static KEPT_OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -884,6 +1081,40 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if keep_buffers() {
+        return KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let (source, packed) = &mut *kept;
+            let source: &[u8] = if options & MEMORY_SOURCE != 0 {
+                // SAFETY: the title's source holds `source_size` bytes until completion.
+                unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
+            } else {
+                let n = request.source_size as usize;
+                if source.len() < n {
+                    source.resize(n, 0);
+                }
+                read_into(request, &mut source[..n]).map_err(|hr| fail(hr, "reading the source"))?;
+                &source[..n]
+            };
+            // The console's order: zlib first, then BCPack.
+            let source: &[u8] = if bc != 0 && options & ZLIB != 0 {
+                let n = request.intermediate_size as usize;
+                if packed.len() < n {
+                    packed.resize(n, 0);
+                }
+                let n = inflate(source, &mut packed[..n]).map_err(|hr| fail(hr, "zlib"))?;
+                &packed[..n]
+            } else {
+                source
+            };
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        });
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1021,10 +1252,15 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &state.file;
     let started = std::time::Instant::now();
+    if unbuffered()
+        && let Some(result) = read_direct(state, request.offset, out)
+    {
+        READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return result;
+    }
     let mut done = 0;
     let result = loop {
         if done == out.len() {
@@ -1083,8 +1319,22 @@ fn into_destination(
         super::xmem::pages_written(pages, offset, len);
         return filled;
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    // This worker's kept buffer ([`keep_buffers`]) or a new one; a kept one
+    // goes back when the request is done.
+    struct Out(Vec<u8>, bool);
+    impl Drop for Out {
+        fn drop(&mut self) {
+            if self.1 {
+                KEPT_OUT.set(std::mem::take(&mut self.0));
+            }
+        }
+    }
+    let mut out = Out(if keep_buffers() { KEPT_OUT.take() } else { Vec::new() }, keep_buffers());
+    // As a new buffer is: zeros where `fill` writes nothing.
+    out.0.clear();
+    out.0.resize(len, 0);
+    let data = &mut out.0;
+    let n = fill(data)?;
     // A page the title has just made, or a view the host refuses for a
     // moment, comes right a little later: the write is tried again before
     // the request fails (`VICTORY_DSTORAGE_RETRIES`, 12 tries, about 0.9 s
