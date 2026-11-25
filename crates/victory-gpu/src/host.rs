@@ -5819,6 +5819,17 @@ impl Meter {
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
             }
+            let [taken, waited, held] =
+                [0, 1, 2].map(|i| crate::watch::REMAPPINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [reads, read_held] = [0, 1].map(|i| crate::watch::READINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if taken > 0.0 {
+                tracing::info!(
+                    "title memory remapped per frame: {taken:.0} times, {:.1} ms waiting for reads in place to end, {:.1} ms held; reads in place {reads:.0}, holding it {:.1} ms (all threads)",
+                    waited / 1000.0,
+                    held / 1000.0,
+                    read_held / 1000.0
+                );
+            }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left > 0.0 {
                 tracing::info!(

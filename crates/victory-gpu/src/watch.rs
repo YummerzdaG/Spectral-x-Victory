@@ -779,25 +779,53 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, std::time::Instant);
+
+/// Since the last frame-rate line: times the runtime took the remapping
+/// lock, microseconds it waited for it, and microseconds it held it (what
+/// texture refreshes wait behind: "waiting for title memory to hold still").
+pub static REMAPPINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        REMAPPINGS[2].fetch_add(self.1.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// The runtime is about to map, unmap or move physical pages of title
 /// memory: until what it returns is dropped, no read of title memory in
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
-    Remapping(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    use std::sync::atomic::Ordering::Relaxed;
+    let asked = std::time::Instant::now();
+    let guard = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    REMAPPINGS[0].fetch_add(1, Relaxed);
+    REMAPPINGS[1].fetch_add(asked.elapsed().as_micros() as u64, Relaxed);
+    Remapping(guard, std::time::Instant::now())
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>, std::time::Instant);
+
+/// Since the last frame-rate line: reads in place that held the lock, and
+/// microseconds they held it (what a remapping waits behind).
+pub static READINGS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        READINGS[0].fetch_add(1, Relaxed);
+        READINGS[1].fetch_add(self.1.elapsed().as_micros() as u64, Relaxed);
+    }
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now())
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -805,8 +833,8 @@ pub fn title_memory_reading() -> Reading {
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
     match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
+        Ok(guard) => Some(Reading(guard, std::time::Instant::now())),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner(), std::time::Instant::now())),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }

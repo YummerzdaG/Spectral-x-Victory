@@ -639,14 +639,19 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    let base = address as usize;
     let mut physical = physical();
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
+    map_pages(&mut physical, address, n, pages)
+}
+
+/// [`XMemMapPhysicalPages`] with both locks held by the caller.
+fn map_pages(physical: &mut Physical, address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
+    let base = address as usize;
+    unmap(physical, base, n * PAGE);
     if pages.is_null() {
         return address;
     }
@@ -668,12 +673,21 @@ pub extern "system" fn XMemMapPhysicalPages(
                 })
             })
             .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+        if !map(physical, base + i * PAGE, run * PAGE, first) {
             return std::ptr::null_mut();
         }
         i += run;
     }
     address
+}
+
+/// `VICTORY_SCATTER_ONE_LOCK=1` (off by default): a scatter call takes the
+/// page table and the remapping lock once for all its pages, not once per
+/// page; texture refreshes read in place wait for each taking of the
+/// remapping lock (lod-streaming 11-25).
+fn scatter_one_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCATTER_ONE_LOCK").is_some_and(|v| v == "1"))
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
@@ -686,6 +700,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let mut held = scatter_one_lock().then(|| (physical(), victory_gpu::title_memory_remapping()));
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -698,7 +713,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
                 },
             )
         };
-        if XMemMapPhysicalPages(address, 1, page).is_null() {
+        let mapped = match held.as_mut() {
+            Some((physical, _)) => map_pages(physical, address, 1, page),
+            None => XMemMapPhysicalPages(address, 1, page),
+        };
+        if mapped.is_null() {
             return 0;
         }
     }
