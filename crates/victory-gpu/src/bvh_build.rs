@@ -68,9 +68,12 @@ enum C {
     TopUs,
     RehydrateUs,
     LongestUs,
+    Updates,
+    SameInput,
+    Reused,
 }
 
-const NAMES: [&str; 15] = [
+const NAMES: [&str; 18] = [
     "bottom",
     "top",
     "rehydrated",
@@ -86,9 +89,46 @@ const NAMES: [&str; 15] = [
     "top_us",
     "rehydrate_us",
     "longest_us",
+    "updates",
+    "same_input",
+    "reused",
 ];
 
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// `VICTORY_BVH_REUSE=1`: a bottom level built again at the same destination
+/// from the same triangles is not built and written again, while the header
+/// there is still the one written last time (the title's per-frame rebuilds
+/// of meshes that did not move). Off by default.
+fn reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// Per bottom-level destination: the hash of the triangles last built
+/// there and of the header written.
+static LAST: Mutex<Option<std::collections::HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+
+/// FNV-1a over 64-bit words.
+fn fnv(words: impl IntoIterator<Item = u64>) -> u64 {
+    words.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, w| (h ^ w).wrapping_mul(0x100_0000_01b3))
+}
+
+fn triangles_hash(tris: &[Triangle]) -> u64 {
+    fnv(tris.iter().flat_map(|t| {
+        let v = t.v.as_flattened();
+        let mut w = [0u64; 6];
+        for (i, pair) in v.chunks(2).enumerate() {
+            w[i] = u64::from(pair[0].to_bits()) | pair.get(1).map_or(0, |f| u64::from(f.to_bits()) << 32);
+        }
+        w[5] = u64::from(t.geometry) | u64::from(t.flags) << 32 ^ u64::from(t.primitive) << 40;
+        w
+    }))
+}
+
+fn header_hash(b: &[u8]) -> u64 {
+    fnv(b.iter().take(64).map(|&x| u64::from(x)))
+}
 
 fn add(c: C, n: u64) {
     COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
@@ -583,14 +623,34 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
             out
         });
     } else {
+        if flags & 0x4 != 0 {
+            add(C::Updates, 1);
+        }
         at_submission(hl, C::BottomUs, dest, size, move || {
             match triangles(&geoms) {
                 Ok(tris) => {
                     add(C::Triangles, tris.len() as u64);
+                    let input = triangles_hash(&tris);
+                    let last = LAST
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .and_then(|m| m.get(&dest).copied());
+                    if let Some((_, header)) = last.filter(|&(h, _)| h == input) {
+                        add(C::SameInput, 1);
+                        if reuse() && title(dest, 64).is_some_and(|b| header_hash(&b) == header) {
+                            add(C::Reused, 1);
+                            return None;
+                        }
+                    }
                     let out = xdxr::build_blas(&tris);
                     if let Some(o) = &out {
                         built(C::Bottom);
                         check(0, o);
+                        LAST.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert_with(Default::default)
+                            .insert(dest, (input, header_hash(o)));
                     }
                     out
                 }
@@ -702,6 +762,23 @@ pub fn copy(list: *mut u8, dst: u64, src: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The reuse key changes with any vertex, the geometry or the flags.
+    #[test]
+    fn the_triangle_hash_sees_every_field() {
+        let t = Triangle { v: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], geometry: 0, flags: 1, primitive: 0 };
+        let base = triangles_hash(&[t]);
+        assert_eq!(base, triangles_hash(&[t]));
+        for k in 0..9 {
+            let mut m = t;
+            m.v[k / 3][k % 3] += 0.5;
+            assert_ne!(base, triangles_hash(&[m]), "vertex float {k}");
+        }
+        assert_ne!(base, triangles_hash(&[Triangle { geometry: 1, ..t }]));
+        assert_ne!(base, triangles_hash(&[Triangle { flags: 0, ..t }]));
+        assert_ne!(base, triangles_hash(&[Triangle { primitive: 3, ..t }]));
+        assert_ne!(base, triangles_hash(&[t, t]));
+    }
 
     /// A 256-byte aligned heap buffer standing in for title memory.
     struct Title(Vec<u8>, usize);
