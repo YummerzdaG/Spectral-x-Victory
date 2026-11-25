@@ -1592,8 +1592,9 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// [`CARD_COMPARE`] with a group of 64 threads per piece
 /// (`VICTORY_CARD_HASH_WIDE=1`, [`wide_hash`]): each thread hashes 1 KiB
 /// of the piece (64 steps of 16 bytes, where the narrow shader's one
-/// thread takes 4,096), and the group's first thread folds the 64 lane
-/// hashes in lane order into the piece's hash. Another hash function than
+/// thread takes 4,096; the last thread also the 16 bytes a piece has more
+/// when the copy's skew is not a multiple of 16), and the group's first
+/// thread folds the 64 lane hashes in lane order into the piece's hash. Another hash function than
 /// the narrow one's: the store and the compare of a run use the same one.
 pub(crate) const CARD_COMPARE_WIDE: &str = r#"
 #define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
@@ -1620,7 +1621,9 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
     uint from = lo + lane * 1024u;
-    uint to = min(from + 1024u, hi);
+    // The last lane takes the span's end too: a copy that does not start
+    // on 16 bytes has 16 more bytes per piece than 64 lanes of 1 KiB.
+    uint to = lane == 63u ? hi : min(from + 1024u, hi);
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ lane;
     [loop]
     for (uint at = from; at < to; at += 16u) {
