@@ -705,10 +705,27 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
+        card_compare_on_warp(crate::host::CARD_COMPARE, |pieces| pieces.div_ceil(64), PIECE_SPOT);
+    }
+
+    /// The same for the wide compare (`VICTORY_CARD_HASH_WIDE=1`), at a
+    /// byte in the middle of a piece, in its last 16 bytes, and in its
+    /// first: every lane's bytes count.
+    #[test]
+    fn warp_wide_card_compare_flags_what_the_narrow_one_flags() {
+        for spot in [PIECE_SPOT, (64 << 10) - 1, 0, 1024 * 37 + 5] {
+            card_compare_on_warp(crate::host::CARD_COMPARE_WIDE, |pieces| pieces, spot);
+        }
+    }
+
+    /// Where in the second piece the compare tests change a byte.
+    const PIECE_SPOT: usize = 1234;
+
+    fn card_compare_on_warp(source: &str, groups: fn(u32) -> u32, spot: usize) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        let compare = compile_cs(&warp.device, source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -734,13 +751,13 @@ void main() {
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
+                warp.list.Dispatch(groups(PIECES), 1, 1);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
             [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() })
         };
-        let at = PIECE + 1234;
+        let at = PIECE + spot;
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
         // 0: the hashes are stored, nothing is flagged.
