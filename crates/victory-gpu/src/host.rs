@@ -434,15 +434,18 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns the card's busy share by this count (percent), for
+/// the title bar.
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+        busy
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -5901,6 +5904,10 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// The process's processor time and the wall clock at the last caption
+    /// ([`process_clock`]), and the logical processors.
+    clock: (u64, u64),
+    cores: usize,
 }
 
 impl Meter {
@@ -5914,6 +5921,11 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            clock: {
+                let (cpu, _, now) = process_clock();
+                (cpu, now)
+            },
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
     }
 
@@ -5979,7 +5991,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
         late_line(frames);
-        card_clock_line(frames, ms);
+        let busy = card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -6160,9 +6172,18 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
+        let (cpu_time, created, now) = process_clock();
+        let (cpu_then, then) = std::mem::replace(&mut self.clock, (cpu_time, now));
+        let shown = Shown {
+            fps,
+            ms,
+            gpu: busy,
+            cpu: cpu_percent(cpu_time.saturating_sub(cpu_then), now.saturating_sub(then), self.cores),
+            ram_mb: commit_bytes() >> 20,
+            draws,
+            up_s: now.saturating_sub(created) / 10_000_000,
+        };
+        let text = caption_text(caption, &shown);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest text when free.
@@ -6185,6 +6206,164 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+/// The name in the window's title bar. Only there: crates, the program,
+/// switches, paths and logs keep theirs.
+const SHOWN_NAME: &str = "Spectral";
+
+/// What the title bar shows after the title's own text, once a second.
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    fps: f64,
+    ms: f64,
+    /// The card's busy share by the card's clock ([`card_clock_line`]), percent.
+    gpu: f64,
+    /// This process's processor time over the wall time, of all logical
+    /// processors, percent.
+    cpu: f64,
+    /// The process's private bytes (commit), MB.
+    ram_mb: u64,
+    draws: f64,
+    /// Seconds since the process started.
+    up_s: u64,
+}
+
+impl Shown {
+    fn text(&self) -> String {
+        let Shown {
+            fps,
+            ms,
+            gpu,
+            cpu,
+            ram_mb,
+            draws,
+            up_s,
+        } = *self;
+        format!(
+            "{SHOWN_NAME} | {fps:.0} fps {ms:.1} ms/frame | gpu {gpu:.0}% busy | cpu {cpu:.0}% | ram {ram_mb} MB | \
+             {draws:.0} draws/frame | up {}:{:02}",
+            up_s / 60,
+            up_s % 60
+        )
+    }
+}
+
+/// The title bar's text, NUL-terminated: the window's own text (the
+/// title's, kept), then ours. Our own window's text is not repeated.
+fn caption_text(own: &[u16], shown: &Shown) -> Vec<u16> {
+    let ours = shown.text();
+    let mut text: Vec<u16> = if own.is_empty() || own.iter().copied().eq(SHOWN_NAME.encode_utf16()) {
+        Vec::new()
+    } else {
+        own.iter().copied().chain(" | ".encode_utf16()).collect()
+    };
+    text.extend(ours.encode_utf16());
+    text.push(0);
+    text
+}
+
+/// Percent of all `cores` logical processors: `cpu` of processor time over
+/// `wall` of wall time (the same units).
+fn cpu_percent(cpu: u64, wall: u64, cores: usize) -> f64 {
+    if wall == 0 || cores == 0 {
+        return 0.0;
+    }
+    (100.0 * cpu as f64 / wall as f64 / cores as f64).clamp(0.0, 100.0)
+}
+
+/// This process's processor time so far (user + kernel), its start and the
+/// time now, all in 100 ns units.
+fn process_clock() -> (u64, u64, u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: our own process and valid out pointers.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
+        GetSystemTimeAsFileTime(&mut now);
+    }
+    let n = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (n(kernel) + n(user), n(created), n(now))
+}
+
+/// The process's private bytes (commit).
+fn commit_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.PagefileUsage as u64
+}
+
+#[cfg(test)]
+mod title_bar_tests {
+    use super::*;
+
+    fn shown() -> Shown {
+        Shown {
+            fps: 2.88,
+            ms: 347.14,
+            gpu: 54.4,
+            cpu: 12.6,
+            ram_mb: 13456,
+            draws: 5047.2,
+            up_s: 425,
+        }
+    }
+
+    fn text(own: &str, shown: &Shown) -> String {
+        let t = caption_text(&own.encode_utf16().collect::<Vec<_>>(), shown);
+        assert_eq!(t.last(), Some(&0));
+        String::from_utf16(&t[..t.len() - 1]).unwrap()
+    }
+
+    #[test]
+    fn the_title_bar_keeps_the_titles_text_and_shows_ours_after_it() {
+        assert_eq!(
+            text("Americas", &shown()),
+            "Americas | Spectral | 3 fps 347.1 ms/frame | gpu 54% busy | cpu 13% | ram 13456 MB | 5047 draws/frame | up 7:05"
+        );
+        // Our own window (no title window) and an empty text: ours alone.
+        for own in ["Spectral", ""] {
+            assert!(text(own, &shown()).starts_with("Spectral | 3 fps"), "{own}");
+        }
+        let long = Shown {
+            up_s: 3725,
+            ..shown()
+        };
+        assert!(text("Americas", &long).ends_with("| up 62:05"));
+    }
+
+    #[test]
+    fn processor_use_is_a_share_of_all_logical_processors() {
+        // 8 s of processor time in 1 s on 32 processors: a quarter.
+        assert_eq!(cpu_percent(80_000_000, 10_000_000, 32), 25.0);
+        assert_eq!(cpu_percent(5, 0, 32), 0.0);
+        assert_eq!(cpu_percent(50, 10, 2), 100.0);
+    }
+
+    #[test]
+    fn the_process_clock_moves_forward() {
+        let (cpu, created, now) = process_clock();
+        assert!(created > 0 && now >= created, "{created} {now}");
+        let mut x = 0u64;
+        for i in 0..2_000_000u64 {
+            x = x.wrapping_mul(31).wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        assert!(process_clock().0 >= cpu);
+        assert!(commit_bytes() > 0);
     }
 }
 
@@ -6734,7 +6913,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("Spectral"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
