@@ -90,6 +90,8 @@ mod intersect_tests;
 pub mod host;
 mod lower;
 mod own_bits;
+#[cfg(all(test, windows))]
+mod pops_tests;
 mod rect;
 mod sampler;
 #[cfg(all(test, windows))]

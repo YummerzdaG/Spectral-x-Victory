@@ -177,6 +177,27 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// The SGPR holding the collision wave id of a primitive-ordered pixel program
+/// (`DB_SHADER_CONTROL.PRIMITIVE_ORDERED_PIXEL_SHADER`): the one after the primitive mask,
+/// which follows the user data.
+fn pops_collision_sgpr(native: &NativeProgram) -> Option<u8> {
+    let StageIo::Ps { db_shader_control, .. } = &native.io else {
+        return None;
+    };
+    if db_shader_control & 1 << 16 == 0 {
+        return None;
+    }
+    let user = native
+        .layout
+        .iter()
+        .filter(|e| e.sgprs > 0)
+        .map(|e| u32::from(e.user_data) + e.sgprs)
+        .max()
+        .unwrap_or(0);
+    let prim_mask = u32::from(native.stage.user_sgpr(0)) + user;
+    u8::try_from(prim_mask + 1).ok()
+}
+
 /// The four words of a sampler given in the code.
 fn sampler_words(words: &[u32]) -> Result<[u32; 4], Why> {
     words
@@ -225,6 +246,12 @@ struct Lower<'a> {
     /// The immediate sampler the image instruction being lowered takes where control flow
     /// chose among several ([`Self::image_choices`]).
     sampler_pick: Option<[u32; 4]>,
+    /// A primitive-ordered pixel program (`DB_SHADER_CONTROL` bit 16, the console's form of
+    /// rasterizer-ordered views): the SGPR of its collision wave id. The console makes a
+    /// wave wait there for the waves of earlier primitives that overlap its pixels; the
+    /// host orders them through its rasterizer-ordered views, so the id reads as "no
+    /// collision" (0) and the program's UAVs are declared rasterizer ordered.
+    pops: Option<u8>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1526,6 +1553,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             sampler_pick: None,
+            pops: pops_collision_sgpr(x.native),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -2267,6 +2295,9 @@ impl<'a> Lower<'a> {
                     // paths only seem to allow it before any save: the lane of a VGPR
                     // nobody wrote, and VGPRs nobody set read as zero.
                     None if n >= crate::ir::PARKED => Val::I32(self.s.m.i32(0)),
+                    // The collision wave id of a primitive-ordered pixel program: no
+                    // collision (see `Lower::pops`).
+                    None if self.pops == Some(n) => Val::I32(self.s.m.i32(0)),
                     None => Val::Missing("a hardware SGPR input"),
                 },
                 Reg::Scc => Val::Missing("SCC on entry"),
@@ -3119,6 +3150,9 @@ impl<'a> Lower<'a> {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
             }
+            // `src_pops_exiting_wave_id`, read only by the wait of a primitive-ordered
+            // pixel program that no lane enters without a collision (see `Lower::pops`).
+            Operand::Const(239) if self.pops.is_some() => Ok(self.s.m.i32(0)),
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
                 .ok_or("a special operand (vccz, execz, scc, lds_direct)"),
@@ -6214,6 +6248,17 @@ impl<'a> Lower<'a> {
                 let index = self.lane_heap_index(src, sampler)?;
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
+        }
+    }
+
+    /// The property bits of a UAV handle: rasterizer ordered in a primitive-ordered pixel
+    /// program (see `Lower::pops`).
+    fn uav_bits(&mut self) -> u32 {
+        if self.pops.is_some() {
+            self.s.flags |= flags::ROVS;
+            0x3000
+        } else {
+            0x1000
         }
     }
 
@@ -9386,7 +9431,7 @@ impl<'a> Lower<'a> {
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        let props = (kind | if uav { self.uav_bits() } else { 0 }, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -9443,7 +9488,8 @@ impl<'a> Lower<'a> {
             } else {
                 original
             };
-            let h = self.handle(site, src, false, (kind | 0x1000, component))?;
+            let uav_bits = self.uav_bits();
+            let h = self.handle(site, src, false, (kind | uav_bits, component))?;
             let mut args = vec![h];
             let (intrinsic, opcode) = if compare {
                 let comparand = if wide {
