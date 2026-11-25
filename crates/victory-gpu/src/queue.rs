@@ -585,12 +585,61 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// One plane of a present (0x48 bytes each): frame token, the plane's
+/// resources, then its view rectangles, colour space, scale filter,
+/// extended resources and flags.
+/// shortcut: only the first resource of a plane is read; the rectangles
+/// (a plane shown in part, or placed) are not: [`first_resources`] logs
+/// them once per layout in diagnostics builds.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    rest: [u64; 6],
+}
+const _: () = assert!(size_of::<Plane>() == 0x48);
+
+/// The planes of a present that are shown, at most.
+const PLANES: usize = 8;
+
+/// The first resource of each plane of a present, bottom plane first; a
+/// plane without resources, and a resource named twice, are left out.
+fn first_resources(planes: u32, parameters: *const Plane) -> Vec<This> {
+    if parameters.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let planes = unsafe { std::slice::from_raw_parts(parameters, (planes as usize).min(PLANES)) };
+    #[cfg(feature = "diagnostics")]
+    {
+        // What is not read yet, once per layout: plane count and each
+        // plane's resource count and remaining words.
+        static SEEN: std::sync::Mutex<Vec<Vec<(u32, [u64; 6])>>> = std::sync::Mutex::new(Vec::new());
+        let layout: Vec<(u32, [u64; 6])> = planes.iter().map(|p| (p.count, p.rest)).collect();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        // The words hold pointers that move from frame to frame: compare
+        // which are set, not their values.
+        let shape = |l: &[(u32, [u64; 6])]| -> Vec<(u32, [bool; 6])> {
+            l.iter().map(|(count, rest)| (*count, rest.map(|w| w != 0))).collect()
+        };
+        if seen.len() < 8 && !seen.iter().any(|s| shape(s) == shape(&layout)) {
+            tracing::info!(planes = planes.len(), layout = ?layout, "present planes: resource count and the words not read (rectangles, colour space, filter, extended resources, flags)");
+            seen.push(layout);
+        }
+    }
+    let mut first = Vec::with_capacity(planes.len());
+    for plane in planes {
+        if plane.count == 0 || plane.resources.is_null() {
+            continue;
+        }
+        // SAFETY: the plane lists `count` resources.
+        let resource = unsafe { *plane.resources };
+        if !resource.is_null() && !first.contains(&resource) {
+            first.push(resource);
+        }
+    }
+    first
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -750,9 +799,11 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// Shows the planes' first resources in our window: one plane as it is,
+/// several drawn over each other, the first at the bottom (a Series S title
+/// presents its scene and its interface as two planes).
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
+/// shortcut: no placement or source rectangles, the sources expected in
 /// the common state.
 extern "system" fn present(
     _: This,
@@ -815,25 +866,42 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
-    if planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
-        && let Some(host) = crate::host::host()
-    {
+    if let Some(host) = crate::host::host() {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
-        crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let sources: Vec<_> = first_resources(planes, plane_parameters)
+            .into_iter()
+            .filter_map(|resource| Some((resource, crate::resource::host_resource(resource)?)))
+            .collect();
+        if let [(resource, texture)] = sources[..] {
+            let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                .map_or(COPY_SOURCE, |(_, before)| before);
+            let shown = host.present(texture, state, frame);
+            crate::resource::host_transition(resource, state);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, resource, state, shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
+        } else if !sources.is_empty() {
+            // Each plane is in the state its last list left it in, and is
+            // left in it.
+            let states: Vec<u32> = sources
+                .iter()
+                .map(|&(resource, _)| {
+                    crate::resource::host_transition(resource, COPY_SOURCE)
+                        .map_or(COPY_SOURCE, |(_, before)| before)
+                })
+                .collect();
+            let planes: Vec<_> =
+                sources.iter().zip(&states).map(|(&(_, texture), &state)| (texture, state)).collect();
+            let shown = host.present_planes(&planes, frame);
+            for (&(resource, _), &state) in sources.iter().zip(&states) {
+                crate::resource::host_transition(resource, state);
+            }
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, sources[0].0, states[0], shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
+        }
     }
     #[cfg(not(windows))]
     let _ = (planes, plane_parameters);
