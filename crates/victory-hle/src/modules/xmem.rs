@@ -444,6 +444,26 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
     })
 });
 
+/// `VICTORY_PAGE_LOOKUP_APART=1` (off by default): the storage workers' two
+/// looks at the page table (the section slice of a page number, in `runs`;
+/// where a page is shown, in `written`) are answered from copies under
+/// locks of their own ([`PAGES`], [`SHOWN`]). The page table's own lock is
+/// held by the title's remapping across its system calls, 0.1 to 0.5 ms
+/// each and thousands a frame while it streams, and the workers stood
+/// behind it (lod-streaming 11-25: 12 workers "busy" with 0.2 reading; 0.62
+/// workers a sample waiting in `runs` and `written`).
+fn lookup_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_LOOKUP_APART").is_some_and(|v| v == "1"))
+}
+
+/// [`Physical::pages`] again, for readers that must not wait for a
+/// remapping ([`lookup_apart`]); written with the page table held.
+static PAGES: LazyLock<std::sync::RwLock<HashMap<usize, Slice>>> = LazyLock::new(Default::default);
+
+/// [`Physical::shown`] again, likewise; held only for the change itself.
+static SHOWN: LazyLock<Mutex<HashMap<(usize, usize), Vec<usize>>>> = LazyLock::new(Default::default);
+
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -499,12 +519,14 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
+    let mut apart = PAGES.write().unwrap_or_else(|e| e.into_inner());
     for index in 0..n {
         let slice = Slice {
             section: section.clone(),
             index,
         };
         let number = first + index * FRAMES;
+        apart.insert(number, slice.clone());
         physical.pages.insert(number, slice);
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(number) };
@@ -523,9 +545,12 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
         return 0;
     }
     let mut physical = physical();
+    let mut apart = PAGES.write().unwrap_or_else(|e| e.into_inner());
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        let page = unsafe { *pages.add(i) };
+        physical.pages.remove(&page);
+        apart.remove(&page);
     }
     1
 }
@@ -583,10 +608,17 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let physical = physical();
+    let (table, apart);
+    let known: &HashMap<usize, Slice> = if lookup_apart() {
+        apart = PAGES.read().unwrap_or_else(|e| e.into_inner());
+        &apart
+    } else {
+        table = physical();
+        &table.pages
+    };
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
-        let slice = physical.pages.get(page)?;
+        let slice = known.get(page)?;
         match runs.last_mut() {
             Some((first, n))
                 if Arc::ptr_eq(&first.section, &slice.section)
@@ -639,7 +671,10 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// where the title sees those pages, the GPU side has to copy them again (it
 /// does not see such writes).
 fn written(slice: &Slice, n: usize) {
-    let mut shown: Vec<usize> = {
+    let mut shown: Vec<usize> = if lookup_apart() {
+        let shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        (0..n).filter_map(|k| shown.get(&slice.key(k))).flatten().copied().collect()
+    } else {
         let physical = physical();
         (0..n)
             .filter_map(|k| physical.shown.get(&slice.key(k)))
@@ -998,9 +1033,13 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
-    for k in 0..len / PAGE {
-        let shown = physical.shown.entry(slice.key(k)).or_default();
-        shown.push(base + k * PAGE);
+    {
+        let mut apart = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+        for k in 0..len / PAGE {
+            let shown = physical.shown.entry(slice.key(k)).or_default();
+            shown.push(base + k * PAGE);
+            apart.entry(slice.key(k)).or_default().push(base + k * PAGE);
+        }
     }
     physical.views.insert(base, (len, slice));
     true
@@ -1080,13 +1119,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
-        for k in 0..size / PAGE {
-            if let std::collections::hash_map::Entry::Occupied(mut o) =
-                physical.shown.entry(slice.key(k))
-            {
-                o.get_mut().retain(|&shown| shown != at + k * PAGE);
-                if o.get().is_empty() {
-                    o.remove();
+        {
+            let mut apart = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            for k in 0..size / PAGE {
+                for table in [&mut physical.shown, &mut *apart] {
+                    if let std::collections::hash_map::Entry::Occupied(mut o) = table.entry(slice.key(k)) {
+                        o.get_mut().retain(|&shown| shown != at + k * PAGE);
+                        if o.get().is_empty() {
+                            o.remove();
+                        }
+                    }
                 }
             }
         }
