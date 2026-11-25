@@ -90,7 +90,9 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
         }
     }
     let mut order: Vec<usize> = (0..elements.len()).collect();
-    order.sort_by_key(|&i| (elements[i].row.unwrap_or(u32::MAX), elements[i].col));
+    // (by register alone, elements of one register in element order: the
+    // validator's writer sorts by register and leaves ties as they were)
+    order.sort_by_key(|&i| elements[i].row.unwrap_or(u32::MAX));
     for i in order {
         let (e, offset) = (&elements[i], offsets[i]);
         let used = e.usage << e.col;
@@ -430,6 +432,27 @@ mod tests {
             usage: 0,
             half: false,
         }
+    }
+
+    /// Elements of one register stay in element order in the part (the
+    /// validator's writer sorts by register and keeps ties): `TEXCOORD3` in
+    /// column 3 before `NORMAL0` in column 0 of the same register.
+    #[test]
+    fn signature_rows_of_one_register_keep_element_order() {
+        let named = |name: &str, col: u8, cols: u8| SigElement {
+            name: name.into(),
+            ..element(5, col, cols)
+        };
+        let part = signature(&[element(7, 0, 4), named("LATE", 3, 1), named("NORMAL", 0, 3)], false);
+        let row = |i: usize| &part[8 + 32 * i..8 + 32 * (i + 1)];
+        let name = |i: usize| {
+            let at = u32::from_le_bytes(row(i)[4..8].try_into().unwrap()) as usize;
+            let end = at + part[at..].iter().position(|&b| b == 0).unwrap();
+            std::str::from_utf8(&part[at..end]).unwrap().to_owned()
+        };
+        let register = |i: usize| u32::from_le_bytes(row(i)[20..24].try_into().unwrap());
+        assert_eq!((register(0), register(1), register(2)), (5, 5, 7));
+        assert_eq!((name(0), name(1), name(2)), ("LATE".into(), "NORMAL".into(), "TEXCOORD".into()));
     }
 
     #[test]

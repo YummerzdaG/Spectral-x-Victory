@@ -736,6 +736,16 @@ fn emit_program(
     }
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
+    // The console's own `PSV0` names the mode of every element, also of
+    // those the program never reads (an unread element left at the default
+    // can differ from a read one packed into its row, which the validator
+    // refuses). A pixel input that is read still gets the mode its
+    // barycentrics say (`lower`). Per-sample modes are not taken for pixel
+    // inputs: one declared on an input nothing reads would make the whole
+    // program run per sample.
+    let psv_modes = c
+        .part(FourCC::PSV0)
+        .and_then(|p| psv_interp(p.data, pixel));
     let interpolated = if pixel { &mut inputs } else { &mut outputs };
     for e in interpolated {
         e.interp = match (e.kind, e.comp) {
@@ -749,6 +759,14 @@ fn emit_program(
             (0, _) => 1,
             _ => 0,
         };
+        if let Some(modes) = &psv_modes
+            && let Some(&(_, _, _, m)) = modes
+                .iter()
+                .find(|&&(row, col, kind, m)| row == e.row && col == e.col && kind == e.kind && m != 0)
+            && !(pixel && matches!(m, 6 | 7))
+        {
+            e.interp = m;
+        }
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -818,6 +836,49 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
+}
+
+/// Interpolation modes of the input (for pixel) or output (for vertex/mesh)
+/// signature elements carried in a container's `PSV0` part: `(row, col, kind,
+/// interp)`.
+fn psv_interp(part: &[u8], pixel: bool) -> Option<Vec<(Option<u32>, u8, u8, u8)>> {
+    use crate::dxbc::u32_at;
+    let info_sz = u32_at(part, 0).ok()? as usize;
+    if info_sz < 32 {
+        return None;
+    }
+    let info = part.get(4..4 + info_sz)?;
+    let (n_in, n_out, n_prim) = (info[28] as usize, info[29] as usize, info[30] as usize);
+    let mut pos = 4 + info_sz;
+    let n_bind = u32_at(part, pos).ok()? as usize;
+    pos += 4;
+    if n_bind > 0 {
+        let bsz = u32_at(part, pos).ok()? as usize;
+        pos = pos.checked_add(4)?.checked_add(n_bind.checked_mul(bsz)?)?;
+    }
+    let str_sz = u32_at(part, pos).ok()? as usize;
+    pos = pos.checked_add(4)?.checked_add(str_sz)?;
+    let idx_cnt = u32_at(part, pos).ok()? as usize;
+    pos = pos.checked_add(4)?.checked_add(idx_cnt.checked_mul(4)?)?;
+    if n_in + n_out + n_prim == 0 {
+        return Some(Vec::new());
+    }
+    let esz = u32_at(part, pos).ok()? as usize;
+    pos += 4;
+    if esz < 14 {
+        return None;
+    }
+    let (start_i, count) = if pixel { (0, n_in) } else { (n_in, n_out) };
+    let mut out = Vec::with_capacity(count);
+    for i in start_i..start_i + count {
+        let off = pos.checked_add(i.checked_mul(esz)?)?;
+        let e = part.get(off..off + esz)?;
+        let alloc = e[10] & 0x40 != 0;
+        let row = alloc.then_some(u32::from(e[9]));
+        let col = if alloc { (e[10] >> 4) & 3 } else { 0 };
+        out.push((row, col, e[11], e[13]));
+    }
+    Some(out)
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1543,6 +1604,35 @@ mod tests {
                 out[0][6]
             );
         }
+    }
+
+    /// The interpolation modes a console `PSV0` part gives its signature
+    /// elements: inputs for a pixel program, outputs for the others.
+    #[test]
+    fn console_psv0_gives_each_elements_interpolation_mode() {
+        // Runtime info of 32 bytes (1 input, 2 outputs), no bindings, no
+        // strings, no semantic indices, then 16-byte elements.
+        let mut part = Vec::new();
+        part.extend(32u32.to_le_bytes());
+        let mut info = [0u8; 32];
+        (info[28], info[29]) = (1, 2);
+        part.extend(info);
+        for n in [0u32, 0, 0, 16] {
+            part.extend(n.to_le_bytes());
+        }
+        // (row, allocated | column << 4, kind, mode)
+        for (row, alloc, kind, mode) in [(3u8, 0x40u8, 0u8, 2u8), (0, 0x40, 3, 4), (5, 0x40 | 3 << 4, 0, 1)] {
+            let mut e = [0u8; 16];
+            (e[9], e[10], e[11], e[13]) = (row, alloc, kind, mode);
+            part.extend(e);
+        }
+        assert_eq!(super::psv_interp(&part, true), Some(vec![(Some(3), 0, 0, 2)]));
+        assert_eq!(
+            super::psv_interp(&part, false),
+            Some(vec![(Some(0), 0, 3, 4), (Some(5), 3, 0, 1)])
+        );
+        // Cut short: no modes, not a panic.
+        assert_eq!(super::psv_interp(&part[..part.len() - 20], false), None);
     }
 
     /// A mesh program of `threads` lanes declaring `max` vertices and

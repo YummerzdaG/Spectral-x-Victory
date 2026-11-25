@@ -9595,7 +9595,16 @@ impl<'a> Lower<'a> {
                         Attr::ReadOnly,
                         f32t,
                         81,
-                        &[h, sh, cs[0], cs[1], cs[2], clamped],
+                        // (coordinates past the texture's own are undefined: the
+                        // validator refuses a value there, "out of bound coord")
+                        &[
+                            h,
+                            sh,
+                            cs[0],
+                            if spatial > 1 { cs[1] } else { fu },
+                            if spatial > 2 { cs[2] } else { fu },
+                            clamped,
+                        ],
                     );
                     let x = self.as_int(lod);
                     self.write(inst, Reg::V(reg + k as u8), x, guard);
