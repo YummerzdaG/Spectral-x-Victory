@@ -798,6 +798,17 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
     Some((start / 4, u32::try_from(bytes / 4).ok()?))
 }
 
+/// Logs a structured view the host leaves structured (its bytes not on 16
+/// bytes of its copy, or not whole dwords): translated shaders read it
+/// through raw handles, which read the wrong bytes on NVIDIA.
+/// shortcut: such a view would need a copy of its own bytes starting on
+/// 16 bytes (upstream's `shadow::for_view`, which fork lacks).
+fn left_structured(format: DXGI_FORMAT, stride: u32, offset: u64) {
+    if format == DXGI_FORMAT_UNKNOWN && stride > 0 {
+        once!(stride, offset, "structured buffer view left structured on the host");
+    }
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -812,6 +823,9 @@ fn buffer_srv(
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
         .then(|| raw_window(offset, b.FirstElement, b.NumElements, b.StructureByteStride))
         .flatten();
+    if window.is_none() {
+        left_structured(desc.Format, b.StructureByteStride, offset);
+    }
     if let Some((first, count)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
         desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
@@ -901,6 +915,9 @@ fn buffer_uav(
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
         .then(|| raw_window(offset, buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride))
         .flatten();
+    if window.is_none() {
+        left_structured(desc.Format, buffer.StructureByteStride, offset);
+    }
     let element = if let Some((first, count)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;

@@ -4766,6 +4766,13 @@ impl<'a> Lower<'a> {
             }
             _ => return Err("a scalar memory read as data"),
         };
+        // A structured buffer is declared raw (see `structured_raw`): its
+        // record count is the raw view's bytes over the stride.
+        let (props, record) = if props.0 & 0xFFF == 12 {
+            ((11 | props.0 & 0x1000, 0), props.1)
+        } else {
+            (props, 0)
+        };
         let h = self.handle(site, &src, false, props)?;
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -4828,6 +4835,11 @@ impl<'a> Lower<'a> {
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
                 vec![(1, d1), (2, d2), (3, d3), (4, depth)]
+            }
+            None if record > 0 => {
+                let bytes = field(self, 0);
+                let stride = self.s.m.i32(record);
+                vec![(2, self.s.m.bin(c, Bin::UDiv, bytes, stride))]
             }
             None => vec![(2, field(self, 0))],
         };
@@ -5288,6 +5300,37 @@ impl<'a> Lower<'a> {
             }
             _ => Err("a descriptor outside the heaps"),
         }
+    }
+
+    /// An indexed access to a buffer read as structured (`stride` from its
+    /// used-resource entry, `u` the UAV bit): its handle and coordinates.
+    /// Heap and table views are declared raw, at byte `index * stride +
+    /// off`: the host makes the title's structured views raw views of the
+    /// same bytes (NVIDIA addresses a structured view by its own stride), and
+    /// a structured handle on a raw view is undefined in D3D12 (GPU-based
+    /// validation: "Structured buffer byte stride mismatch", stride 0 in the
+    /// view, 4 in the shader). A root view keeps its structured handle
+    /// (which the host refuses, as before).
+    #[allow(clippy::too_many_arguments)]
+    fn structured_raw(
+        &mut self,
+        site: Site,
+        src: &Source,
+        index: V,
+        off: V,
+        stride: u32,
+        u: u32,
+    ) -> Result<(V, V, V), Why> {
+        if matches!(src, Source::Built { .. }) {
+            let h = self.handle(site, src, false, (12 | u, stride))?;
+            return Ok((h, index, off));
+        }
+        let h = self.handle(site, src, false, (11 | u, 0))?;
+        let c = self.cur;
+        let k = self.s.m.i32(stride);
+        let elem_off = self.s.m.bin(c, Bin::Mul, index, k);
+        let at = self.s.m.bin(c, Bin::Add, elem_off, off);
+        Ok((h, at, self.s.m.undef(self.s.t.i32)))
     }
 
     /// The heap slot of a descriptor the program loads from the resource
@@ -9061,10 +9104,8 @@ impl<'a> Lower<'a> {
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
                     if stride >= 4 && stride.is_multiple_of(4) {
-                        (
-                            self.handle(site, src, false, (12 | u, stride))?,
-                            [index, off, iu],
-                        )
+                        let (h, at, elem) = self.structured_raw(site, src, index, off, stride, u)?;
+                        (h, [at, elem, iu])
                     } else {
                         let byte = self.runtime_stride_offset(src, index, off)?;
                         (self.handle(site, src, false, (11 | u, 0))?, [byte, iu, iu])
@@ -9161,7 +9202,7 @@ impl<'a> Lower<'a> {
                         if stride < 4 || !stride.is_multiple_of(4) {
                             return Err("a structured buffer of unknown stride");
                         }
-                        (self.handle(site, src, false, (12 | u, stride))?, index, off)
+                        self.structured_raw(site, src, index, off, stride, u)?
                     }
                     None => (self.handle(site, src, false, (11 | u, 0))?, off, iu),
                 };
@@ -9219,8 +9260,8 @@ impl<'a> Lower<'a> {
                     Some(index) => {
                         let stride = used.map_or(0, |u| u.stride);
                         if stride >= 4 && stride.is_multiple_of(4) {
-                            args.push(self.handle(site, src, false, (12 | u, stride))?);
-                            args.extend([index, off]);
+                            let (h, at, elem) = self.structured_raw(site, src, index, off, stride, u)?;
+                            args.extend([h, at, elem]);
                         } else {
                             let byte = self.runtime_stride_offset(src, index, off)?;
                             args.push(self.handle(site, src, false, (11 | u, 0))?);
@@ -9285,14 +9326,14 @@ impl<'a> Lower<'a> {
                 Some(index) => {
                     let stride = used.map_or(0, |u| u.stride);
                     if stride >= 4 && stride.is_multiple_of(4) {
-                        let h = self.handle(site, src, false, (12 | u, stride))?;
+                        let (h, at, elem) = self.structured_raw(site, src, index, off, stride, u)?;
                         self.s.op(
                             c,
                             "rawBufferLoad.f32",
                             Attr::ReadOnly,
                             self.s.t.res_ret,
                             139,
-                            &[h, index, off, mask, align],
+                            &[h, at, elem, mask, align],
                         )
                     } else {
                         let byte = self.runtime_stride_offset(src, index, off)?;
