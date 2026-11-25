@@ -50,6 +50,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod stalescan;
 pub mod signature;
 #[cfg(windows)]
 mod texture;

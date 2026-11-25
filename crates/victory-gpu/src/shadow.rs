@@ -2439,8 +2439,12 @@ impl Shadow {
                     *at = now;
                 }
                 run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::stalescan::check(self.data, self.start as usize, self.len as usize, page);
+                if let Some(first) = run.take() {
+                    bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                }
             }
         }
         // Cut to the range: next to it shaders may be writing the copy.
