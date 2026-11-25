@@ -90,6 +90,8 @@ mod lane_read_loop_tests;
 mod lower;
 pub use lower::with_mesh_pos_guard;
 mod sampler;
+#[cfg(all(test, windows))]
+mod sampler_tests;
 mod shader;
 #[cfg(all(test, windows))]
 mod spill_slot_tests;
