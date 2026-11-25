@@ -705,10 +705,35 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
+        card_compare_on_warp(crate::host::CARD_COMPARE, |pieces| pieces.div_ceil(64), PIECE_SPOT, 0);
+    }
+
+    /// The same for the wide compare (`VICTORY_CARD_HASH_WIDE=1`), at a
+    /// byte in the middle of a piece, in its last 16 bytes, and in its
+    /// first: every lane's bytes count.
+    #[test]
+    fn warp_wide_card_compare_flags_what_the_narrow_one_flags() {
+        // Copies that start off 16 bytes in their first piece (skew 7, 13):
+        // a piece is then 16 bytes longer than 64 lanes of 1 KiB, and its
+        // last bytes must count too (run nh missed them before the fix).
+        for skew in [0, 7, 13, 4096 + 3] {
+            for spot in [PIECE_SPOT, (64 << 10) - 1, (64 << 10) - 2, 0, 1024 * 37 + 5] {
+                card_compare_on_warp(crate::host::CARD_COMPARE, |pieces| pieces.div_ceil(64), spot, skew);
+                card_compare_on_warp(crate::host::CARD_COMPARE_WIDE, |pieces| pieces, spot, skew);
+            }
+        }
+    }
+
+    /// Where in the second piece the compare tests change a byte.
+    const PIECE_SPOT: usize = 1234;
+
+    /// `spot` is a byte of the second piece counted from the piece's own
+    /// first byte; `skew` where the copy starts in its first piece.
+    fn card_compare_on_warp(source: &str, groups: fn(u32) -> u32, spot: usize, skew: u32) {
         let Some(mut warp) = WarpHarness::new() else {
             return;
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        let compare = compile_cs(&warp.device, source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -729,38 +754,46 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
+                let constants = [0u32, skew, size as u32, PIECES, 0, mode];
                 warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
+                warp.list.Dispatch(groups(PIECES), 1, 1);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
             [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() })
         };
-        let at = PIECE + 1234;
+        let at = PIECE - skew as usize + spot;
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
+        // The pieces whose span holds `at`, as the shader cuts them (widened
+        // to 16 bytes: a byte in the chunk two pieces share flags both).
+        let flagged: [u32; 3] = [0usize, 1, 2].map(|k| {
+            let lo = (k * PIECE).saturating_sub(skew as usize) & !15;
+            let hi = (((k + 1) * PIECE - skew as usize).min(size) + 15) & !15;
+            u32::from(lo <= at && at < hi)
+        });
+        assert_eq!(flagged[1], 1, "the changed byte lies in the second piece");
         // 0: the hashes are stored, nothing is flagged.
         assert_eq!(run(&mut warp, 0), [7, 7, 7]);
         assert_eq!(run(&mut warp, 1), [0, 0, 0]);
         // A change in the second piece: flagged, and with 1 flagged again
         // (the hash stays the old one).
         set(content[at] ^ 0x40);
-        assert_eq!(run(&mut warp, 1), [0, 1, 0]);
-        assert_eq!(run(&mut warp, 1), [0, 1, 0]);
+        assert_eq!(run(&mut warp, 1), flagged);
+        assert_eq!(run(&mut warp, 1), flagged);
         // Changed back: with 1 the piece looks untouched.
         set(content[at]);
         assert_eq!(run(&mut warp, 1), [0, 0, 0]);
         // With 2 the change is flagged once, and the hash is the new one.
         set(content[at] ^ 0x40);
-        assert_eq!(run(&mut warp, 2), [0, 1, 0]);
+        assert_eq!(run(&mut warp, 2), flagged);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
         // Changed back: flagged, where 1 saw nothing.
         set(content[at]);
-        assert_eq!(run(&mut warp, 2), [0, 1, 0]);
+        assert_eq!(run(&mut warp, 2), flagged);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
     }
 
