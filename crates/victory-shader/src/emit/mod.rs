@@ -614,17 +614,12 @@ fn emit_linked(
     };
     // A mask the structure lost through a spill slot: a last retry with
     // spill slots followed, so programs that lower without it keep their form.
-    // (A slot other paths write other lanes of is a phi where the mask is
-    // read back: followed in a further retry, after the first failed.)
     let attempt = || match lower_with(st, false) {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
-            let spilled = || match structure::structure_spills(p) {
-                Ok(spilled) => lower_with(&spilled, true).map_err(|_| ()),
-                Err(_) => Err(()),
-            };
-            spilled()
-                .or_else(|()| structure::with_spill_joins(spilled))
-                .map_err(|()| first)
+            match structure::structure_spills(p) {
+                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first),
+                Err(_) => Err(first),
+            }
         }
         l => l,
     };
@@ -634,6 +629,15 @@ fn emit_linked(
     let joined = || match attempt() {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
             lower::with_exec_joins(attempt).map_err(|_| first)
+        }
+        l => l,
+    };
+    // A spill slot other paths write other lanes of is a phi where the mask
+    // is read back (the title's per-pixel shadow rasterizers): followed in
+    // a further retry, after all of the above failed on a mask.
+    let joined = || match joined() {
+        Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
+            structure::with_spill_joins(joined).map_err(|_| first)
         }
         l => l,
     };
