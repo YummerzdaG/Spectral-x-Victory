@@ -536,7 +536,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        // `VICTORY_DSTORAGE_WORKERS=<n>` sets their number (1 to 64).
+        let workers = std::env::var("VICTORY_DSTORAGE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, 64))
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -947,6 +952,29 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// `VICTORY_DSTORAGE_KEEP=1` (off by default): a worker keeps the buffers it
+/// reads a request's source into, inflates into before unpacking, and
+/// fills before a destination that is not one run of pages, from one
+/// request to the next. Without it each request allocates and frees them:
+/// while the title streams that is some thousand allocations a second on
+/// 32 workers, and with more threads ready to run than the PC has cores,
+/// threads that allocate and free memory make every mapping and unmapping
+/// in the process wait (measured apart from the game, lod\remap_native.rs:
+/// MapViewOfFile3 of 64 KiB 1.7 us alone, 880 to 2,900 us beside 48 to 96
+/// such threads; in the game 100 to 560 us, 1,000 to 8,000 times a frame).
+fn keep_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_KEEP").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// A worker's kept buffers: the source read from the file, and what
+    /// zlib inflates before BCPack ([`keep_buffers`]).
+    static KEPT: std::cell::RefCell<(Vec<u8>, Vec<u8>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    /// And the bytes of a destination that is not one run of pages.
+    static KEPT_OUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(request: &Request) -> Result<(), HRESULT> {
     let options = request.options;
@@ -981,6 +1009,40 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    if keep_buffers() {
+        return KEPT.with(|kept| {
+            let mut kept = kept.borrow_mut();
+            let (source, packed) = &mut *kept;
+            let source: &[u8] = if options & MEMORY_SOURCE != 0 {
+                // SAFETY: the title's source holds `source_size` bytes until completion.
+                unsafe { std::slice::from_raw_parts(request.source.cast(), request.source_size as usize) }
+            } else {
+                let n = request.source_size as usize;
+                if source.len() < n {
+                    source.resize(n, 0);
+                }
+                read_into(request, &mut source[..n]).map_err(|hr| fail(hr, "reading the source"))?;
+                &source[..n]
+            };
+            // The console's order: zlib first, then BCPack.
+            let source: &[u8] = if bc != 0 && options & ZLIB != 0 {
+                let n = request.intermediate_size as usize;
+                if packed.len() < n {
+                    packed.resize(n, 0);
+                }
+                let n = inflate(source, &mut packed[..n]).map_err(|hr| fail(hr, "zlib"))?;
+                &packed[..n]
+            } else {
+                source
+            };
+            into_destination(request, size, |out| match tables {
+                Some(tables) => bcpack::decode(bc, source, out, tables)
+                    .map(|()| out.len())
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+            })
+        });
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -1189,8 +1251,22 @@ fn into_destination(
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
         return fill(window.bytes()).map(drop);
     }
-    let mut data = vec![0; len];
-    let n = fill(&mut data)?;
+    // This worker's kept buffer ([`keep_buffers`]) or a new one; a kept one
+    // goes back when the request is done.
+    struct Out(Vec<u8>, bool);
+    impl Drop for Out {
+        fn drop(&mut self) {
+            if self.1 {
+                KEPT_OUT.set(std::mem::take(&mut self.0));
+            }
+        }
+    }
+    let mut out = Out(if keep_buffers() { KEPT_OUT.take() } else { Vec::new() }, keep_buffers());
+    // As a new buffer is: zeros where `fill` writes nothing.
+    out.0.clear();
+    out.0.resize(len, 0);
+    let data = &mut out.0;
+    let n = fill(data)?;
     // A page the title has just made, or a view the host refuses for a moment (commit
     // or address space short while a load maps many at once), can come right a little
     // later: tried again before the request fails (`VICTORY_DSTORAGE_RETRIES`, default 12,
