@@ -639,12 +639,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
-    let mut physical = physical();
+    let mut physical = victory_gpu::remap_timed(0, physical);
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
     let _changing = victory_gpu::title_memory_remapping();
+    victory_gpu::remap_part(17, 1);
     map_pages(&mut physical, address, n, pages)
 }
 
@@ -700,7 +701,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
-    let mut held = scatter_one_lock().then(|| (physical(), victory_gpu::title_memory_remapping()));
+    victory_gpu::remap_part(18, 1);
+    let mut held =
+        scatter_one_lock().then(|| (victory_gpu::remap_timed(0, physical), victory_gpu::title_memory_remapping()));
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -731,9 +734,10 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
-    let mut physical = physical();
+    let mut physical = victory_gpu::remap_timed(0, physical);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    victory_gpu::remap_part(19, 1);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -765,6 +769,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // SAFETY: splits the placeholder around the range (failing harmlessly
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
+    let mapping = std::time::Instant::now();
     let view = unsafe {
         VirtualFree(
             base as *mut c_void,
@@ -783,6 +788,9 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             0,
         )
     };
+    victory_gpu::remap_part(2, mapping.elapsed().as_nanos() as u64);
+    victory_gpu::remap_part(15, 1);
+    victory_gpu::remap_part(16, len as u64);
     if view.Value as usize != base {
         tracing::warn!(
             address = format_args!("{base:#x}"),
@@ -792,7 +800,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         );
         return false;
     }
-    if !commit(base, len) {
+    if !victory_gpu::remap_timed(3, || commit(base, len)) {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
         return false;
@@ -894,6 +902,12 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             }
         }
         victory_gpu::title_memory_remapped(at, size);
+        victory_gpu::remap_part(12, 1);
+        victory_gpu::remap_part(13, size as u64);
+        if at < base || at + size > end {
+            victory_gpu::remap_part(14, 1);
+        }
+        let unmapping = std::time::Instant::now();
         // SAFETY: a view we mapped; it becomes a placeholder again.
         unsafe {
             UnmapViewOfFile2(
@@ -904,6 +918,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         };
+        victory_gpu::remap_part(1, unmapping.elapsed().as_nanos() as u64);
         if at < base {
             map(physical, at, base - at, slice.clone());
         }

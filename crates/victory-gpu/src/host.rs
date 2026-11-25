@@ -5829,6 +5829,36 @@ impl Meter {
                     held / 1000.0,
                     read_held / 1000.0
                 );
+                let p: Vec<f64> =
+                    crate::watch::REMAP_PARTS.iter().map(|p| p.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+                let ms = |i: usize| p[i] / 1e6;
+                tracing::info!(
+                    "remapping per frame, by part: {:.0} run calls, {:.0} scatter calls, {:.0} card page copies; {:.0} views unmapped \
+                     ({:.1} MB, {:.0} of them larger than the range and mapped again around it), {:.0} views mapped ({:.1} MB); \
+                     ms: page table wait {:.1}, unmapping {:.1}, placeholder + mapping {:.1}, committing {:.1}, remapped() {:.1} \
+                     (texture slots {:.1}, views forgotten {:.1}, in place let go {:.1}, guards wait {:.1}, guards work {:.1}), \
+                     view told {:.1} (other guards {:.1})",
+                    p[17],
+                    p[18],
+                    p[19],
+                    p[12],
+                    p[13] / 1048576.0,
+                    p[14],
+                    p[15],
+                    p[16] / 1048576.0,
+                    ms(0),
+                    ms(1),
+                    ms(2),
+                    ms(3),
+                    ms(4),
+                    ms(5),
+                    ms(6),
+                    ms(7),
+                    ms(8),
+                    ms(9),
+                    ms(10),
+                    ms(11)
+                );
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left > 0.0 {
