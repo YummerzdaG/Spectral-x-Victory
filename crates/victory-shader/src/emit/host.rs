@@ -24,6 +24,7 @@ static SKIP_TABLES: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(
 /// The root parameter of `root`'s skips' table, if `binds` (the parameters
 /// a test binds) leaves it out: such a test gets a table of zeros, as the
 /// host's holds for views on 16 bytes (no bytes skipped).
+#[cfg(test)]
 fn skip_table(root: &ID3D12RootSignature, binds: impl Iterator<Item = u32>) -> Option<u32> {
     let known = SKIP_TABLES.lock().unwrap_or_else(|e| e.into_inner());
     let &(_, param) = known.iter().find(|&&(r, _)| r == root.as_raw() as usize)?;
