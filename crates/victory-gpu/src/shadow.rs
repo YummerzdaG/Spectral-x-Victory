@@ -2054,6 +2054,11 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// Where the title buffer starts (`crate::wc`).
+    pub(crate) fn title_start(&self) -> usize {
+        self.start as usize
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -2166,6 +2171,16 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            list.note_shader_write();
+            return;
+        }
+        // `VICTORY_COPYBACK=off` (diagnostics, for one measurement): no
+        // shader write is tracked, so nothing is compared, fetched, merged
+        // or waited for on its account; the title never sees what shaders
+        // wrote to its buffers. The ceiling of a frame that does not wait
+        // for the card's copy-back.
+        #[cfg(feature = "diagnostics")]
+        if copyback_off() {
             return;
         }
         let len = len.min(self.left(address));
@@ -3235,6 +3250,14 @@ fn page_stale(at: u64, write: u64) -> bool {
     at == 0 || write > at
 }
 
+/// `VICTORY_COPYBACK=off` (diagnostics): shader writes to title buffers
+/// are not tracked ([`Shadow::gpu_writes`]).
+#[cfg(feature = "diagnostics")]
+fn copyback_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("VICTORY_COPYBACK").is_ok_and(|v| v == "off"))
+}
+
 /// `VICTORY_ECHO_SKIP=1` (off by default): the relay's write-back of what
 /// shaders wrote does not count as the title's write for the copy it came
 /// from ([`Shadow::write_back_quiet`]).
@@ -3367,6 +3390,19 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+/// Whether small title buffers inside one window cell share the cell's
+/// window as their copy (`VICTORY_FOLD_BUFFERS=1`; off by default here).
+/// Ported by hand from skornuta/victory-fork 3542769a (after Trex b7beac9 /
+/// 1c8b2a5), where it is on by default and measured 179.2 -> 160.1 ms a
+/// frame and settles 4.5 -> 1.0 a frame on a 4090.
+fn fold_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FOLD_BUFFERS").is_some_and(|v| v == "1"))
+}
+
+/// Buffers folded into windows so far ([`fold_buffers`]).
+pub(crate) static FOLDED: AtomicU64 = AtomicU64::new(0);
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
     let mut map = buffers();
@@ -3391,6 +3427,30 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && size >= card_limits().0;
+        // Folded (`VICTORY_FOLD_BUFFERS`): a small buffer inside one window
+        // cell takes the cell's window as its copy, so that the buffer and
+        // the memory around it, which the title also reaches by address, are
+        // one copy. Two copies of the same bytes made every submission that
+        // refreshed one while a flight's shaders wrote the other wait for
+        // the card to drain (skornuta: ~2.8 times a frame in the world, for
+        // 10-40 KB each). One copy's own pending writes are left alone by its
+        // refresh and need no such wait.
+        if !big
+            && fold_buffers()
+            && !fine()
+            && key.0 & !(WINDOW - 1) == (entry.end - 1) & !(WINDOW - 1)
+            && let Some(window) = loose(key.0, entry.end, false, false)
+        {
+            if FOLDED.fetch_add(1, Ordering::Relaxed) < 24 {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    "a buffer's copy is its window's (VICTORY_FOLD_BUFFERS)"
+                );
+            }
+            entry.shadow = Some(window);
+            return entry.shadow.clone();
+        }
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();

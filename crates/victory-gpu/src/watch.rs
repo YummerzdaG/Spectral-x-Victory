@@ -68,6 +68,20 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
 /// call that resets written pages costs 30-70 microseconds whatever the
 /// range).
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
+
+/// [`AHEAD_GAP`], or `VICTORY_ASK_GAP_MB` (in MB) if set: ranges closer than
+/// it are one asking. A wider gap makes fewer kernel askings a submission
+/// (each takes the process's address-space lock, which the runtime's
+/// remaps also need) over more pages between the ranges.
+fn ahead_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_ASK_GAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(AHEAD_GAP, |mb| (mb << 20) / PAGE)
+    })
+}
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -103,7 +117,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + ahead_gap()
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -197,7 +211,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last, SRC_LONE) {
             j.ahead.push((first, last));
         }
     }
@@ -252,6 +266,8 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     let j = &mut *j;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     let mut granularity = 0;
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
@@ -265,6 +281,8 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
         )
     } != 0;
     j.resets += 1;
+    #[cfg(feature = "diagnostics")]
+    tally(SRC_FINE, failed, started);
     if failed {
         return None;
     }
@@ -284,6 +302,37 @@ pub(crate) fn last_write(page: usize) -> u64 {
     JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).written.get(&page).copied().unwrap_or(0)
 }
 
+/// Since the last frame line, kernel askings by where they come from, and
+/// their microseconds: [`SRC_RUN`] (a submission's runs asked ahead),
+/// [`SRC_LONE`] (its ranges that lie alone, [`ask_once`]), [`SRC_WRITES`]
+/// ([`writes`] outside an asking that stands), [`SRC_FINE`]
+/// ([`ask_fine`]); each with a twin for the askings the kernel refused
+/// (memory not write-watched, a run across reservations), which cost a
+/// system call too.
+#[cfg(feature = "diagnostics")]
+static SOURCES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+const SRC_RUN: usize = 0;
+const SRC_LONE: usize = 1;
+#[cfg(feature = "diagnostics")]
+const SRC_WRITES: usize = 2;
+#[cfg(feature = "diagnostics")]
+const SRC_FINE: usize = 3;
+
+#[cfg(feature = "diagnostics")]
+fn tally(source: usize, refused: bool, started: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = 2 * source + usize::from(refused);
+    SOURCES[i].fetch_add(1, Relaxed);
+    SOURCES[8 + i].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// [`SOURCES`], taken: counts then microseconds, in the order
+/// run, run refused, lone, lone refused, writes, writes refused, fine, fine refused.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn sources() -> [u64; 16] {
+    SOURCES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -293,7 +342,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if ask_kernel(j, first, last) {
+    if ask_kernel(j, first, last, SRC_RUN) {
         j.ahead.push((first, last));
         return;
     }
@@ -305,7 +354,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
-fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+fn ask_kernel(j: &mut Journal, first: usize, last: usize, source: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -325,6 +374,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         )
     } != 0;
     j.resets += 1;
+    #[cfg(feature = "diagnostics")]
+    tally(source, failed, started);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = source;
     if failed {
         return false;
     }
@@ -383,18 +436,30 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut granularity = 0;
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    // View memory the guards already hold cannot be write-watched: the
+    // kernel asking would only fail. Copies of it are flushed many times a
+    // frame, each time paying that failed call before the guards answer
+    // (`VICTORY_VIEW_SKIP=1`, [`known_view`]).
+    let known = guarded && known_view(first * PAGE);
     // SAFETY: the answer buffer holds `count` entries.
-    let failed = unsafe {
-        GetWriteWatch(
-            WRITE_WATCH_FLAG_RESET,
-            (first * PAGE) as *const _,
-            (last - first) * PAGE,
-            j.found.as_mut_ptr().cast(),
-            &mut count,
-            &mut granularity,
-        )
-    } != 0;
-    j.resets += 1;
+    let failed = known
+        || unsafe {
+            GetWriteWatch(
+                WRITE_WATCH_FLAG_RESET,
+                (first * PAGE) as *const _,
+                (last - first) * PAGE,
+                j.found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        } != 0;
+    j.resets += u64::from(!known);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        KNOWN_VIEW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        tally(SRC_WRITES, failed, started);
+    }
     let guarded = if failed {
         count = 0;
         if !guarded {
@@ -433,6 +498,27 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 
 /// Guarded blocks of view memory.
 const BLOCK: usize = PAGE;
+
+/// Whether the block holding `start` is view memory the guards already
+/// hold (read-only by our hand, or noted absent), so that asking the
+/// kernel's write watch about it can only fail: `VICTORY_VIEW_SKIP=1`
+/// (off by default here). Ported by hand from fxceless/victory-fork
+/// 9376fd60 (pull request #670 by Jonirulah), where it is on by default
+/// (`VICTORY_VIEW_ASK=1` asks anyway).
+fn known_view(start: usize) -> bool {
+    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*SKIP.get_or_init(|| std::env::var_os("VICTORY_VIEW_SKIP").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let g = guards();
+    let first = start / BLOCK;
+    g.protected.contains(&first) || g.absent.contains(&first)
+}
+
+/// Since the last frame line: [`writes`] askings not made because the
+/// range's first block is known guarded view memory ([`known_view`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) static KNOWN_VIEW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct Guards {
     /// Blocks we made read-only.

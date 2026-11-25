@@ -187,6 +187,10 @@ fn windows() -> bool {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// With `crate::indirect::hoisting`: the host list whose indirect draws
+    /// have their clamps recorded at the end of the part before it (by its
+    /// command list), and its `HostList::arg_writes` then.
+    hoist: Option<(usize, u64)>,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -493,6 +497,25 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
 }
 
 impl State {
+    /// Whether the clamps of indirect draws recorded in `list` go to the end
+    /// of the part before it: they went there so far, and nothing recorded
+    /// in `list` since may have written their arguments.
+    pub(crate) fn hoists_into(&self, list: &HostList) -> bool {
+        self.hoist
+            .is_some_and(|(into, writes)| into == list.list.as_raw() as usize && writes == list.arg_writes())
+    }
+
+    /// From here on the clamps of `list`'s indirect draws go to the end of
+    /// the part before it.
+    pub(crate) fn hoist_into(&mut self, list: &HostList) {
+        self.hoist = Some((list.list.as_raw() as usize, list.arg_writes()));
+    }
+
+    /// Ends the hoisting: whether there was one.
+    pub(crate) fn take_hoist(&mut self) -> bool {
+        self.hoist.take().is_some()
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;
@@ -2932,6 +2955,7 @@ impl State {
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
+        sink: Option<&HostList>,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
         count: Option<u64>,
@@ -3037,13 +3061,43 @@ impl State {
         if !windowed || list.first_use(WINDOW_USE) {
             self.window = None;
         }
+        // A draw of a run: clamped at the end of the part before this one
+        // (`crate::indirect::hoisting`), so that nothing of ours comes
+        // between the run's draws.
+        let hoisted = if kind != DISPATCH
+            && !windowed
+            && parts.is_none()
+            && crate::indirect::clamps_hoisted()
+            && self.hoists_into(list)
+        {
+            let clamped = sink.and_then(|sink| {
+                args.refresh(sink, arguments, len);
+                if let Some((s, at)) = &counter {
+                    s.refresh(sink, *at, 4);
+                }
+                #[cfg(feature = "diagnostics")]
+                sink.note_op(|| format!("hoisted clamp of indirect kind {kind} max {max} at {arguments:#x}"));
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                crate::indirect::bound_before(sink, (&args.buffer, offset), count_arg, (kind, stride, max))
+            });
+            if clamped.is_none() {
+                crate::indirect::HOISTED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            clamped
+        } else {
+            None
+        };
+        let inline = hoisted.is_none();
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
-        let hit = self
-            .window
-            .as_ref()
-            .filter(|w| same(w) && offset >= w.base)
-            .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
-            .map(|w| (w.scratch.clone(), offset - w.base));
+        let hit = match hoisted {
+            Some(hoisted) => Some(hoisted),
+            None => self
+                .window
+                .as_ref()
+                .filter(|w| same(w) && offset >= w.base)
+                .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
+                .map(|w| (w.scratch.clone(), offset - w.base)),
+        };
         let (bounded, at) = match hit {
             Some(hit) => hit,
             None => {
@@ -3111,7 +3165,9 @@ impl State {
             _ => false,
         };
         if !ran {
-            crate::indirect::done(list, &bounded);
+            if inline {
+                crate::indirect::done(list, &bounded);
+            }
             why("prepare failed");
             return false;
         }
@@ -3146,7 +3202,9 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
-        crate::indirect::done(list, &bounded);
+        if inline {
+            crate::indirect::done(list, &bounded);
+        }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {

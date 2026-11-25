@@ -939,6 +939,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Buffers for clamps of the next list's indirect draws recorded at the
+    /// end of this one (`crate::indirect::hoisting`).
+    clamp_chunks: Mutex<ClampChunks>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1921,6 +1924,23 @@ struct Deferred {
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
+    /// Steps that may write the title memory later indirect draws read as
+    /// arguments (title copies, runs, declared shader writes), counted for
+    /// clamps hoisted before a run of draws (`crate::indirect::hoisting`).
+    arg_writes: u64,
+}
+
+/// A list's buffers for clamped indirect arguments hoisted before the list
+/// after it (`HostList::clamp_room`): the buffers with the states this
+/// list leaves them in, how many are in use since the reset, the bytes
+/// taken of the last of those, and whether the list has the wait for
+/// earlier shader writes that comes before the clamps.
+#[derive(Default)]
+struct ClampChunks {
+    all: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    used: usize,
+    at: u64,
+    waited: bool,
 }
 
 impl Deferred {
@@ -3221,6 +3241,7 @@ impl Host {
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                clamp_chunks: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -3378,6 +3399,16 @@ impl Host {
                     }
                 }
             }
+        }
+        // Experiment (`VICTORY_SKIP_WC_COMPARE=1`, #868): declared writes to
+        // write-combining title memory are left out of the hashing and the
+        // compare (nothing of them is fetched back). The landing still closes
+        // them (`declared_writes`).
+        if crate::wc::skip_compare() {
+            for (_, ranges) in &mut declared {
+                ranges.retain(|&(lo, hi)| !crate::wc::leave_range(lo, hi));
+            }
+            declared.retain(|(_, ranges)| !ranges.is_empty());
         }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
@@ -3661,7 +3692,8 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && seen.insert((copy, lo, hi)) {
+                        let at = r.shadow.title_start();
+                        if lo < hi && !crate::wc::leave_piece(at + lo, at + hi) && seen.insert((copy, lo, hi)) {
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
@@ -3896,7 +3928,11 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
+                let at = r.shadow.title_start();
+                if lo < hi
+                    && !crate::wc::leave_piece(at + lo, at + hi)
+                    && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi))
+                {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
                 }
@@ -4860,6 +4896,16 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        {
+            // Buffers of hoisted clamps: free again, and in the common state
+            // (a buffer decays to it once the submission that ran the list
+            // is done; one never submitted never left it).
+            let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            (chunks.used, chunks.at, chunks.waited) = (0, 0, false);
+            for chunk in &mut chunks.all {
+                chunk.1 = D3D12_RESOURCE_STATE_COMMON;
+            }
+        }
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -5271,6 +5317,7 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.arg_writes += 1;
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -5324,9 +5371,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
+        deferred.arg_writes += 1;
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -5470,8 +5517,88 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Run(Box::new(work)));
-        self.deferred().refreshed.clear();
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.refreshed.clear();
+        deferred.arg_writes += 1;
+    }
+
+    /// Title copies, runs and declared shader writes recorded since the
+    /// reset (`Deferred::arg_writes`).
+    pub(crate) fn arg_writes(&self) -> u64 {
+        self.deferred().arg_writes
+    }
+
+    /// Shaders of the list write title memory in place (no host copy, so
+    /// nothing to defer): counted all the same, since the bytes may be
+    /// indirect arguments a later draw reads (a run of hoisted clamps ends
+    /// there, `crate::list::hoist`).
+    pub(crate) fn note_shader_write(&self) {
+        self.deferred().arg_writes += 1;
+    }
+
+    /// Room for `bytes` of clamped indirect arguments in this list's buffers
+    /// of hoisted clamps (`crate::indirect::bound_before`), writable by
+    /// shaders from here on in the list: the buffer and the offset (16-byte
+    /// aligned). None for more than a buffer holds.
+    pub(crate) fn clamp_room(&self, bytes: u64) -> Option<(ID3D12Resource, u64)> {
+        const CHUNK: u64 = 256 << 10;
+        let bytes = bytes.next_multiple_of(16);
+        if bytes > CHUNK {
+            return None;
+        }
+        let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
+        if chunks.used > 0 && chunks.at + bytes <= CHUNK {
+            let at = chunks.at;
+            chunks.at += bytes;
+            return Some((chunks.all[chunks.used - 1].0.clone(), at));
+        }
+        if chunks.used == chunks.all.len() {
+            let buffer = host()?.uav_buffer(CHUNK)?;
+            name(&buffer, || "hoisted indirect arguments".to_string());
+            chunks.all.push((buffer, D3D12_RESOURCE_STATE_COMMON));
+        }
+        let i = chunks.used;
+        chunks.used += 1;
+        chunks.at = bytes;
+        let mut barriers = Vec::new();
+        if !chunks.waited {
+            // What the list's shaders wrote before (the title's argument
+            // and count passes) first.
+            chunks.waited = true;
+            barriers.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                ..Default::default()
+            });
+        }
+        let (buffer, state) = &mut chunks.all[i];
+        if *state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+            barriers.push(transition(buffer, *state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            *state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        }
+        let buffer = buffer.clone();
+        // SAFETY: an open list and live buffers.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+        Some((buffer, 0))
+    }
+
+    /// The hoisted clamps' arguments written so far become readable as
+    /// indirect arguments by the lists after this one.
+    pub(crate) fn clamp_end(&self) {
+        let mut chunks = self.clamp_chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let used = chunks.used;
+        let barriers: Vec<_> = chunks.all[..used]
+            .iter_mut()
+            .filter(|(_, state)| *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            .map(|(buffer, state)| {
+                *state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                transition(buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)
+            })
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -6477,6 +6604,10 @@ impl Meter {
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
+        #[cfg(feature = "diagnostics")]
+        let sources = crate::watch::sources().map(|v| v as f64 / frames);
+        #[cfg(feature = "diagnostics")]
+        let known_view = crate::watch::KNOWN_VIEW.swap(0, Ordering::Relaxed) as f64 / frames;
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
@@ -6539,6 +6670,16 @@ impl Meter {
                 slow[1] as f64 / 1e3 / frames,
                 slow[2] as f64 / 1e3
             );
+            #[cfg(feature = "diagnostics")]
+            {
+                let n = sources;
+                tracing::info!(
+                    "write-watch askings per frame by source (count / ms; refused in brackets): runs asked ahead {:.0} / {:.1} [{:.0} / {:.1}], lone ranges {:.0} / {:.1} [{:.0} / {:.1}], writes {:.0} / {:.1} [{:.0} / {:.1}], echo {:.0} / {:.1} [{:.0} / {:.1}]; not asked, known guarded view memory {:.0} (VICTORY_VIEW_SKIP=1)",
+                    n[0], n[8] / 1e3, n[1], n[9] / 1e3, n[2], n[10] / 1e3, n[3], n[11] / 1e3,
+                    n[4], n[12] / 1e3, n[5], n[13] / 1e3, n[6], n[14] / 1e3, n[7], n[15] / 1e3,
+                    known_view
+                );
+            }
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
@@ -6556,6 +6697,18 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+            }
+            if crate::indirect::hoisting() {
+                let h = crate::indirect::HOISTED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "hoisted indirect clamps per frame: {:.0} runs given a part before them, {:.0} clamps there, {:.0} clamped in place all the same",
+                    h[0],
+                    h[1],
+                    h[2]
+                );
+            }
+            if crate::wc::trapping() {
+                crate::wc::trap_report(frames);
             }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \

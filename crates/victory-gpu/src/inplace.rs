@@ -307,6 +307,28 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::remap_part(10, whole.elapsed().as_nanos() as u64);
 }
 
+/// The addresses outside `[at, at + len)` at which views show the 64 KiB
+/// pages that views show inside it (`crate::wc`).
+pub(crate) fn other_views(at: usize, len: usize) -> Vec<usize> {
+    let v = views();
+    let end = at.saturating_add(len);
+    let mut out = Vec::new();
+    for (&base, &(vlen, section, offset)) in v.views.range(..end).rev() {
+        if base + vlen <= at {
+            break;
+        }
+        let (lo, hi) = (base.max(at), (base + vlen).min(end));
+        for k in (lo - base) / K64..(hi - base).div_ceil(K64) {
+            if let Some(shown) = v.pages.get(&(section, offset + (k * K64) as u64)) {
+                out.extend(shown.iter().copied().filter(|&a| a < at || a >= end));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).

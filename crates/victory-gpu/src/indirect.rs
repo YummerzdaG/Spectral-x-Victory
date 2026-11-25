@@ -435,6 +435,142 @@ fn record_clamp_as(
     true
 }
 
+/// `VICTORY_HOIST_CLAMPS=1` (off by default), ported by hand from
+/// alex3112/VIctory ccab9730 and 76387c2d (its mode 7, its default there):
+/// the clamps of a run of indirect draws are recorded, one after another,
+/// at the end of the part of the list before the run, into buffers the
+/// draws read at offsets (`HostList::clamp_room`), so that nothing of ours
+/// (a dispatch, its barriers and state changes) comes between the run's
+/// draws. A run ends where the list may write title memory again (a title
+/// copy, a deferred run, a declared shader write: `HostList::arg_writes`),
+/// at a cut for a wait, and where the list closes.
+///
+/// `VICTORY_HOIST_CLAMPS=cut` (diagnostic): the list is cut where a run
+/// starts all the same, but every clamp stays in place, to tell a wrong
+/// picture of the cuts (the state set again on the new list) from one of
+/// the hoisted clamps.
+pub(crate) fn hoisting() -> bool {
+    hoist_mode() != 0
+}
+
+/// With [`hoisting`]: the clamps go before the run (not with `=cut`).
+pub(crate) fn clamps_hoisted() -> bool {
+    hoist_mode() == 1
+}
+
+fn hoist_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HOIST_CLAMPS").as_deref() {
+        Ok("1") => {
+            tracing::warn!("VICTORY_HOIST_CLAMPS=1: clamps of indirect draws are recorded before their runs (alex3112)");
+            1
+        }
+        Ok("cut") => {
+            tracing::warn!("VICTORY_HOIST_CLAMPS=cut: lists are cut where a run of indirect draws starts, clamps stay in place (diagnostic)");
+            2
+        }
+        _ => 0,
+    })
+}
+
+/// With [`hoisting`]: runs given a part of their own before them, clamps
+/// recorded there, and clamps of a run recorded in place all the same (no
+/// room in a buffer of hoisted arguments).
+pub(crate) static HOISTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// As [`bound`], recorded at the end of `clamps`, a list that runs before
+/// the one that executes (and is still open: [`hoisting`]): the buffer and
+/// the offset of the clamped records, readable as indirect arguments once
+/// `clamps` ended them (`HostList::clamp_end`). The clamps there run one
+/// after another, so that the list's budget is charged in the order of the
+/// draws as when each clamp precedes its draw (without that, whole mesh
+/// objects flickered in alex3112's tests: the records past the budget were
+/// not the same ones from frame to frame).
+pub(crate) fn bound_before(
+    clamps: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+) -> Option<(ID3D12Resource, u64)> {
+    let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    if spec.2 == 0 {
+        return None;
+    }
+    let (c, budget) = (clamp()?, clamps.budget()?);
+    let (dst, at) = clamps.clamp_room(bytes)?;
+    record_hoisted(c, &clamps.list, (&dst, at), budget, src, count, spec).then(|| {
+        HOISTED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (dst, at)
+    })
+}
+
+/// The clamp of [`record_clamp`] into `dst` at offset `at` (16-byte
+/// aligned), a buffer already writable by shaders ([`bound_before`]): no
+/// state changes, and a wait for it after it, so the next clamp charges the
+/// budget after it.
+fn record_hoisted(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, at): (&ID3D12Resource, u64),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+) -> bool {
+    let Some(bytes) = validate_layout((kind, stride, records), src_offset, count.map(|(_, off)| off)) else {
+        return false;
+    };
+    // SAFETY: live D3D12 buffer resources.
+    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + at) };
+    if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
+        return false;
+    }
+    let fits = |offset: u64, len: u64| offset.checked_add(len).is_some_and(|end| end <= u64::from(u32::MAX));
+    let (src_gpu, args_offset) = if fits(src_offset, bytes) {
+        (src_base, src_offset as u32)
+    } else {
+        let Some(rebased) = src_base.checked_add(src_offset) else {
+            return false;
+        };
+        (rebased, 0)
+    };
+    let (count_gpu, has_count, count_offset) = match count {
+        Some((buf, off)) => {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { buf.GetGPUVirtualAddress() };
+            if !base.is_multiple_of(4) {
+                return false;
+            }
+            if fits(off, 4) {
+                (base, 1u32, off as u32)
+            } else {
+                let Some(rebased) = base.checked_add(off) else {
+                    return false;
+                };
+                (rebased, 1, 0)
+            }
+        }
+        None => (src_gpu, 0, 0),
+    };
+    let constants = [kind, stride, records, args_offset, has_count, count_offset];
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    // SAFETY: an open list; our root signature and pipeline; live source,
+    // count, destination (writable) and budget buffers.
+    unsafe {
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, count_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.Dispatch(records.div_ceil(64), 1, 1);
+        l.ResourceBarrier(&[uav_barrier()]);
+    }
+    true
+}
+
 /// After indirect execution (or if preparation failed after [`bound`]):
 /// returns the scratch buffer to the common state for the next call.
 pub(crate) fn done(list: &HostList, scratch: &ID3D12Resource) {
@@ -720,6 +856,114 @@ void main() {
             for spot in [PIECE_SPOT, (64 << 10) - 1, (64 << 10) - 2, 0, 1024 * 37 + 5] {
                 card_compare_on_warp(crate::host::CARD_COMPARE, |pieces| pieces.div_ceil(64), spot, skew);
                 card_compare_on_warp(crate::host::CARD_COMPARE_WIDE, |pieces| pieces, spot, skew);
+            }
+        }
+    }
+
+    /// The wide and the narrow compare side by side on the same copy, over
+    /// random data, skews, sizes and changes of 1 to 64 bytes in random
+    /// places, through store (0), compare (1) and compare-and-store (2):
+    /// wherever the narrow one flags a piece, the wide one must too (and
+    /// both must flag every piece whose widened span holds a changed byte).
+    #[test]
+    fn warp_wide_and_narrow_compares_agree_on_random_changes() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let narrow = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("narrow compiles");
+        let wide = compile_cs(&warp.device, crate::host::CARD_COMPARE_WIDE).expect("wide compiles");
+        const PIECE: usize = 64 << 10;
+        const MOST: u32 = 6;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let room = PIECE * MOST as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(room as u64);
+        let (_hn, _, hn_gpu) = warp.shared_buffer(16 * u64::from(MOST) + 16);
+        let (_hw, _, hw_gpu) = warp.shared_buffer(16 * u64::from(MOST) + 16);
+        let (_dn, dn_ptr, dn_gpu) = warp.shared_buffer(4 * u64::from(MOST));
+        let (_dw, dw_ptr, dw_gpu) = warp.shared_buffer(4 * u64::from(MOST));
+        for round in 0..80 {
+            let skew = (next() % (PIECE as u64)) as u32 & !3;
+            let pieces = 1 + (next() % u64::from(MOST - 1)) as u32;
+            // The copy: `size` bytes, a multiple of 64 KiB, at least the pieces' span.
+            let size = (pieces as usize * PIECE).min(room);
+            // SAFETY: inside the mapping.
+            unsafe {
+                for i in 0..size {
+                    now_ptr.add(i).write_volatile((next() >> 24) as u8);
+                }
+            }
+            let run = |warp: &mut WarpHarness, mode: u32| -> (Vec<u32>, Vec<u32>) {
+                // SAFETY: our open list, live buffers, the compares' own root
+                // signatures; the mappings hold what is read and written.
+                unsafe {
+                    for p in 0..pieces as usize {
+                        dn_ptr.cast::<u32>().add(p).write_volatile(7);
+                        dw_ptr.cast::<u32>().add(p).write_volatile(7);
+                    }
+                    let constants = [0u32, skew, size as u32, pieces, 0, mode];
+                    for (c, hashes, differs, groups) in
+                        [(&narrow, hn_gpu, dn_gpu, pieces.div_ceil(64)), (&wide, hw_gpu, dw_gpu, pieces)]
+                    {
+                        warp.list.SetComputeRootSignature(&c.root);
+                        warp.list.SetPipelineState(&c.pso);
+                        warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                        warp.list.SetComputeRootUnorderedAccessView(2, hashes);
+                        warp.list.SetComputeRootUnorderedAccessView(3, differs);
+                        warp.list.Dispatch(groups, 1, 1);
+                    }
+                }
+                warp.submit_and_wait();
+                // SAFETY: as above.
+                unsafe {
+                    (
+                        (0..pieces as usize).map(|p| dn_ptr.cast::<u32>().add(p).read_volatile()).collect(),
+                        (0..pieces as usize).map(|p| dw_ptr.cast::<u32>().add(p).read_volatile()).collect(),
+                    )
+                }
+            };
+            run(&mut warp, 0);
+            let mode = if round % 2 == 0 { 1 } else { 2 };
+            for _ in 0..4 {
+                // Change 1-64 bytes at a random place inside the pieces' span.
+                let span_end = ((pieces as usize * PIECE).saturating_sub(skew as usize)).min(size);
+                // Half of them end just before a piece's boundary, where a
+                // copy that starts off 16 bytes has its widened chunk.
+                let (len, at) = if next() % 2 == 0 {
+                    let k = 1 + (next() % 20) as usize;
+                    let boundary = (1 + (next() % u64::from(pieces)) as usize) * PIECE - skew as usize;
+                    (1 + (next() % k as u64) as usize, boundary.saturating_sub(k).min(span_end.saturating_sub(1)))
+                } else {
+                    let len = 1 + (next() % 64) as usize;
+                    (len, (next() as usize) % span_end.saturating_sub(len).max(1))
+                };
+                // SAFETY: inside the mapping.
+                unsafe {
+                    for i in at..(at + len).min(size) {
+                        let b = now_ptr.add(i).read_volatile();
+                        now_ptr.add(i).write_volatile(b ^ 0xA5);
+                    }
+                }
+                let (n, w) = run(&mut warp, mode);
+                for p in 0..pieces as usize {
+                    let lo = (p * PIECE).saturating_sub(skew as usize) & !15;
+                    let hi = (((p + 1) * PIECE - skew as usize).min(size) + 15) & !15;
+                    let touched = at < hi && at + len > lo;
+                    assert!(n[p] <= w[p], "round {round} skew {skew} piece {p}: narrow flagged, wide did not (at {at} len {len})");
+                    if touched {
+                        assert_eq!(w[p], 1, "round {round} skew {skew} piece {p}: wide missed a change (at {at} len {len})");
+                    }
+                }
+                if mode == 1 {
+                    // Store the new hashes before the next change.
+                    run(&mut warp, 0);
+                }
             }
         }
     }
@@ -1334,6 +1578,154 @@ void main() {
             b3.as_raw(),
             "grown scratch buffer must persist across reset"
         );
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+    }
+
+    /// Clamps hoisted before a run (`bound_before`: one buffer, records at
+    /// offsets, one clamp after another) give each draw the same records as
+    /// clamps in place before each draw, and charge the budget the same,
+    /// also where it runs out partway through the run (alex3112's flicker:
+    /// the records past the budget must be the same ones).
+    #[test]
+    fn warp_hoisted_clamps_match_clamps_in_place() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_INDEXED: u32 = 1;
+        const STRIDE: u32 = 20;
+        const DRAWS: usize = 48;
+        let records = |i: usize| if i % 7 == 3 { 3u32 } else { 1 };
+        let firsts: Vec<usize> = (0..DRAWS).scan(0usize, |n, i| {
+            let at = *n;
+            *n += records(i) as usize;
+            Some(at)
+        }).collect();
+        let all = firsts[DRAWS - 1] + records(DRAWS - 1) as usize;
+        let src_bytes = all * STRIDE as usize;
+        let (src_buf, src_ptr, _) = warp.shared_buffer(src_bytes as u64);
+        for r in 0..all {
+            let huge = r % 5 == 0;
+            let words: [u32; 5] = [
+                if huge { u32::MAX } else { 3 + r as u32 },
+                if huge { u32::MAX } else { 1 },
+                100 + r as u32,
+                r as u32,
+                7000 + r as u32,
+            ];
+            for (w, v) in words.into_iter().enumerate() {
+                // SAFETY: inside the mapped source buffer.
+                unsafe { src_ptr.add(r * STRIDE as usize + w * 4).cast::<u32>().write_unaligned(v) };
+            }
+        }
+        let (_ba, budget_a, budget_a_gpu) = warp.shared_buffer(256);
+        let (_bb, budget_b, budget_b_gpu) = warp.shared_buffer(256);
+        // SAFETY: mapped budget words.
+        unsafe {
+            std::ptr::write_bytes(budget_a, 0, 256);
+            std::ptr::write_bytes(budget_b, 0, 256);
+        }
+        // In place: each draw's clamp into a scratch buffer of its own,
+        // copied out at its draw's offset.
+        let place: Vec<u64> = (0..DRAWS)
+            .scan(0u64, |n, i| {
+                let at = *n;
+                *n += u64::from(records(i) * STRIDE).next_multiple_of(16);
+                Some(at)
+            })
+            .collect();
+        let out_bytes = place[DRAWS - 1] + u64::from(records(DRAWS - 1) * STRIDE).next_multiple_of(16);
+        let (read_a, read_a_ptr, _) = warp.shared_buffer(out_bytes);
+        let (read_b, read_b_ptr, _) = warp.shared_buffer(out_bytes);
+        let scratch: Vec<ID3D12Resource> = (0..DRAWS).map(|_| warp.default_uav(64 << 10)).collect();
+        for i in 0..DRAWS {
+            let spec = (KIND_INDEXED, STRIDE, records(i));
+            let src = (&src_buf, (firsts[i] * STRIDE as usize) as u64);
+            assert!(record_clamp(&warp.clamp, &warp.list, &scratch[i], budget_a_gpu, src, None, spec));
+            done_on(&warp.list, &scratch[i]);
+            // SAFETY: open list; the scratch buffer is in the common state.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(&scratch[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                warp.list.CopyBufferRegion(&read_a, place[i], &scratch[i], 0, u64::from(records(i) * STRIDE));
+                warp.list.ResourceBarrier(&[transition(&scratch[i], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        }
+        // Hoisted: one buffer, every draw's records at its offset.
+        let hoisted = warp.default_uav(out_bytes);
+        // SAFETY: open list, live buffer.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&hoisted, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        for i in 0..DRAWS {
+            let spec = (KIND_INDEXED, STRIDE, records(i));
+            let src = (&src_buf, (firsts[i] * STRIDE as usize) as u64);
+            assert!(record_hoisted(&warp.clamp, &warp.list, (&hoisted, place[i]), budget_b_gpu, src, None, spec));
+        }
+        // SAFETY: open list, live buffers.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&hoisted, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&read_b, 0, &hoisted, 0, out_bytes);
+            warp.list.ResourceBarrier(&[transition(&hoisted, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the GPU work is done; mapped buffers.
+        let (a, b, spent) = unsafe {
+            (
+                std::slice::from_raw_parts(read_a_ptr.cast_const(), out_bytes as usize).to_vec(),
+                std::slice::from_raw_parts(read_b_ptr.cast_const(), out_bytes as usize).to_vec(),
+                (budget_a.cast::<u32>().read_volatile(), budget_b.cast::<u32>().read_volatile()),
+            )
+        };
+        assert_eq!(spent.0, spent.1, "the budget is charged the same");
+        let (mut kept, mut emptied) = (0, 0);
+        for i in 0..DRAWS {
+            let (lo, hi) = (place[i] as usize, (place[i] + u64::from(records(i) * STRIDE)) as usize);
+            assert_eq!(a[lo..hi], b[lo..hi], "draw {i}: hoisted records differ from records clamped in place");
+            for r in 0..records(i) as usize {
+                let at = lo + r * STRIDE as usize;
+                let count = u32::from_le_bytes(a[at..at + 4].try_into().unwrap());
+                if count == 0 { emptied += 1 } else { kept += 1 }
+            }
+        }
+        assert!(kept > 0 && emptied > 0, "the budget runs out partway ({kept} kept, {emptied} emptied)");
+    }
+
+    /// `HostList::clamp_room` on the host device: room is taken in order in
+    /// one buffer (16-byte steps), the next buffer when one is full, none
+    /// for more than a buffer holds; after a reset the first buffer is used
+    /// again from its start.
+    #[test]
+    fn host_list_hoisted_clamps_take_room_in_order() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((src_buf, src_ptr)) = host.shared_buffer(512 << 10) else {
+            return;
+        };
+        // SAFETY: a mapped host buffer.
+        unsafe { std::ptr::write_bytes(src_ptr, 0x11, 512 << 10) };
+        let (b1, a1) = bound_before(&list, (&src_buf, 0), None, (1, 20, 1)).unwrap();
+        let (b2, a2) = bound_before(&list, (&src_buf, 20), None, (1, 20, 3)).unwrap();
+        assert_eq!((a1, a2), (0, 32));
+        assert_eq!(b1.as_raw(), b2.as_raw(), "room in the same buffer");
+        // 262,112 bytes: past what is left of the first buffer (96 taken of
+        // 262,144), within a buffer.
+        let (b3, a3) = bound_before(&list, (&src_buf, 0), None, (1, 20, 13_105)).unwrap();
+        assert_eq!(a3, 0, "a full buffer: the next one from its start");
+        assert_ne!(b3.as_raw(), b1.as_raw());
+        assert!(bound_before(&list, (&src_buf, 0), None, (1, 20, 14_000)).is_none(), "more than a buffer holds");
+        assert!(bound_before(&list, (&src_buf, 0), None, (1, 20, 0)).is_none(), "no records");
+        list.clamp_end();
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        let (b4, a4) = bound_before(&list, (&src_buf, 0), None, (1, 20, 2)).unwrap();
+        assert_eq!((b4.as_raw(), a4), (b1.as_raw(), 0), "after a reset: the first buffer from its start");
+        list.clamp_end();
         list.close();
         host.execute(&[&list]);
         list.reset();
