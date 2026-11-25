@@ -197,7 +197,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+        if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last, SRC_LONE) {
             j.ahead.push((first, last));
         }
     }
@@ -246,6 +246,8 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     let j = &mut *j;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     let mut granularity = 0;
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
@@ -259,6 +261,8 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
         )
     } != 0;
     j.resets += 1;
+    #[cfg(feature = "diagnostics")]
+    tally(SRC_FINE, failed, started);
     if failed {
         return None;
     }
@@ -278,6 +282,37 @@ pub(crate) fn last_write(page: usize) -> u64 {
     JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).written.get(&page).copied().unwrap_or(0)
 }
 
+/// Since the last frame line, kernel askings by where they come from, and
+/// their microseconds: [`SRC_RUN`] (a submission's runs asked ahead),
+/// [`SRC_LONE`] (its ranges that lie alone, [`ask_once`]), [`SRC_WRITES`]
+/// ([`writes`] outside an asking that stands), [`SRC_FINE`]
+/// ([`ask_fine`]); each with a twin for the askings the kernel refused
+/// (memory not write-watched, a run across reservations), which cost a
+/// system call too.
+#[cfg(feature = "diagnostics")]
+static SOURCES: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+const SRC_RUN: usize = 0;
+const SRC_LONE: usize = 1;
+#[cfg(feature = "diagnostics")]
+const SRC_WRITES: usize = 2;
+#[cfg(feature = "diagnostics")]
+const SRC_FINE: usize = 3;
+
+#[cfg(feature = "diagnostics")]
+fn tally(source: usize, refused: bool, started: std::time::Instant) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let i = 2 * source + usize::from(refused);
+    SOURCES[i].fetch_add(1, Relaxed);
+    SOURCES[8 + i].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// [`SOURCES`], taken: counts then microseconds, in the order
+/// run, run refused, lone, lone refused, writes, writes refused, fine, fine refused.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn sources() -> [u64; 16] {
+    SOURCES.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -287,7 +322,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     }
     let first = pieces[0].0;
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
-    if ask_kernel(j, first, last) {
+    if ask_kernel(j, first, last, SRC_RUN) {
         j.ahead.push((first, last));
         return;
     }
@@ -299,7 +334,7 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
-fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+fn ask_kernel(j: &mut Journal, first: usize, last: usize, source: usize) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -319,6 +354,10 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         )
     } != 0;
     j.resets += 1;
+    #[cfg(feature = "diagnostics")]
+    tally(source, failed, started);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = source;
     if failed {
         return false;
     }
@@ -389,6 +428,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         )
     } != 0;
     j.resets += 1;
+    #[cfg(feature = "diagnostics")]
+    tally(SRC_WRITES, failed, started);
     let guarded = if failed {
         count = 0;
         if !guarded {

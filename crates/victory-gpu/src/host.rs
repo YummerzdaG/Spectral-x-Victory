@@ -5970,6 +5970,8 @@ impl Meter {
         let card = crate::shadow::card_stats();
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
+        #[cfg(feature = "diagnostics")]
+        let sources = crate::watch::sources().map(|v| v as f64 / frames);
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
@@ -6018,6 +6020,15 @@ impl Meter {
                 slow[1] as f64 / 1e3 / frames,
                 slow[2] as f64 / 1e3
             );
+            #[cfg(feature = "diagnostics")]
+            {
+                let n = sources;
+                tracing::info!(
+                    "write-watch askings per frame by source (count / ms; refused in brackets): runs asked ahead {:.0} / {:.1} [{:.0} / {:.1}], lone ranges {:.0} / {:.1} [{:.0} / {:.1}], writes {:.0} / {:.1} [{:.0} / {:.1}], echo {:.0} / {:.1} [{:.0} / {:.1}]",
+                    n[0], n[8] / 1e3, n[1], n[9] / 1e3, n[2], n[10] / 1e3, n[3], n[11] / 1e3,
+                    n[4], n[12] / 1e3, n[5], n[13] / 1e3, n[6], n[14] / 1e3, n[7], n[15] / 1e3
+                );
+            }
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
                 tracing::info!(
