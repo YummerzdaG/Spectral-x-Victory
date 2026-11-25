@@ -5886,6 +5886,18 @@ impl Meter {
                     ms(21),
                     p[23]
                 );
+                if p[24] + p[25] + p[26] + p[27] > 0.0 {
+                    tracing::info!(
+                        "views unmapped per frame, by whether a page of them was ever touched (VICTORY_REMAP_TOUCHED=1): mapped by the \
+                         title's calls {:.0} never touched, {:.0} touched; mapped by the card's page copies {:.0} never touched, {:.0} \
+                         touched; the asking {:.1} ms",
+                        p[24],
+                        p[25],
+                        p[26],
+                        p[27],
+                        ms(28)
+                    );
+                }
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left > 0.0 {

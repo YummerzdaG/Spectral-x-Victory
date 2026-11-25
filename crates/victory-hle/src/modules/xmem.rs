@@ -24,8 +24,8 @@ use windows_sys::Win32::System::Memory::{
     SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
-    K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
-    PROCESS_MEMORY_COUNTERS,
+    K32GetPerformanceInfo, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PERFORMANCE_INFORMATION,
+    PROCESS_MEMORY_COUNTERS, PSAPI_WORKING_SET_EX_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::core::BOOL;
@@ -424,6 +424,9 @@ struct Physical {
     views: BTreeMap<usize, (usize, Slice)>,
     /// Where each page is shown, by section and index in it.
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// The views the card's page copies mapped, by address
+    /// (`VICTORY_REMAP_TOUCHED=1`: counted apart).
+    by_card: std::collections::HashSet<usize>,
 }
 
 impl Slice {
@@ -793,6 +796,39 @@ fn shown_at(physical: &Physical, address: usize) -> Option<(usize, usize)> {
         .map(|(base, (_, slice))| slice.key((address - base) / PAGE))
 }
 
+/// `VICTORY_REMAP_TOUCHED=1` (diagnostics, off by default): at each view's
+/// unmapping, whether any page of it was ever touched is asked of the
+/// system and counted, apart for the views the card's page copies mapped. A
+/// view nothing touched could have gone unmapped all along.
+fn remap_touched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_TOUCHED").is_some_and(|v| v == "1"))
+}
+
+/// Whether a page of the view `[at, at + size)` is in the working set (it
+/// was touched since it was mapped); only the first 16 pages are asked.
+fn touched(at: usize, size: usize) -> bool {
+    let mut pages = [PSAPI_WORKING_SET_EX_INFORMATION {
+        VirtualAddress: std::ptr::null_mut(),
+        // SAFETY: plain data.
+        VirtualAttributes: unsafe { std::mem::zeroed() },
+    }; 16];
+    let n = (size / 4096).clamp(1, pages.len());
+    for (k, page) in pages.iter_mut().enumerate().take(n) {
+        page.VirtualAddress = (at + k * 4096) as *mut c_void;
+    }
+    // SAFETY: a buffer of `n` entries for our own process.
+    let ok = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            pages.as_mut_ptr().cast(),
+            (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+        )
+    };
+    // SAFETY: the union's flags, written by the query.
+    ok != 0 && pages[..n].iter().any(|p| unsafe { p.VirtualAttributes.Flags } & 1 != 0)
+}
+
 /// `VICTORY_SCATTER_ONE_LOCK=1` (off by default): a scatter call takes the
 /// page table and the remapping lock once for all its pages, not once per
 /// page; texture refreshes read in place wait for each taking of the
@@ -885,6 +921,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
         }
+        physical.by_card.insert(to + k);
     }
     true
 }
@@ -1056,6 +1093,13 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         victory_gpu::title_memory_remapped(at, size);
         victory_gpu::remap_part(12, 1);
         victory_gpu::remap_part(13, size as u64);
+        let card = physical.by_card.remove(&at);
+        if remap_touched() {
+            let asking = std::time::Instant::now();
+            let part = 24 + 2 * usize::from(card) + usize::from(touched(at, size));
+            victory_gpu::remap_part(part, 1);
+            victory_gpu::remap_part(28, asking.elapsed().as_nanos() as u64);
+        }
         if at < base || at + size > end {
             victory_gpu::remap_part(14, 1);
         }

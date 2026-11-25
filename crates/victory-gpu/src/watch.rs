@@ -805,8 +805,11 @@ impl Drop for Remapping {
 /// page-mapping copies of the card's, 20 pages asked for where they
 /// already were shown, 21 splitting the placeholder alone (part of 2), 22
 /// placeholder splits asked for, 23 views mapped and unmapped for one write
-/// of ours into physical pages (a DirectStorage destination).
-pub static REMAP_PARTS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
+/// of ours into physical pages (a DirectStorage destination); with
+/// `VICTORY_REMAP_TOUCHED=1`, of the views unmapped: 24 never touched and
+/// 25 touched among those the title's own calls mapped, 26 never touched
+/// and 27 touched among those the card's page copies mapped, 28 the asking.
+pub static REMAP_PARTS: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
 
 /// Adds `n` to part `i` of the remapping account ([`REMAP_PARTS`]).
 pub fn remap_part(i: usize, n: u64) {
