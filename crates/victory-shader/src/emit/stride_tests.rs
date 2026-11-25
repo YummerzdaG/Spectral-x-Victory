@@ -5,7 +5,7 @@
 //! Marvisak/VIctory#1762 (AlanQiang0418, rminzao).
 
 use super::host::{Dispatch, Host, Root, Stride, View};
-use super::{HostShader, SKIP_SHIFT, SLOT_SKIPS, lower, validator};
+use super::{HostShader, SKIP_SHIFT, SLOT_SKIPS, SLOT_STRIDES, lower, validator};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
 };
@@ -415,6 +415,108 @@ fn scalar_loads_of_structured_views_add_the_bytes_their_views_start_early() {
                 )
                 .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
             assert_eq!(words[0], vec![201; 32], "{label}, view {skip} bytes early");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// User data: s0 the heap index of a buffer (a root constant), s1 the
+/// resource heap, s2 a table with a raw UAV. Each lane stores dword 2 of
+/// the buffer (a scalar buffer load through a descriptor picked from the
+/// heap) to dword `lane` of the UAV.
+const HEAP_SCALAR_WAVE32: &[u32] = &[
+    0x8F04_8500, // s_lshl_b32 s4, s0, 5
+    0xBE86_0301, // s_mov_b32 s6, s1
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xF408_0203,
+    0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF420_0504,
+    0xFA00_0008, // s_buffer_load_dword s20, s[8:11], 0x8
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x7E02_0214, // v_mov_b32 v1, s20
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0xE070_1000,
+    0x8004_0102, // buffer_store_dword v1, v2, s[16:19], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
+/// A scalar load through a descriptor the program picks from the heap
+/// reads the buffer view there as raw bytes, from the view's first byte
+/// when its raw view starts early (the skips' table says by how much);
+/// the constant-buffer branch beside it stays valid DXIL (`build`
+/// validates: the first form of the skip left that branch reading a value
+/// of the raw branch's block, invalid bitcode in 2,054 programs).
+#[test]
+fn a_heap_picked_scalar_load_reads_from_the_views_first_byte() {
+    let shader = build(
+        HEAP_SCALAR_WAVE32,
+        vec![
+            param(RootType::Constants, 0),
+            param(RootType::ResourceHeap, 1),
+            param(RootType::Table, 2),
+        ],
+        vec![entry(ResourceType::Uav, 4, 2)],
+        32,
+    );
+    let mut slots = shader.root_srvs.clone();
+    slots.sort_unstable();
+    assert_eq!(slots, [SLOT_SKIPS, SLOT_STRIDES], "the skips' and the strides' tables");
+    // Root views follow the user data, by slot.
+    let root = |slot: u8| 1 + slots.iter().position(|&s| s == slot).unwrap() as u32;
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let (pipeline_root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                // The buffer is at heap index 1, the UAV's table at 0.
+                RootType::Constants => 1,
+                RootType::Table => 0,
+                other => panic!("unexpected user data {other:?}"),
+            };
+        }
+        for skip in [0u32, 8] {
+            let data: Vec<u32> = std::iter::repeat_n(0xDEAD, (skip / 4) as usize).chain([7, 8, 9, 10]).collect();
+            let views = [
+                View::RawUav(32),
+                View::Buffer {
+                    data: &data,
+                    stride: Stride::Raw,
+                },
+            ];
+            let table = vec![4, 4 | skip << SKIP_SHIFT];
+            let words = host
+                .dispatch(
+                    &pipeline_root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (root(SLOT_SKIPS), Root::View { srv: true, data: table.clone() }),
+                            (root(SLOT_STRIDES), Root::View { srv: true, data: table }),
+                        ],
+                        views: &views,
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(words[0], vec![9; 32], "{label}, view {skip} bytes early");
         }
         ran += 1;
     }
