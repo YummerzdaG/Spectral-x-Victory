@@ -1,0 +1,886 @@
+//! Stage 3 of PORTPort/DESIGN_raytracing.md: the title's acceleration
+//! structures, built on the CPU in the console's XDXR layout
+//! (`victory_formats::xdxr`) at the title's destinations, so the translated
+//! traversal programs read real structures (through title memory by
+//! address, [`crate::memory`]).
+//!
+//! The builder thunks (victory-hle `bvhlog`) hand over each build,
+//! rehydration and copy the title records instead of running
+//! `XboxBvhBuilder.dll`'s GPU work (which does not translate). At record
+//! time the descriptions are copied and the structure's size checked
+//! against the room the title allocated (the DLL's own prebuild size, or
+//! the dehydrated structure's); at submission, in order with the list's
+//! other steps, the inputs are read from title memory, the structure is
+//! built and written there (host copies of that memory take it as any
+//! write of title memory: `watch`).
+//!
+//! - Bottom level: triangles of every geometry (standard index and vertex
+//!   formats, the console's packed ones, geometry transforms), one per
+//!   leaf. An update (`PERFORM_UPDATE`) is built anew.
+//! - Top level: the instance descriptions, each with its structure's header
+//!   as it is at submission (an instance whose structure is not built yet is
+//!   never hit).
+//! - Rehydration: the dehydrated structure turned into the runtime one in
+//!   place, with its geometry (byte-exact with the state's model of the
+//!   console's own).
+//! - Postbuild sizes (compacted, current, serialization) written as the
+//!   structure's size.
+//!
+//! shortcut: the work runs on the submitting thread; a large rehydration
+//! burst while streaming costs milliseconds there. shortcut: AABB
+//! geometries are not built (the title has none).
+//!
+//! It replaces the DLL's own GPU builder (`VICTORY_BVH_BUILDER`, whose
+//! programs then never run). `VICTORY_BVH_BUILD=0` hands the calls back to
+//! the DLL.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::host::HostList;
+
+use victory_formats::geometry::{
+    PACKED_INDICES, PACKED_VERTICES, VERTEX_PREFIX, packed_triangles, packed_vertex,
+};
+use victory_formats::xdxr::{self, BlasInfo, Header, Instance, Mesh, Triangle};
+
+/// Whether the builder is on (`VICTORY_BVH_BUILD`, default on).
+pub fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_BVH_BUILD").map_or(true, |v| v != "0"))
+}
+
+/// Counters: what the builder did, for the log.
+#[derive(Clone, Copy)]
+enum C {
+    Bottom,
+    Top,
+    Rehydrated,
+    Copied,
+    TooBig,
+    Unsupported,
+    Failed,
+    Instances,
+    InstancesWithout,
+    Triangles,
+    Micros,
+    BottomUs,
+    TopUs,
+    RehydrateUs,
+    LongestUs,
+}
+
+const NAMES: [&str; 15] = [
+    "bottom",
+    "top",
+    "rehydrated",
+    "copied",
+    "too_big",
+    "unsupported",
+    "failed",
+    "instances",
+    "instances_without_structure",
+    "triangles",
+    "cpu_us",
+    "bottom_us",
+    "top_us",
+    "rehydrate_us",
+    "longest_us",
+];
+
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+fn add(c: C, n: u64) {
+    COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Logs the counters when the count of built structures is a power of two.
+fn built(c: C) {
+    add(c, 1);
+    let n: u64 = [C::Bottom, C::Top, C::Rehydrated, C::Copied]
+        .iter()
+        .map(|&c| COUNTS[c as usize].load(Ordering::Relaxed))
+        .sum();
+    if n.is_power_of_two() && n >= 16 {
+        let all: Vec<String> = NAMES
+            .iter()
+            .zip(&COUNTS)
+            .map(|(name, c)| format!("{name} {}", c.load(Ordering::Relaxed)))
+            .collect();
+        tracing::info!(target: "bvh", "BVH builder: {}", all.join(", "));
+    }
+}
+
+/// Structures of each kind checked so far, and those with problems.
+static CHECKED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+const CHECK_FIRST: u64 = 32;
+
+/// Checks the first few structures of each kind (0 bottom, 1 top, 2
+/// rehydrated) with `xdxr::validate_runtime` and logs what it finds. A
+/// rehydrated box may be tighter than its child's (the console's stored
+/// overrides), so that report does not count there.
+fn check(kind: usize, out: &[u8]) {
+    let n = CHECKED[kind][0].fetch_add(1, Ordering::Relaxed);
+    if n >= CHECK_FIRST {
+        return;
+    }
+    let problems: Vec<String> = xdxr::validate_runtime(out)
+        .into_iter()
+        .filter(|p| kind != 2 || !p.contains("outside its parent's box"))
+        .collect();
+    let bad = CHECKED[kind][1].fetch_add(u64::from(!problems.is_empty()), Ordering::Relaxed)
+        + u64::from(!problems.is_empty());
+    if !problems.is_empty() || n + 1 == CHECK_FIRST {
+        tracing::info!(
+            target: "bvh",
+            kind = ["bottom", "top", "rehydrated"][kind],
+            checked = n + 1,
+            with_problems = bad,
+            bytes = out.len(),
+            "BVH builder check: {} problems{}",
+            problems.len(),
+            problems.first().map(|p| format!(", first: {p}")).unwrap_or_default()
+        );
+    }
+}
+
+/// Logs a failure, the first few in full.
+fn failed(c: C, what: impl FnOnce() -> String) {
+    let n = COUNTS[c as usize].fetch_add(1, Ordering::Relaxed);
+    if n < 16 || n.is_power_of_two() {
+        tracing::warn!(target: "bvh", count = n + 1, "BVH builder: {}", what());
+    }
+}
+
+/// A copy of `len` bytes of title memory at `at`, if all of it is mapped.
+/// Read through the kernel, as submission copies are: `VirtualQuery` costs
+/// milliseconds a call in the title's big pools (host.rs `copy_mapped`),
+/// and the builder reads thousands of small ranges a frame.
+fn title(at: u64, len: usize) -> Option<Vec<u8>> {
+    if at == 0 || at >> 47 != 0 || len > 1 << 30 {
+        return None;
+    }
+    let mut b = vec![0u8; len];
+    crate::host::read_into(at as *const u8, &mut b).then_some(b)
+}
+
+/// Writes `b` over title memory at `at` (pages that are not mapped are
+/// left alone).
+fn store(at: u64, b: &[u8]) {
+    crate::watch::writing(at as usize, b.len());
+    crate::host::write_mapped(at as *mut u8, b.as_ptr(), b.len());
+}
+
+fn u32_at(b: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// A `D3D12_RAYTRACING_GEOMETRY_DESC` (56 bytes) of triangles.
+#[derive(Clone, Copy, Debug)]
+struct Geometry {
+    kind: u32,
+    flags: u32,
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    index_count: u32,
+    vertex_count: u32,
+    indices: u64,
+    vertices: u64,
+    stride: u64,
+}
+
+impl Geometry {
+    fn read(b: &[u8]) -> Geometry {
+        Geometry {
+            kind: u32_at(b, 0),
+            flags: u32_at(b, 4),
+            transform: u64_at(b, 8),
+            index_format: u32_at(b, 16),
+            vertex_format: u32_at(b, 20),
+            index_count: u32_at(b, 24),
+            vertex_count: u32_at(b, 28),
+            indices: u64_at(b, 32),
+            vertices: u64_at(b, 40),
+            stride: u64_at(b, 48),
+        }
+    }
+
+    fn triangles(&self) -> u32 {
+        if self.index_format == 0 {
+            self.vertex_count / 3
+        } else {
+            self.index_count / 3
+        }
+    }
+}
+
+/// The geometry descriptions of bottom-level inputs (layout 0: an array,
+/// 1: an array of pointers), copied.
+fn geometries(n: u32, layout: u32, at: u64) -> Option<Vec<Geometry>> {
+    let n = n as usize;
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    if layout == 0 {
+        let b = title(at, 56 * n)?;
+        return Some(b.chunks_exact(56).map(Geometry::read).collect());
+    }
+    let ptrs = title(at, 8 * n)?;
+    (0..n)
+        .map(|g| title(u64_at(&ptrs, 8 * g), 56).map(|b| Geometry::read(&b)))
+        .collect()
+}
+
+/// A geometry's triangles and vertices in title memory.
+struct TitleMesh {
+    tris: Option<Vec<[u32; 3]>>,
+    index16: Option<Vec<u8>>,
+    index32: Option<Vec<u8>>,
+    vertices: Vec<u8>,
+    stride: usize,
+    count: u32,
+    format: u32,
+    prefix: [u8; VERTEX_PREFIX],
+    transform: Option<[f32; 12]>,
+}
+
+/// DXGI formats of positions the builder reads.
+const R32G32B32A32_FLOAT: u32 = 2;
+const R32G32B32_FLOAT: u32 = 6;
+const R16G16B16A16_FLOAT: u32 = 10;
+const R16G16B16A16_SNORM: u32 = 13;
+const R32_UINT: u32 = 42;
+const R16_UINT: u32 = 57;
+
+impl TitleMesh {
+    fn new(g: &Geometry) -> Result<TitleMesh, String> {
+        if g.kind != 0 {
+            return Err("AABB geometry".into());
+        }
+        let (stride, flip) = victory_formats::geometry::stride(g.stride);
+        let stride = stride as usize;
+        let need = match g.vertex_format {
+            R32G32B32_FLOAT => 12,
+            R32G32B32A32_FLOAT => 16,
+            R16G16B16A16_FLOAT | R16G16B16A16_SNORM | PACKED_VERTICES => 8,
+            f => return Err(format!("vertex format {f}")),
+        };
+        if stride < need && g.vertex_count > 1 {
+            return Err(format!(
+                "stride {stride} for vertex format {}",
+                g.vertex_format
+            ));
+        }
+        let vlen = if g.vertex_count == 0 {
+            0
+        } else {
+            stride * (g.vertex_count as usize - 1) + need
+        };
+        let vertices = if vlen == 0 {
+            Vec::new()
+        } else {
+            title(g.vertices, vlen).ok_or("vertices not mapped")?
+        };
+        let mut prefix = [0u8; VERTEX_PREFIX];
+        if g.vertex_format == PACKED_VERTICES {
+            prefix.copy_from_slice(
+                &title(g.vertices - VERTEX_PREFIX as u64, VERTEX_PREFIX)
+                    .ok_or("prefix not mapped")?,
+            );
+        }
+        let tris = g.triangles() as usize;
+        let (mut out, mut index16, mut index32) = (None, None, None);
+        match g.index_format {
+            0 => {}
+            R16_UINT => index16 = Some(title(g.indices, 6 * tris).ok_or("indices not mapped")?),
+            R32_UINT => index32 = Some(title(g.indices, 12 * tris).ok_or("indices not mapped")?),
+            PACKED_INDICES => {
+                // The header, then the group records and triangle words,
+                // which say how far the pool reaches.
+                let head = title(g.indices, 12).ok_or("indices not mapped")?;
+                let groups = (u32_at(&head, 0) & 0x1_FFFF) as usize;
+                let words = 12 + 16 * groups + 4 * u32_at(&head, 4) as usize;
+                let front = title(g.indices, words).ok_or("indices not mapped")?;
+                let len = victory_formats::geometry::packed_len(&front).map_err(String::from)?;
+                let b = title(g.indices, len).ok_or("indices not mapped")?;
+                out = Some(packed_triangles(&b, flip).map_err(String::from)?);
+            }
+            f => return Err(format!("index format {f}")),
+        }
+        let transform = if g.transform == 0 {
+            None
+        } else {
+            let m = title(g.transform, 48).ok_or("transform not mapped")?;
+            Some(std::array::from_fn(|k| f32::from_bits(u32_at(&m, 4 * k))))
+        };
+        Ok(TitleMesh {
+            tris: out,
+            index16,
+            index32,
+            vertices,
+            stride,
+            count: g.vertex_count,
+            format: g.vertex_format,
+            prefix,
+            transform,
+        })
+    }
+}
+
+fn half(h: u16) -> f32 {
+    xdxr::from_half(h)
+}
+
+impl Mesh for TitleMesh {
+    fn triangle(&self, prim: u32) -> Option<[u32; 3]> {
+        let p = prim as usize;
+        if let Some(t) = &self.tris {
+            return t.get(p).copied();
+        }
+        if let Some(b) = &self.index16 {
+            let at = 6 * p;
+            let i = |k: usize| u32::from(u16::from_le_bytes([b[at + 2 * k], b[at + 2 * k + 1]]));
+            return (at + 6 <= b.len()).then(|| [i(0), i(1), i(2)]);
+        }
+        if let Some(b) = &self.index32 {
+            let at = 12 * p;
+            return (at + 12 <= b.len())
+                .then(|| [u32_at(b, at), u32_at(b, at + 4), u32_at(b, at + 8)]);
+        }
+        (3 * prim + 2 < self.count).then(|| [3 * prim, 3 * prim + 1, 3 * prim + 2])
+    }
+
+    fn vertex(&self, index: u32) -> Option<[f32; 3]> {
+        if index >= self.count {
+            return None;
+        }
+        let at = self.stride * index as usize;
+        let b = &self.vertices;
+        let f = |k: usize| f32::from_bits(u32_at(b, at + 4 * k));
+        let h = |k: usize| u16::from_le_bytes([b[at + 2 * k], b[at + 2 * k + 1]]);
+        let v = match self.format {
+            R32G32B32_FLOAT | R32G32B32A32_FLOAT => [f(0), f(1), f(2)],
+            R16G16B16A16_FLOAT => [half(h(0)), half(h(1)), half(h(2))],
+            R16G16B16A16_SNORM => {
+                std::array::from_fn(|k| (f32::from(h(k) as i16) / 32767.0).max(-1.0))
+            }
+            PACKED_VERTICES => packed_vertex(&self.prefix, b[at..at + 8].try_into().ok()?),
+            _ => return None,
+        };
+        Some(match &self.transform {
+            None => v,
+            Some(m) => xdxr::transform_point_rounded(m, v),
+        })
+    }
+}
+
+/// The triangles of a bottom-level build's geometries; vertices past their
+/// geometry make the triangle inactive.
+fn triangles(geoms: &[Geometry]) -> Result<Vec<Triangle>, String> {
+    let mut out = Vec::new();
+    for (gi, g) in geoms.iter().enumerate() {
+        let mesh = TitleMesh::new(g).map_err(|e| format!("geometry {gi}: {e}"))?;
+        for prim in 0..g.triangles() {
+            let v = mesh
+                .triangle(prim)
+                .and_then(|ix| {
+                    let p = ix.map(|i| mesh.vertex(i));
+                    Some([p[0]?, p[1]?, p[2]?])
+                })
+                .unwrap_or([[f32::NAN; 3]; 3]);
+            out.push(Triangle {
+                v,
+                geometry: gi as u32,
+                flags: g.flags as u8,
+                primitive: prim,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The instance descriptions of a top-level build and, for each, its
+/// structure's header as it is now.
+fn instances(n: u32, layout: u32, at: u64) -> Option<Vec<(Instance, Option<BlasInfo>)>> {
+    let n = n as usize;
+    let descs: Vec<Instance> = if n == 0 {
+        Vec::new()
+    } else if layout == 0 {
+        title(at, 64 * n)?
+            .chunks_exact(64)
+            .map(Instance::read)
+            .collect()
+    } else {
+        let ptrs = title(at, 8 * n)?;
+        (0..n)
+            .map(|k| title(u64_at(&ptrs, 8 * k), 64).map(|b| Instance::read(&b)))
+            .collect::<Option<_>>()?
+    };
+    let mut without = 0;
+    let out: Vec<(Instance, Option<BlasInfo>)> = descs
+        .into_iter()
+        .map(|i| {
+            let info = (i.blas % 256 == 0)
+                .then(|| title(i.blas, 64))
+                .flatten()
+                .and_then(|b| Header::read(&b))
+                .and_then(|h| BlasInfo::of(&h));
+            without += u64::from(info.is_none() && i.blas != 0);
+            (i, info)
+        })
+        .collect();
+    add(C::Instances, n as u64);
+    add(C::InstancesWithout, without);
+    Some(out)
+}
+
+/// At submission: `make` computes the structure (off any lock), then it is
+/// written over `[dest, dest + len)` in order with the list's other steps.
+fn at_submission(
+    list: &HostList,
+    kind: C,
+    dest: u64,
+    len: usize,
+    make: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
+) {
+    let made: Arc<Mutex<Option<Vec<u8>>>> = Arc::default();
+    let into = made.clone();
+    list.defer_host(move || {
+        let started = std::time::Instant::now();
+        // A builder bug must not take the submitting thread down.
+        let out =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(&make)).unwrap_or_else(|_| {
+                failed(C::Failed, || {
+                    format!("the builder panicked on the structure at {dest:#x}")
+                });
+                None
+            });
+        let us = started.elapsed().as_micros() as u64;
+        add(C::Micros, us);
+        add(kind, us);
+        COUNTS[C::LongestUs as usize].fetch_max(us, Ordering::Relaxed);
+        *into.lock().unwrap_or_else(|e| e.into_inner()) = out;
+    });
+    list.defer(move || {
+        let Some(out) = made.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        if out.len() <= len {
+            store(dest, &out);
+        }
+    });
+}
+
+/// Postbuild infos (`D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC`:
+/// destination, type) of a structure of `size` bytes, written at submission.
+fn postbuild(list: &HostList, n: u32, at: u64, size: u64) {
+    let Some(descs) = (n > 0).then(|| title(at, 16 * n as usize)).flatten() else {
+        return;
+    };
+    for k in 0..n as usize {
+        let (dst, kind) = (u64_at(&descs, 16 * k), u32_at(&descs, 16 * k + 8));
+        // Compacted and current size: 8 bytes; serialization: size, then
+        // the bottom levels a top level names (none counted).
+        let words: &[u64] = match kind {
+            0 | 3 => &[size],
+            2 => &[size, 0],
+            _ => continue,
+        };
+        let words = words.to_vec();
+        list.defer(move || {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            store(dst, &bytes);
+        });
+    }
+}
+
+/// `BuildRaytracingAccelerationStructureBatched2X`, one 0x50-byte
+/// description at `d`, with `room` bytes at its destination (the DLL's
+/// prebuild size): whether the builder took it.
+///
+/// # Safety
+/// `d` points at a readable description.
+pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(hl) = crate::list::host_list(list as crate::object::This) else {
+        return false;
+    };
+    // SAFETY: the caller's.
+    let b = unsafe { std::slice::from_raw_parts(d, 0x50) };
+    let (dest, ty, flags, n, layout, descs) = (
+        u64_at(b, 0),
+        u32_at(b, 8),
+        u32_at(b, 12),
+        u32_at(b, 16),
+        u32_at(b, 20),
+        u64_at(b, 24),
+    );
+    let (posts, post_at) = (u32_at(b, 0x30), u64_at(b, 0x38));
+    if dest == 0 || dest % 256 != 0 {
+        return false;
+    }
+    let top = ty == 0;
+    let (count, geoms) = if top {
+        (n as usize, Vec::new())
+    } else {
+        let Some(g) = geometries(n, layout, descs) else {
+            failed(C::Failed, || {
+                format!("bottom level at {dest:#x}: geometry descriptions not mapped")
+            });
+            return false;
+        };
+        if let Some(bad) = g.iter().find(|g| g.kind != 0) {
+            failed(C::Unsupported, || {
+                format!("bottom level at {dest:#x}: geometry type {}", bad.kind)
+            });
+            return false;
+        }
+        (g.iter().map(|g| g.triangles() as usize).sum(), g)
+    };
+    // Elements alone past the room: refused before the tree is counted.
+    if count as u64 * if top { 128 } else { 64 } > room {
+        failed(C::TooBig, || {
+            format!("{count} elements (top {top}) at {dest:#x}: the title has {room} bytes")
+        });
+        return false;
+    }
+    let Some(l) = xdxr::Layout::new(count, top) else {
+        failed(C::TooBig, || {
+            format!("{count} elements at {dest:#x}: past the format")
+        });
+        return false;
+    };
+    if l.size as u64 > room {
+        failed(C::TooBig, || {
+            format!(
+                "{count} elements (top {top}, flags {flags:#x}) at {dest:#x}: {} bytes, the title has {room}",
+                l.size
+            )
+        });
+        return false;
+    }
+    let size = l.size;
+    if top {
+        at_submission(hl, C::TopUs, dest, size, move || {
+            let Some(list) = instances(n, layout, descs) else {
+                failed(C::Failed, || {
+                    format!("top level at {dest:#x}: instance descriptions not mapped")
+                });
+                return None;
+            };
+            let out = xdxr::build_tlas(&list);
+            if let Some(o) = &out {
+                built(C::Top);
+                check(1, o);
+            }
+            out
+        });
+    } else {
+        at_submission(hl, C::BottomUs, dest, size, move || {
+            match triangles(&geoms) {
+                Ok(tris) => {
+                    add(C::Triangles, tris.len() as u64);
+                    let out = xdxr::build_blas(&tris);
+                    if let Some(o) = &out {
+                        built(C::Bottom);
+                        check(0, o);
+                    }
+                    out
+                }
+                Err(e) => {
+                    failed(C::Unsupported, || format!("bottom level at {dest:#x}: {e}"));
+                    None
+                }
+            }
+        });
+    }
+    postbuild(hl, posts, post_at, size as u64);
+    true
+}
+
+/// `RehydrateRaytracingAccelerationStructureBatched2X`, one 0x30-byte
+/// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` at `d`: whether
+/// the builder took it.
+///
+/// # Safety
+/// `d` points at a readable description.
+pub unsafe fn rehydrate(list: *mut u8, d: *const u8) -> bool {
+    if !enabled() {
+        return false;
+    }
+    let Some(hl) = crate::list::host_list(list as crate::object::This) else {
+        return false;
+    };
+    // SAFETY: the caller's.
+    let b = unsafe { std::slice::from_raw_parts(d, 0x30) };
+    let (dest, n, layout, descs, source) = (
+        u64_at(b, 0),
+        u32_at(b, 16),
+        u32_at(b, 20),
+        u64_at(b, 24),
+        u64_at(b, 0x20),
+    );
+    let source = if source == 0 { dest } else { source };
+    let Some(h) = title(source, 64).and_then(|b| Header::read(&b)) else {
+        failed(C::Failed, || {
+            format!("rehydration at {dest:#x}: no header at {source:#x}")
+        });
+        return false;
+    };
+    if h.flags & xdxr::FLAG_DEHYDRATED == 0 || h.flags & 0xFF != xdxr::VERSION {
+        failed(C::Unsupported, || {
+            format!("rehydration at {dest:#x}: flags {:#x}", h.flags)
+        });
+        return false;
+    }
+    let Some(geoms) = geometries(n, layout, descs) else {
+        failed(C::Failed, || {
+            format!("rehydration at {dest:#x}: geometry descriptions not mapped")
+        });
+        return false;
+    };
+    let total = h.total_bytes();
+    at_submission(hl, C::RehydrateUs, dest, total, move || {
+        let src = title(source, total)?;
+        if Header::read(&src)?.flags & xdxr::FLAG_DEHYDRATED == 0 {
+            // Done already (a list submitted again).
+            return None;
+        }
+        let meshes: Result<Vec<TitleMesh>, String> = geoms.iter().map(TitleMesh::new).collect();
+        let meshes = match meshes {
+            Ok(m) => m,
+            Err(e) => {
+                failed(C::Unsupported, || format!("rehydration at {dest:#x}: {e}"));
+                return None;
+            }
+        };
+        let refs: Vec<&dyn Mesh> = meshes.iter().map(|m| m as &dyn Mesh).collect();
+        match xdxr::rehydrate(&src, &refs) {
+            Ok(out) => {
+                built(C::Rehydrated);
+                check(2, &out);
+                Some(out)
+            }
+            Err(e) => {
+                failed(C::Failed, || format!("rehydration at {dest:#x}: {e}"));
+                None
+            }
+        }
+    });
+    true
+}
+
+/// `CopyRaytracingAccelerationStructure` (clone or compact: the header's
+/// size): whether the builder took it.
+pub fn copy(list: *mut u8, dst: u64, src: u64) -> bool {
+    if !enabled() || dst == 0 || src == 0 {
+        return false;
+    }
+    let Some(hl) = crate::list::host_list(list as crate::object::This) else {
+        return false;
+    };
+    let Some(h) = title(src, 64).and_then(|b| Header::read(&b)) else {
+        return false;
+    };
+    let len = h.total_bytes();
+    hl.defer(move || {
+        if let Some(from) = title(src, len) {
+            store(dst, &from);
+        }
+    });
+    built(C::Copied);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 256-byte aligned heap buffer standing in for title memory.
+    struct Title(Vec<u8>, usize);
+
+    impl Title {
+        fn new(len: usize) -> Title {
+            let v = vec![0u8; len + 256];
+            let off = (256 - v.as_ptr() as usize % 256) % 256;
+            Title(v, off)
+        }
+        fn va(&self) -> u64 {
+            self.0.as_ptr() as u64 + self.1 as u64
+        }
+        fn put(&mut self, at: usize, b: &[u8]) {
+            self.0[self.1 + at..self.1 + at + b.len()].copy_from_slice(b);
+        }
+    }
+
+    fn desc(g: &Geometry) -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [g.kind, g.flags] {
+            b.extend(w.to_le_bytes());
+        }
+        b.extend(g.transform.to_le_bytes());
+        for w in [
+            g.index_format,
+            g.vertex_format,
+            g.index_count,
+            g.vertex_count,
+        ] {
+            b.extend(w.to_le_bytes());
+        }
+        for w in [g.indices, g.vertices, g.stride] {
+            b.extend(w.to_le_bytes());
+        }
+        b
+    }
+
+    fn floats(v: &[f32]) -> Vec<u8> {
+        v.iter().flat_map(|x| x.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn geometries_in_title_memory_give_their_triangles() {
+        let mut mem = Title::new(4096);
+        // Geometry 0: four float3 vertices (stride 16), 16-bit indices, a
+        // transform moving x by 10.
+        let verts = [
+            0.0f32, 0.0, 0.0, 9.0, 1.0, 0.0, 0.0, 9.0, 0.0, 1.0, 0.0, 9.0, 1.0, 1.0, 0.0, 9.0,
+        ];
+        mem.put(0, &floats(&verts));
+        let ix: Vec<u8> = [0u16, 1, 2, 2, 1, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        mem.put(256, &ix);
+        mem.put(
+            512,
+            &floats(&[1.0, 0.0, 0.0, 10.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+        );
+        // Geometry 1: packed: one group of 3 vertices, one triangle, winding
+        // reversed; vertices 8 bytes after a 32-byte prefix (offset 1,
+        // mode 2 = as is, scale 0.5).
+        let mut packed = Vec::new();
+        for w in [1u32, 1, 0, 0, 0, 0, 0] {
+            packed.extend(w.to_le_bytes());
+        }
+        packed.extend((1u32 << 7 | 2 << 14).to_le_bytes());
+        for i in [0u16, 1, 2] {
+            packed.extend(i.to_le_bytes());
+        }
+        mem.put(768, &packed);
+        let mut prefix = floats(&[1.0, 1.0, 1.0]);
+        prefix.extend(2u32.to_le_bytes());
+        prefix.extend(floats(&[0.5, 0.5, 0.5, 0.0]));
+        mem.put(1024, &prefix);
+        let q = |a: u32, b: u32, c: u32| -> Vec<u8> {
+            let d0 = a << 8 | b & 0xFF;
+            let d1 = b >> 8 & 0xFFFF | c << 16;
+            [d0.to_le_bytes(), d1.to_le_bytes()].concat()
+        };
+        mem.put(1056, &[q(0, 0, 0), q(2, 0, 0), q(0, 4, 0)].concat());
+        let va = mem.va();
+        let g = [
+            Geometry {
+                kind: 0,
+                flags: 1,
+                transform: va + 512,
+                index_format: R16_UINT,
+                vertex_format: R32G32B32_FLOAT,
+                index_count: 6,
+                vertex_count: 4,
+                indices: va + 256,
+                vertices: va,
+                stride: 16,
+            },
+            Geometry {
+                kind: 0,
+                flags: 0,
+                transform: 0,
+                index_format: PACKED_INDICES,
+                vertex_format: PACKED_VERTICES,
+                index_count: 3,
+                vertex_count: 3,
+                indices: va + 768,
+                vertices: va + 1056,
+                stride: 0x8008,
+            },
+        ];
+        // Layout 0 (an array) and 1 (pointers) read the same.
+        let array: Vec<u8> = g.iter().flat_map(desc).collect();
+        mem.put(2048, &array);
+        mem.put(
+            2560,
+            &[(va + 2048).to_le_bytes(), (va + 2104).to_le_bytes()].concat(),
+        );
+        let a = geometries(2, 0, va + 2048).unwrap();
+        let b = geometries(2, 1, va + 2560).unwrap();
+        let tris = triangles(&a).unwrap();
+        assert_eq!(format!("{:?}", triangles(&b).unwrap()), format!("{tris:?}"));
+        assert_eq!(tris.len(), 3);
+        assert_eq!(
+            tris[1].v,
+            [[10.0, 1.0, 0.0], [11.0, 0.0, 0.0], [11.0, 1.0, 0.0]]
+        );
+        assert_eq!(
+            (tris[1].geometry, tris[1].flags, tris[1].primitive),
+            (0, 1, 1)
+        );
+        // Slots 0, 1, 2 name pool vertices 0, 1, 2; the stride's bit 15
+        // reverses the triangle to (2, 1, 0).
+        assert_eq!(
+            tris[2].v,
+            [[1.0, 3.0, 1.0], [2.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+        );
+        assert_eq!((tris[2].geometry, tris[2].primitive), (1, 0));
+        // An index past the vertices makes that triangle inactive.
+        let ix: Vec<u8> = [0u16, 1, 9].iter().flat_map(|i| i.to_le_bytes()).collect();
+        mem.put(256, &ix);
+        let t = triangles(&geometries(1, 0, va + 2048).unwrap()).unwrap();
+        assert!(t[0].v[0][0].is_nan() && !t[1].v[0][0].is_nan());
+        // Formats the builder does not read are refused.
+        let mut odd = g[0];
+        odd.vertex_format = 24;
+        assert!(triangles(&[odd]).is_err());
+    }
+
+    #[test]
+    fn instances_read_their_structures_headers() {
+        let tri = Triangle {
+            v: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            geometry: 0,
+            flags: 1,
+            primitive: 0,
+        };
+        let blas = xdxr::build_blas(&[tri]).unwrap();
+        let mut mem = Title::new(8192);
+        mem.put(0, &blas);
+        let va = mem.va();
+        let inst = |blas: u64| -> Vec<u8> {
+            let mut b = floats(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            b.extend(0xFF00_0007u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+            b.extend(blas.to_le_bytes());
+            b
+        };
+        // A built structure, nothing, and memory that is no header.
+        mem.put(4096, &[inst(va), inst(0), inst(va + 2048)].concat());
+        let list = instances(3, 0, va + 4096).unwrap();
+        assert_eq!(list[0].1.map(|b| b.root), Some(u32_at(&blas, 48)));
+        assert!(list[1].1.is_none() && list[2].1.is_none());
+        assert_eq!(list[0].0.id_mask, 0xFF00_0007);
+        mem.put(
+            6144,
+            &[(va + 4096).to_le_bytes(), (va + 4160).to_le_bytes()].concat(),
+        );
+        let by_pointer = instances(2, 1, va + 6144).unwrap();
+        assert_eq!(by_pointer, list[..2]);
+        let tlas = xdxr::build_tlas(&list).unwrap();
+        assert!(xdxr::validate_runtime(&tlas).is_empty());
+    }
+}
