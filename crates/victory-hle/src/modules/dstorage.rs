@@ -145,7 +145,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
     WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).push((file as usize, kept));
     put(out, file)
 }
@@ -260,6 +262,118 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    /// Which file object this is, for the workers' own handles on it
+    /// ([`unbuffered`]); never used again.
+    id: u64,
+}
+
+/// `VICTORY_DSTORAGE_UNBUFFERED=1` (off by default): the storage files are
+/// read without the system's file cache, as the console's storage reads
+/// them. Through the cache, a title that streams 100 to 900 MB a second
+/// turns that much of the PC's memory over each second (standby pages
+/// taken and given back, 200,000 to 450,000 page-ins a second in a
+/// cutscene), beside its own mapping and unmapping of memory, which then
+/// took 0.1 to 3 ms a call against 3 to 10 us in a quiet process
+/// (lod-streaming 11-25).
+fn unbuffered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_UNBUFFERED").is_some_and(|v| v == "1"))
+}
+
+/// The sector size unbuffered reads are made in (a multiple of every
+/// disk's own).
+const SECTOR: usize = 4096;
+
+/// A worker's buffer for unbuffered reads: sector-aligned, grown as needed.
+struct Sectors {
+    at: *mut u8,
+    len: usize,
+}
+
+impl Sectors {
+    /// `len` bytes (a multiple of [`SECTOR`]) of the buffer.
+    fn bytes(&mut self, len: usize) -> &mut [u8] {
+        if len == 0 {
+            return &mut [];
+        }
+        if self.len < len {
+            self.free();
+            let layout = std::alloc::Layout::from_size_align(len, SECTOR).expect("a sector-aligned size");
+            // SAFETY: a non-zero size.
+            let at = unsafe { std::alloc::alloc(layout) };
+            assert!(!at.is_null(), "no memory for a storage read of {len} bytes");
+            (self.at, self.len) = (at, len);
+        }
+        // SAFETY: `self.len >= len` bytes of ours.
+        unsafe { std::slice::from_raw_parts_mut(self.at, len) }
+    }
+
+    fn free(&mut self) {
+        if !self.at.is_null() {
+            let layout = std::alloc::Layout::from_size_align(self.len, SECTOR).expect("as allocated");
+            // SAFETY: allocated with this layout.
+            unsafe { std::alloc::dealloc(self.at, layout) };
+            (self.at, self.len) = (std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+impl Drop for Sectors {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+thread_local! {
+    static SECTORS: std::cell::RefCell<Sectors> = const { std::cell::RefCell::new(Sectors { at: std::ptr::null_mut(), len: 0 }) };
+    /// This worker's own unbuffered handles, by [`File::id`] (`None`: the
+    /// file system refused one, and the shared handle is read).
+    static DIRECT: std::cell::RefCell<HashMap<u64, Option<std::fs::File>>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Fills `out` from the file at `offset` through this worker's own
+/// unbuffered handle on it: the sectors that hold the bytes are read into
+/// the worker's aligned buffer and the bytes copied out. `None` if the file
+/// cannot be opened that way (the caller reads the shared handle).
+fn read_direct(state: &File, offset: u64, out: &mut [u8]) -> Option<Result<(), HRESULT>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, ReOpenFile};
+    const GENERIC_READ: u32 = 0x8000_0000;
+    DIRECT.with(|direct| {
+        let mut direct = direct.borrow_mut();
+        let file = direct
+            .entry(state.id)
+            .or_insert_with(|| {
+                // SAFETY: a handle the title's file object keeps open.
+                let handle =
+                    unsafe { ReOpenFile(state.file.as_raw_handle().cast(), GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_NO_BUFFERING) };
+                // SAFETY: a handle we just opened and nobody else owns.
+                (handle as isize != -1 && !handle.is_null()).then(|| unsafe { std::fs::File::from_raw_handle(handle.cast()) })
+            })
+            .as_ref()?;
+        let start = offset - offset % SECTOR as u64;
+        let lead = (offset - start) as usize;
+        let want = lead + out.len();
+        Some(SECTORS.with(|sectors| {
+            let mut sectors = sectors.borrow_mut();
+            let buffer = sectors.bytes(want.next_multiple_of(SECTOR));
+            let mut done = 0;
+            while done < want {
+                // Whole sectors from a sector's start; a count that is not
+                // whole sectors is the file's end.
+                match file.seek_read(&mut buffer[done..], start + done as u64) {
+                    Ok(0) => return Err(END_OF_FILE),
+                    Ok(n) => done += n,
+                    Err(error) => return Err(from_win32(&error)),
+                }
+                if done % SECTOR != 0 && done < want {
+                    return Err(END_OF_FILE);
+                }
+            }
+            out.copy_from_slice(&buffer[lead..want]);
+            Ok(())
+        }))
+    })
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1004,10 +1118,15 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &state.file;
     let started = std::time::Instant::now();
+    if unbuffered()
+        && let Some(result) = read_direct(state, request.offset, out)
+    {
+        READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return result;
+    }
     let mut done = 0;
     let result = loop {
         if done == out.len() {
