@@ -350,6 +350,43 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// `VICTORY_TITLE_PIN=0` (pinned by default, as before): the title's own
+/// thread affinities are not applied. It pins its threads as on the
+/// console, to the logical processors of eight like cores, through
+/// `SetThreadGroupAffinity` (imported from
+/// `api-ms-win-core-processtopology-l1-1-0.dll`, which passed straight to
+/// the host): measured on a 14700KF, eleven recording and job threads
+/// shared five logical processors (`victory_gpu::spread`). With the switch
+/// the call says it was done and gives the thread's affinity as it is, and
+/// the scheduler places those threads anywhere. A tester's build with the
+/// pinning lifted (9800X3D + 4080 Super, opening cutscenes): frames 101 ->
+/// 99 ms, the card 59 -> 51 ms, the recording summed over threads 210 ->
+/// 148 ms. The first requests are logged either way (mask and group).
+pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32 {
+    static PINS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pins = *PINS.get_or_init(|| {
+        let pins = std::env::var_os("VICTORY_TITLE_PIN").is_none_or(|v| v != "0");
+        if !pins {
+            tracing::warn!("VICTORY_TITLE_PIN=0: the title's thread affinities are not applied");
+        }
+        pins
+    });
+    static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !affinity.is_null() && TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+        // GROUP_AFFINITY: the mask, then the group.
+        // SAFETY: the title passes a GROUP_AFFINITY.
+        let (mask, group) = unsafe { (affinity.cast::<usize>().read_unaligned(), affinity.cast::<u8>().add(8).cast::<u16>().read_unaligned()) };
+        tracing::info!(mask = format_args!("{mask:#x}"), group, applied = pins, "the title sets a thread's affinity");
+    }
+    if pins {
+        return host::set_thread_group_affinity(thread, affinity, previous);
+    }
+    if !previous.is_null() {
+        host::get_thread_group_affinity(thread, previous);
+    }
+    1
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -361,6 +398,8 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            // The title imports its thread affinities from here.
+            "api-ms-win-core-processtopology-*",
         ],
         exports: vec![
             hle_export!(GetModuleHandleW),
@@ -382,6 +421,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -417,6 +457,26 @@ mod host {
     pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
         // SAFETY: see above.
         unsafe { GetModuleHandleW(name) }
+    }
+
+    // Declared here with plain pointers: windows-sys keeps them behind
+    // its `Win32_System_SystemInformation` feature (GROUP_AFFINITY).
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        #[link_name = "SetThreadGroupAffinity"]
+        fn set_thread_group_affinity_host(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32;
+        #[link_name = "GetThreadGroupAffinity"]
+        fn get_thread_group_affinity_host(thread: *mut c_void, affinity: *mut c_void) -> i32;
+    }
+
+    pub(super) fn set_thread_group_affinity(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32 {
+        // SAFETY: see above.
+        unsafe { set_thread_group_affinity_host(thread, affinity, previous) }
+    }
+
+    pub(super) fn get_thread_group_affinity(thread: *mut c_void, affinity: *mut c_void) -> i32 {
+        // SAFETY: see above.
+        unsafe { get_thread_group_affinity_host(thread, affinity) }
     }
 
     pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
@@ -530,6 +590,14 @@ mod host {
 #[cfg(not(windows))]
 mod host {
     use std::ffi::c_void;
+
+    pub(super) fn set_thread_group_affinity(_: *mut c_void, _: *const c_void, _: *mut c_void) -> i32 {
+        0
+    }
+
+    pub(super) fn get_thread_group_affinity(_: *mut c_void, _: *mut c_void) -> i32 {
+        0
+    }
 
     pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
         std::ptr::null_mut()
