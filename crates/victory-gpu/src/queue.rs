@@ -624,7 +624,24 @@ fn first_resources(planes: u32, parameters: *const Plane) -> Vec<This> {
             l.iter().map(|(count, rest)| (*count, rest.map(|w| w != 0))).collect()
         };
         if seen.len() < 8 && !seen.iter().any(|s| shape(s) == shape(&layout)) {
-            tracing::info!(planes = planes.len(), layout = ?layout, "present planes: resource count and the words not read (rectangles, colour space, filter, extended resources, flags)");
+            // The first two words are pointers when set: a source rectangle
+            // per resource (left, top, right, bottom in texels) and its
+            // placement (klbf-lab reads them so). Their values for the
+            // first resource, to know whether a plane is shown in part.
+            let rects: Vec<(Option<[i32; 4]>, Option<[u32; 4]>)> = planes
+                .iter()
+                .map(|p| {
+                    // SAFETY: when set, each points at the title's record of
+                    // four 32-bit values for the plane's first resource.
+                    unsafe {
+                        (
+                            (p.rest[0] as *const [i32; 4]).as_ref().copied(),
+                            (p.rest[1] as *const [u32; 4]).as_ref().copied(),
+                        )
+                    }
+                })
+                .collect();
+            tracing::info!(planes = planes.len(), layout = ?layout, rects = ?rects, "present planes: resource count and the words not read (rectangles, colour space, filter, extended resources, flags); then each plane's source rectangle and placement words");
             seen.push(layout);
         }
     }
