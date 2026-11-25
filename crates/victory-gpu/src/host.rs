@@ -207,10 +207,28 @@ fn sweep() {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_as(object, false);
+}
+
+/// [`retire`] for an object whose end is slow: the host copy of a texture
+/// or of a title buffer, whose allocation on the card and address range go
+/// with it (two calls into the kernel). With `VICTORY_DESTROY_APART=1` one
+/// dropped at once is handed to the destroying thread too (most retired
+/// objects are a reference to something that lives on: those are dropped
+/// where they are, 32 million of them in a four-minute run, h3).
+pub(crate) fn retire_slow<T: 'static>(object: T) {
+    retire_as(object, true);
+}
+
+fn retire_as<T: 'static>(object: T, slow: bool) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if slow && destroy_apart() {
+            destroy(vec![Retired(Box::new(object))]);
+        } else {
+            drop(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -233,7 +251,63 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    if destroy_apart() {
+        destroy(done.into_iter().map(|(_, object)| object).collect());
+    } else {
+        drop(done);
+    }
+}
+
+/// Whether host objects that are let go are destroyed by a thread of their
+/// own, not by the thread that lets them go (`VICTORY_DESTROY_APART=1`).
+/// The card's driver takes its time over each texture (its allocation and
+/// its address range: two calls into the kernel), and the thread that
+/// sweeps idle textures away once a second is the one that submits the
+/// title's lists: a tenth of it went there through a cutscene (run f1).
+/// Later than now is as safe as now: nothing names what is retired.
+/// Off: dropped where they are let go, as before.
+fn destroy_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESTROY_APART").is_some_and(|v| v == "1"))
+}
+
+/// Objects handed to the destroying thread, objects it has destroyed, and
+/// the microseconds that took it, since the start.
+static DESTROYED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Hands `objects` to the thread that destroys them (started on first
+/// use); dropped here if that thread cannot be had.
+fn destroy(objects: Vec<Retired>) {
+    if objects.is_empty() {
+        return;
+    }
+    static TO: OnceLock<Option<std::sync::mpsc::Sender<Vec<Retired>>>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Vec<Retired>>();
+        std::thread::Builder::new()
+            .name("victory-destroy".into())
+            .spawn(move || {
+                for objects in from {
+                    let started = std::time::Instant::now();
+                    let n = objects.len() as u64;
+                    drop(objects);
+                    DESTROYED[1].fetch_add(n, Ordering::Relaxed);
+                    DESTROYED[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| to)
+    });
+    let n = objects.len() as u64;
+    match to {
+        Some(to) => match to.send(objects) {
+            Ok(()) => {
+                DESTROYED[0].fetch_add(n, Ordering::Relaxed);
+            }
+            Err(back) => drop(back.0),
+        },
+        None => drop(objects),
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -434,15 +508,18 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns the card's busy share by this count (percent), for
+/// the title bar.
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+        busy
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -453,6 +530,74 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// `VICTORY_UPLOAD_POOL=1` (off by default): the upload buffers textures'
+/// staging is made in are kept when a staging goes and used again by the
+/// next of their size class, up to [`pool_most`] bytes. Without it every
+/// texture upload makes a committed buffer of its own, maps it, and lets it
+/// go when the lists that copied from it are reset: 54,000 of them in the
+/// first 95 s of a run, 200 to 560 ms a frame of "lists reset" while the
+/// title streams, and each one a mapping made and taken away in the
+/// process beside the title's own (lod-streaming 11-25).
+pub(crate) fn upload_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_some_and(|v| v == "1"))
+}
+
+/// The smallest class of pooled upload buffers.
+const POOL_LEAST: u64 = 64 << 10;
+
+/// The most bytes the pool keeps (`VICTORY_UPLOAD_POOL_MB`, 1024): a buffer
+/// given back beyond that is let go as without the pool. The pool stands
+/// at this after a streaming stretch (1,023 MB in run d1).
+fn pool_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UPLOAD_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
+
+/// Upload buffers given back, by size class (a power of two), each with
+/// its mapping's address; and their bytes.
+struct UploadPool {
+    by_class: std::collections::HashMap<u64, Vec<(ID3D12Resource, usize)>>,
+    bytes: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded; the address is a mapping that
+// lives as long as its buffer.
+unsafe impl Send for UploadPool {}
+
+static UPLOAD_POOL: std::sync::LazyLock<Mutex<UploadPool>> = std::sync::LazyLock::new(|| {
+    Mutex::new(UploadPool {
+        by_class: std::collections::HashMap::new(),
+        bytes: 0,
+    })
+});
+
+/// Since the start: staging buffers taken from the pool, made new for it,
+/// and given back to it; for the memory line.
+pub(crate) static POOLED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A staging's upload buffer goes: kept for the next staging of its class
+/// if it is a pooled one (`class` bytes, not 0) and the pool has room.
+pub(crate) fn give_upload_buffer(buffer: ID3D12Resource, data: *mut u8, class: u64) {
+    if class == 0 {
+        return;
+    }
+    let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.bytes + class > pool_most() {
+        return;
+    }
+    pool.bytes += class;
+    pool.by_class.entry(class).or_default().push((buffer, data as usize));
+    POOLED[2].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Bytes the pool of staging buffers holds now (for the memory line).
+pub(crate) fn upload_pool_bytes() -> u64 {
+    UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes
+}
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -5817,6 +5962,36 @@ impl Host {
         }
     }
 
+    /// An upload buffer of at least `size` bytes for a texture's staging:
+    /// one given back earlier ([`give_upload_buffer`]) if the pool is on and
+    /// has one of the size's class, its first `size` bytes zeroed as a new
+    /// one's are; else a new one. With it, the bytes to give back with it
+    /// (0: not a pooled one).
+    pub(crate) fn staging_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
+        if !upload_pool() {
+            return self.upload_buffer(size).map(|(buffer, data)| (buffer, data, 0));
+        }
+        let class = size.max(POOL_LEAST).next_power_of_two();
+        let kept = {
+            let mut pool = UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = pool.by_class.get_mut(&class).and_then(Vec::pop);
+            if kept.is_some() {
+                pool.bytes -= class;
+            }
+            kept
+        };
+        if let Some((buffer, data)) = kept {
+            POOLED[0].fetch_add(1, Ordering::Relaxed);
+            let data = data as *mut u8;
+            // SAFETY: a mapped upload buffer of `class >= size` bytes that
+            // nothing else holds.
+            unsafe { data.write_bytes(0, size as usize) };
+            return Some((buffer, data, class));
+        }
+        POOLED[1].fetch_add(1, Ordering::Relaxed);
+        self.upload_buffer(class).map(|(buffer, data)| (buffer, data, class))
+    }
+
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -5904,6 +6079,10 @@ struct Meter {
     logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// The process's processor time and the wall clock at the last caption
+    /// ([`process_clock`]), and the logical processors.
+    clock: (u64, u64),
+    cores: usize,
 }
 
 impl Meter {
@@ -5917,6 +6096,11 @@ impl Meter {
             drawn: crate::draw::drawn(),
             logged: now,
             caption: None,
+            clock: {
+                let (cpu, _, now) = process_clock();
+                (cpu, now)
+            },
+            cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
     }
 
@@ -5952,6 +6136,20 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        if upload_pool() {
+            let [taken, new, given] = [0, 1, 2].map(|i| POOLED[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "staging buffers since the start: {taken} taken from the pool, {new} made new, {given} given back; the pool holds {} MB",
+                upload_pool_bytes() >> 20
+            );
+        }
+        if destroy_apart() {
+            let [handed, done, us] = [0, 1, 2].map(|i| DESTROYED[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "host objects let go since the start: {handed} handed to the destroying thread, {done} destroyed by it in {} ms",
+                us / 1000
+            );
+        }
         {
             let (outcomes, created) = crate::pipeline::take_outcomes();
             if outcomes.iter().flatten().any(|&n| n > 0) {
@@ -5982,7 +6180,7 @@ impl Meter {
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame"
         );
         late_line(frames);
-        card_clock_line(frames, ms);
+        let busy = card_clock_line(frames, ms);
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -6003,6 +6201,64 @@ impl Meter {
                      is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
+            }
+            let [taken, waited, held] =
+                [0, 1, 2].map(|i| crate::watch::REMAPPINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [reads, read_held] = [0, 1].map(|i| crate::watch::READINGS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if taken > 0.0 {
+                tracing::info!(
+                    "title memory remapped per frame: {taken:.0} times, {:.1} ms waiting for reads in place to end, {:.1} ms held; reads in place {reads:.0}, holding it {:.1} ms (all threads)",
+                    waited / 1000.0,
+                    held / 1000.0,
+                    read_held / 1000.0
+                );
+                let p: Vec<f64> =
+                    crate::watch::REMAP_PARTS.iter().map(|p| p.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+                let ms = |i: usize| p[i] / 1e6;
+                tracing::info!(
+                    "remapping per frame, by part: {:.0} run calls, {:.0} scatter calls, {:.0} card page copies; {:.0} views unmapped \
+                     ({:.1} MB, {:.0} of them larger than the range and mapped again around it), {:.0} views mapped ({:.1} MB); \
+                     ms: page table wait {:.1}, unmapping {:.1}, placeholder + mapping {:.1}, committing {:.1}, remapped() {:.1} \
+                     (texture slots {:.1}, views forgotten {:.1}, in place let go {:.1}, guards wait {:.1}, guards work {:.1}), \
+                     view told {:.1} (other guards {:.1}); {:.0} pages asked for where they already were shown; {:.0} placeholder \
+                     splits asked for ({:.1} ms of the mapping); {:.0} views mapped and unmapped for our own page writes",
+                    p[17],
+                    p[18],
+                    p[19],
+                    p[12],
+                    p[13] / 1048576.0,
+                    p[14],
+                    p[15],
+                    p[16] / 1048576.0,
+                    ms(0),
+                    ms(1),
+                    ms(2),
+                    ms(3),
+                    ms(4),
+                    ms(5),
+                    ms(6),
+                    ms(7),
+                    ms(8),
+                    ms(9),
+                    ms(10),
+                    ms(11),
+                    p[20],
+                    p[22],
+                    ms(21),
+                    p[23]
+                );
+                if p[24] + p[25] + p[26] + p[27] > 0.0 {
+                    tracing::info!(
+                        "views unmapped per frame, by whether a page of them was ever touched (VICTORY_REMAP_TOUCHED=1): mapped by the \
+                         title's calls {:.0} never touched, {:.0} touched; mapped by the card's page copies {:.0} never touched, {:.0} \
+                         touched; the asking {:.1} ms",
+                        p[24],
+                        p[25],
+                        p[26],
+                        p[27],
+                        ms(28)
+                    );
+                }
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if through + left > 0.0 {
@@ -6163,9 +6419,18 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
+        let (cpu_time, created, now) = process_clock();
+        let (cpu_then, then) = std::mem::replace(&mut self.clock, (cpu_time, now));
+        let shown = Shown {
+            fps,
+            ms,
+            gpu: busy,
+            cpu: cpu_percent(cpu_time.saturating_sub(cpu_then), now.saturating_sub(then), self.cores),
+            ram_mb: commit_bytes() >> 20,
+            draws,
+            up_s: now.saturating_sub(created) / 10_000_000,
+        };
+        let text = caption_text(caption, &shown);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest text when free.
@@ -6188,6 +6453,164 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+/// The name in the window's title bar. Only there: crates, the program,
+/// switches, paths and logs keep theirs.
+const SHOWN_NAME: &str = "Spectral";
+
+/// What the title bar shows after the title's own text, once a second.
+#[derive(Clone, Copy, Debug)]
+struct Shown {
+    fps: f64,
+    ms: f64,
+    /// The card's busy share by the card's clock ([`card_clock_line`]), percent.
+    gpu: f64,
+    /// This process's processor time over the wall time, of all logical
+    /// processors, percent.
+    cpu: f64,
+    /// The process's private bytes (commit), MB.
+    ram_mb: u64,
+    draws: f64,
+    /// Seconds since the process started.
+    up_s: u64,
+}
+
+impl Shown {
+    fn text(&self) -> String {
+        let Shown {
+            fps,
+            ms,
+            gpu,
+            cpu,
+            ram_mb,
+            draws,
+            up_s,
+        } = *self;
+        format!(
+            "{SHOWN_NAME} | {fps:.0} fps {ms:.1} ms/frame | gpu {gpu:.0}% busy | cpu {cpu:.0}% | ram {ram_mb} MB | \
+             {draws:.0} draws/frame | up {}:{:02}",
+            up_s / 60,
+            up_s % 60
+        )
+    }
+}
+
+/// The title bar's text, NUL-terminated: the window's own text (the
+/// title's, kept), then ours. Our own window's text is not repeated.
+fn caption_text(own: &[u16], shown: &Shown) -> Vec<u16> {
+    let ours = shown.text();
+    let mut text: Vec<u16> = if own.is_empty() || own.iter().copied().eq(SHOWN_NAME.encode_utf16()) {
+        Vec::new()
+    } else {
+        own.iter().copied().chain(" | ".encode_utf16()).collect()
+    };
+    text.extend(ours.encode_utf16());
+    text.push(0);
+    text
+}
+
+/// Percent of all `cores` logical processors: `cpu` of processor time over
+/// `wall` of wall time (the same units).
+fn cpu_percent(cpu: u64, wall: u64, cores: usize) -> f64 {
+    if wall == 0 || cores == 0 {
+        return 0.0;
+    }
+    (100.0 * cpu as f64 / wall as f64 / cores as f64).clamp(0.0, 100.0)
+}
+
+/// This process's processor time so far (user + kernel), its start and the
+/// time now, all in 100 ns units.
+fn process_clock() -> (u64, u64, u64) {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user, mut now) = (zero, zero, zero, zero, zero);
+    // SAFETY: our own process and valid out pointers.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user);
+        GetSystemTimeAsFileTime(&mut now);
+    }
+    let n = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    (n(kernel) + n(user), n(created), n(now))
+}
+
+/// The process's private bytes (commit).
+fn commit_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    c.PagefileUsage as u64
+}
+
+#[cfg(test)]
+mod title_bar_tests {
+    use super::*;
+
+    fn shown() -> Shown {
+        Shown {
+            fps: 2.88,
+            ms: 347.14,
+            gpu: 54.4,
+            cpu: 12.6,
+            ram_mb: 13456,
+            draws: 5047.2,
+            up_s: 425,
+        }
+    }
+
+    fn text(own: &str, shown: &Shown) -> String {
+        let t = caption_text(&own.encode_utf16().collect::<Vec<_>>(), shown);
+        assert_eq!(t.last(), Some(&0));
+        String::from_utf16(&t[..t.len() - 1]).unwrap()
+    }
+
+    #[test]
+    fn the_title_bar_keeps_the_titles_text_and_shows_ours_after_it() {
+        assert_eq!(
+            text("Americas", &shown()),
+            "Americas | Spectral | 3 fps 347.1 ms/frame | gpu 54% busy | cpu 13% | ram 13456 MB | 5047 draws/frame | up 7:05"
+        );
+        // Our own window (no title window) and an empty text: ours alone.
+        for own in ["Spectral", ""] {
+            assert!(text(own, &shown()).starts_with("Spectral | 3 fps"), "{own}");
+        }
+        let long = Shown {
+            up_s: 3725,
+            ..shown()
+        };
+        assert!(text("Americas", &long).ends_with("| up 62:05"));
+    }
+
+    #[test]
+    fn processor_use_is_a_share_of_all_logical_processors() {
+        // 8 s of processor time in 1 s on 32 processors: a quarter.
+        assert_eq!(cpu_percent(80_000_000, 10_000_000, 32), 25.0);
+        assert_eq!(cpu_percent(5, 0, 32), 0.0);
+        assert_eq!(cpu_percent(50, 10, 2), 100.0);
+    }
+
+    #[test]
+    fn the_process_clock_moves_forward() {
+        let (cpu, created, now) = process_clock();
+        assert!(created > 0 && now >= created, "{created} {now}");
+        let mut x = 0u64;
+        for i in 0..2_000_000u64 {
+            x = x.wrapping_mul(31).wrapping_add(i);
+        }
+        std::hint::black_box(x);
+        assert!(process_clock().0 >= cpu);
+        assert!(commit_bytes() > 0);
     }
 }
 
@@ -6737,7 +7160,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("Spectral"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
