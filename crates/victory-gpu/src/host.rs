@@ -8130,6 +8130,7 @@ impl Host {
     /// has one of the size's class, its first `size` bytes zeroed as a new
     /// one's are; else a new one. With it, the bytes to give back with it
     /// (0: not a pooled one).
+    #[track_caller]
     pub(crate) fn staging_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8, u64)> {
         if !upload_pool() {
             return self.upload_buffer(size).map(|(buffer, data)| (buffer, data, 0));
@@ -8155,6 +8156,15 @@ impl Host {
         self.upload_buffer(class).map(|(buffer, data)| (buffer, data, class))
     }
 
+    /// The card's own memory as the adapter says (dedicated video memory).
+    pub(crate) fn dedicated_video_memory(&self) -> Option<u64> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain query that fills our structure.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some(desc.DedicatedVideoMemory as u64)
+    }
+
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -8194,7 +8204,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::budget::sites::note(data.cast(), size, std::panic::Location::caller());
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
@@ -9085,6 +9099,10 @@ impl Host {
         // the first world frame in runs 179 to 185, and the memory line,
         // seconds later, was the first to show it. We reserve nothing
         // and make the swap chain once, at the start.)
+        // `VICTORY_CARD_BUDGET_MB` makes a smaller card (`crate::budget`).
+        if let Some(cap) = crate::budget::card_cap() {
+            own.Budget = own.Budget.min(cap);
+        }
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -9118,6 +9136,9 @@ impl Host {
             adapter
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
+        }
+        if let Some(cap) = crate::budget::card_cap() {
+            own.Budget = own.Budget.min(cap);
         }
         let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
@@ -9232,6 +9253,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -9274,7 +9296,11 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::budget::sites::note(data.cast(), size, std::panic::Location::caller());
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None

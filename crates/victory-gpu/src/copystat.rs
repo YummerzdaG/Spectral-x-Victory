@@ -492,6 +492,41 @@ fn process_memory() -> (u64, u64) {
     (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
+/// One line of memory pressure (mem-budget 11-25): page faults per second
+/// since the line before (soft and hard together: under a working-set cap
+/// most are pages taken back from the standby list), the peaks of the
+/// working set and of private bytes, the job object's caps if any, and the
+/// machine the defaults are sized for.
+fn log_pressure() {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    static LAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let mut c = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    let now = crate::host::now_ms();
+    let faults = u64::from(c.PageFaultCount);
+    let (last_faults, last_ms) = (LAST[0].swap(faults, Relaxed), LAST[1].swap(now, Relaxed));
+    let rate = if last_ms > 0 && now > last_ms {
+        faults.saturating_sub(last_faults) as f64 * 1000.0 / (now - last_ms) as f64
+    } else {
+        0.0
+    };
+    let m = crate::budget::machine();
+    let env = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
+    tracing::info!(
+        "memory pressure: {:.0} page faults/s since the line before ({} in all); peak working set {} MB, peak private {} MB; job caps: working set {}, private {}; machine for the defaults: {} MB memory, {} MB card",
+        rate,
+        faults,
+        c.PeakWorkingSetSize >> 20,
+        c.PeakPagefileUsage >> 20,
+        env("VICTORY_JOB_WORKING_SET_MB").map_or("none".into(), |v| format!("{v} MB")),
+        env("VICTORY_JOB_MEMORY_MB").map_or("none".into(), |v| format!("{v} MB")),
+        m.ram >> 20,
+        m.card >> 20,
+    );
+}
+
 /// The PC's memory in bytes: physical memory free, and what is left to
 /// commit.
 fn system_memory() -> (u64, u64) {
@@ -695,6 +730,40 @@ fn log_memory_map() {
         groups.len(),
         biggest.join("; ")
     );
+    // Whose mapped buffers began in them (mem-budget 11-25): the upload and
+    // shared buffers we made, by the code that asked, for the write-combined
+    // allocations, the 4 MiB ones and the other private ones of 1 MB and
+    // more. An allocation none of ours began in is the driver's own.
+    let mut by_kind: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    let mut committed_of: HashMap<usize, (u64, usize)> = HashMap::new();
+    for r in regions.iter().filter(|r| r.3) {
+        let k = kind(r);
+        let e = committed_of.entry(r.0).or_insert((0, k));
+        e.0 += r.2 as u64;
+    }
+    for (&base, &(_, k)) in &committed_of {
+        if k == 4 || k == 5 || k == 6 {
+            by_kind.entry(k).or_default().push((base, whole.get(&base).copied().unwrap_or(0)));
+        }
+    }
+    for (k, name) in [(5, "write-combined"), (4, "4 MiB"), (6, "other private of 1 MB and more")] {
+        let Some(allocations) = by_kind.get(&k) else { continue };
+        let committed: u64 = allocations.iter().map(|a| committed_of.get(&a.0).map_or(0, |c| c.0)).sum();
+        let (sites, none) = crate::budget::sites::attribute(allocations);
+        let text: Vec<String> = sites
+            .iter()
+            .take(8)
+            .map(|(site, n, bytes)| format!("{site} in {n} ({} MB of its buffers)", bytes >> 20))
+            .collect();
+        tracing::info!(
+            "memory map, whose buffers lie in the {name} allocations ({} of them, {} MB committed): {}; none of ours in {} of them ({} MB reserved)",
+            allocations.len(),
+            committed >> 20,
+            if text.is_empty() { "none".to_owned() } else { text.join("; ") },
+            none.0,
+            none.1 >> 20
+        );
+    }
 }
 
 /// Logs where the memory is: the process and the PC, then what this crate
@@ -704,6 +773,7 @@ fn log_memory() {
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
     let (working, private) = process_memory();
     let (free, left) = system_memory();
+    log_pressure();
     let copies = crate::shadow::memory();
     let staged = crate::texture::memory();
     let textures = [0, 1].map(|i| crate::resource::HOST_TEXTURES[i].load(Relaxed));
