@@ -43,7 +43,16 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
+        // `VICTORY_SHADER_CACHE_BUILD=<name>` stands in for the executable:
+        // builds whose translation is the same (changes outside the
+        // translator) share one warm cache under that name.
+        let exe = match std::env::var("VICTORY_SHADER_CACHE_BUILD") {
+            Ok(name) if !name.is_empty() => {
+                tracing::warn!(name, "VICTORY_SHADER_CACHE_BUILD: translations cached under this name, not the executable");
+                Ok(format!("named build {name}").into_bytes())
+            }
+            _ => std::env::current_exe().and_then(std::fs::read),
+        };
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
