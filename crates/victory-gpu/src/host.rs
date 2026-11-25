@@ -5907,10 +5907,16 @@ const PLANE_LISTS: usize = 16;
 /// From Marvisak/VIctory pull request 211 by Yaekai ("composite multiple
 /// PresentX planes"), fitted to presents sent ahead: a list in the air
 /// keeps its own descriptors.
+///
+/// A first plane smaller than the picture (the 1920x1080 scene under a
+/// 3840x2160 interface) is stretched with a Catmull-Rom curve, which keeps
+/// the edges a bilinear stretch blurs; `VICTORY_PLANE_FILTER=linear` goes
+/// back to bilinear.
 struct Compositor {
     format: DXGI_FORMAT,
     root: ID3D12RootSignature,
     opaque: ID3D12PipelineState,
+    stretched: ID3D12PipelineState,
     overlay: ID3D12PipelineState,
     target: ID3D12DescriptorHeap,
     views: ID3D12DescriptorHeap,
@@ -5933,13 +5939,63 @@ void corner(uint id : SV_VertexID, out float4 at : SV_Position, out float2 uv : 
 float4 show(float4 at : SV_Position, float2 uv : TEXCOORD) : SV_Target {
     return plane.Sample(smooth, uv);
 }
+// Catmull-Rom over the 4x4 texels around the point, in nine bilinear
+// fetches: the two middle rows and columns are each one fetch between
+// their texels, at the place that weighs them as the curve does.
+[RootSignature(RS)]
+float4 stretch(float4 at : SV_Position, float2 uv : TEXCOORD) : SV_Target {
+    float2 size;
+    plane.GetDimensions(size.x, size.y);
+    float2 p = uv * size;
+    float2 c = floor(p - 0.5) + 0.5;
+    float2 f = p - c;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (c - 1.0) / size;
+    float2 t12 = (c + w2 / w12) / size;
+    float2 t3 = (c + 2.0) / size;
+    float4 sum =
+        plane.SampleLevel(smooth, float2(t0.x, t0.y), 0) * (w0.x * w0.y) +
+        plane.SampleLevel(smooth, float2(t12.x, t0.y), 0) * (w12.x * w0.y) +
+        plane.SampleLevel(smooth, float2(t3.x, t0.y), 0) * (w3.x * w0.y) +
+        plane.SampleLevel(smooth, float2(t0.x, t12.y), 0) * (w0.x * w12.y) +
+        plane.SampleLevel(smooth, float2(t12.x, t12.y), 0) * (w12.x * w12.y) +
+        plane.SampleLevel(smooth, float2(t3.x, t12.y), 0) * (w3.x * w12.y) +
+        plane.SampleLevel(smooth, float2(t0.x, t3.y), 0) * (w0.x * w3.y) +
+        plane.SampleLevel(smooth, float2(t12.x, t3.y), 0) * (w12.x * w3.y) +
+        plane.SampleLevel(smooth, float2(t3.x, t3.y), 0) * (w3.x * w3.y);
+    // The curve dips below zero beside a bright edge.
+    return max(sum, 0);
+}
 "#;
+
+/// Whether a first plane smaller than the picture is stretched with the
+/// Catmull-Rom curve in this frame (`VICTORY_PLANE_FILTER=linear`: never,
+/// bilinear as before; `=alternate`: in odd frames only, to compare the two
+/// in one run).
+fn plane_curve(frame: u64) -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_PLANE_FILTER").as_deref() {
+        Ok("linear") => 0,
+        Ok("alternate") => 2,
+        _ => 1,
+    });
+    match mode {
+        0 => false,
+        2 => frame % 2 == 1,
+        _ => true,
+    }
+}
 
 impl Compositor {
     fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
         use windows::core::s;
         let vs = compile(COMPOSITE, s!("corner"), s!("vs_5_1"))?;
         let ps = compile(COMPOSITE, s!("show"), s!("ps_5_1"))?;
+        let curve = compile(COMPOSITE, s!("stretch"), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -5948,7 +6004,7 @@ impl Compositor {
         // point at live data and never release their pointer.
         unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs[..])?;
-            let pipeline = |blend: bool| -> windows::core::Result<ID3D12PipelineState> {
+            let pipeline = |ps: &[u8], blend: bool| -> windows::core::Result<ID3D12PipelineState> {
                 let mut target = D3D12_RENDER_TARGET_BLEND_DESC {
                     RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
                     ..Default::default()
@@ -5969,7 +6025,7 @@ impl Compositor {
                 let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     VS: code(&vs[..]),
-                    PS: code(&ps[..]),
+                    PS: code(ps),
                     BlendState: blends,
                     SampleMask: u32::MAX,
                     RasterizerState: D3D12_RASTERIZER_DESC {
@@ -5989,8 +6045,9 @@ impl Compositor {
                 };
                 device.CreateGraphicsPipelineState(&desc)
             };
-            let opaque = pipeline(false)?;
-            let overlay = pipeline(true)?;
+            let opaque = pipeline(&ps[..], false)?;
+            let stretched = pipeline(&curve[..], false)?;
+            let overlay = pipeline(&ps[..], true)?;
             let target: ID3D12DescriptorHeap =
                 device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -6012,6 +6069,7 @@ impl Compositor {
                 format,
                 root,
                 opaque,
+                stretched,
                 overlay,
                 target,
                 views,
@@ -6612,8 +6670,13 @@ impl Host {
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
+            let stretch = plane_curve(frame) && (first.Width < u64::from(width) || first.Height < height);
             for i in 0..planes.len() {
-                list.SetPipelineState(if i == 0 { &comp.opaque } else { &comp.overlay });
+                list.SetPipelineState(match i {
+                    0 if stretch => &comp.stretched,
+                    0 => &comp.opaque,
+                    _ => &comp.overlay,
+                });
                 list.SetGraphicsRootDescriptorTable(
                     0,
                     D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -7277,5 +7340,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+#[cfg(test)]
+mod planes {
+    /// The shaders that draw a present's planes compile and their three
+    /// pipelines are made (the system's compiler and a device are asked:
+    /// passes without a device).
+    #[test]
+    fn the_plane_pipelines_are_made() {
+        let Some(host) = super::host() else { return };
+        let made = super::Compositor::new(
+            &host.device,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        assert!(made.is_ok(), "{:?}", made.err());
     }
 }
