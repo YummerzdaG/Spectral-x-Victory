@@ -376,7 +376,7 @@ fn translate(
     if let (Ok(dir), Ok(want)) = (
         std::env::var("VICTORY_DUMP_SRC"),
         std::env::var("VICTORY_DUMP_SRC_MATCH"),
-    ) && (example().contains(&want) || blake3::hash(&bytes).to_hex().starts_with(want.as_str()))
+    ) && want.split(',').any(|w| example().contains(w) || blake3::hash(&bytes).to_hex().starts_with(w))
     {
         let name: String = example()
             .chars()
