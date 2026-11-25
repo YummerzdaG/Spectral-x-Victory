@@ -1761,6 +1761,15 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // `VICTORY_COPYBACK=off` (diagnostics, for one measurement): no
+        // shader write is tracked, so nothing is compared, fetched, merged
+        // or waited for on its account; the title never sees what shaders
+        // wrote to its buffers. The ceiling of a frame that does not wait
+        // for the card's copy-back.
+        #[cfg(feature = "diagnostics")]
+        if copyback_off() {
+            return;
+        }
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -2743,6 +2752,14 @@ fn page_stale(at: u64, write: u64) -> bool {
         return write != at & !ECHO_BIT;
     }
     at == 0 || write > at
+}
+
+/// `VICTORY_COPYBACK=off` (diagnostics): shader writes to title buffers
+/// are not tracked ([`Shadow::gpu_writes`]).
+#[cfg(feature = "diagnostics")]
+fn copyback_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("VICTORY_COPYBACK").is_ok_and(|v| v == "off"))
 }
 
 /// `VICTORY_ECHO_SKIP=1` (off by default): the relay's write-back of what
