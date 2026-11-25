@@ -23,7 +23,23 @@ pub fn run(
     // upscaler DLL) only when asked: VICTORY_FFX=1, or VICTORY_FFX_TRACE=1
     // to log the descriptors too. Before any import is bound.
     let ffx_trace = std::env::var("VICTORY_FFX_TRACE").is_ok_and(|v| v == "1");
-    if ffx_trace || std::env::var("VICTORY_FFX").is_ok_and(|v| v == "1") {
+    // DLSS in place of the title's FidelityFX upscale: VICTORY_UPSCALER=dlss,
+    // with VICTORY_DLSS_DLL = an nvngx_dlss.dll the user has (without it,
+    // the copy NGX finds itself). The title's own upscaler does not run
+    // here (its shaders are not translated): a title that upscales with it
+    // presents a black scene otherwise.
+    let dlss = std::env::var("VICTORY_UPSCALER").is_ok_and(|v| v.eq_ignore_ascii_case("dlss"));
+    if dlss {
+        let dll = std::env::var_os("VICTORY_DLSS_DLL")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        match &dll {
+            Some(dll) => println!("upscaler       DLSS ({}) in place of the title's FidelityFX", dll.display()),
+            None => println!("upscaler       DLSS in place of the title's FidelityFX (NGX's own copy)"),
+        }
+        victory_hle::modules::ffx::use_dlss(dll, cfg.cache_subdir("ngx")?);
+    }
+    if ffx_trace || dlss || std::env::var("VICTORY_FFX").is_ok_and(|v| v == "1") {
         victory_hle::modules::ffx::install(ffx_trace, None);
         println!("fidelityfx     answered by victory (trace {ffx_trace})");
     }

@@ -667,6 +667,14 @@ impl State {
         crate::draw::stencil_ref(list, reference);
     }
 
+    /// Others recorded into the host list (DLSS): its heaps, root
+    /// signatures and pipeline are set again before the next draw or
+    /// dispatch.
+    pub(crate) fn host_state_lost(&mut self) {
+        // No title heaps (0) differ from what the host list has, too.
+        (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
+    }
+
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
         self.depth_bounds = Some([min, max]);
         crate::draw::depth_bounds(list, min, max);
