@@ -89,6 +89,8 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_WAVE_IDIOM_FIRST",
             "VICTORY_PLAIN_FLOATS_ONLY",
             "VICTORY_GROUP_REACH",
+            "VICTORY_WAVE_PAIRS",
+            "VICTORY_TRACE_LOOP_LIMIT",
         ] {
             hash.update(name.as_bytes());
             hash.update(b"=");
