@@ -1,13 +1,13 @@
 //! `VICTORY_BVH_LOG=1`: what the title asks of the Xbox BVH builder.
 //!
-//! the title imports seven functions of the `XboxBvhBuilder` class
+//! The title imports seven functions of the `XboxBvhBuilder` class
 //! straight from the `XboxBvhBuilder.dll` it ships (not through the command
 //! list's `BuildRaytracingAccelerationStructure`). With the switch on, the
 //! executable's imports of them bind to thunks here that log each call and
 //! then call the DLL's own function with the same arguments, so behaviour is
 //! unchanged. The log answers how many acceleration structures the title
 //! builds, rehydrates and copies, of which kinds and sizes, and where in
-//! title memory they live (PORTPort/DESIGN_raytracing.md, stage 0).
+//! title memory they live (the ray-tracing design notes, stage 0).
 //!
 //! The DLL reports bad arguments by throwing C++ exceptions, so the thunks
 //! use the unwinding ABI: an exception passes through them to the title.

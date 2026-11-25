@@ -1,9 +1,9 @@
 //! Packed ray-tracing geometry of the Xbox BVH builder: the index format 53
 //! and vertex format 16 that `D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC`s
 //! carry on the console, where the PC values would mean R16_TYPELESS indices
-//! and R32G32_FLOAT positions. the title's prebuilt (dehydrated)
+//! and R32G32_FLOAT positions. The title's prebuilt (dehydrated)
 //! acceleration structures use them for every geometry, and some of its
-//! runtime builds too (PORTPort/DESIGN_raytracing.md, packed formats).
+//! runtime builds too (the ray-tracing design notes, packed formats).
 //!
 //! The layouts were read from how the builder's own leaf rehydration shader
 //! reads them and checked on 141 geometries of 8 structures the title

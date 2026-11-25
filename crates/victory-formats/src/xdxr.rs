@@ -1,5 +1,5 @@
 //! The Xbox XDXR BVH4 runtime layout that the title's ray-tracing
-//! programs traverse themselves (PORTPort/DESIGN_raytracing.md, stage 3):
+//! programs traverse themselves (the ray-tracing design notes, stage 3):
 //! bottom-level structures built from triangles, top-level ones from
 //! instance descriptions, and offline (dehydrated) bottom-level structures
 //! rehydrated with their geometry. Pure: bytes in, bytes out.
