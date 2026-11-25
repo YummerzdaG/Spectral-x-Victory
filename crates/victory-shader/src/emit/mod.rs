@@ -755,7 +755,10 @@ fn declared_texture_kind(part: &[u8], register: u32, uav: bool) -> Option<u32> {
 /// Interpolation modes of the input (for pixel) or output (for vertex/mesh)
 /// signature elements carried in a container's `PSV0` part: `(row, col, kind,
 /// interp)`.
-fn psv_interp(part: &[u8], pixel: bool) -> Option<Vec<(Option<u32>, u8, u8, u8)>> {
+/// `(row, col, kind, interp)` of one signature element (see [`psv_interp`]).
+type PsvInterp = (Option<u32>, u8, u8, u8);
+
+fn psv_interp(part: &[u8], pixel: bool) -> Option<Vec<PsvInterp>> {
     use crate::dxbc::u32_at;
     let info_sz = u32_at(part, 0).ok()? as usize;
     if info_sz < 32 {
@@ -890,7 +893,6 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 #[cfg(test)]
 mod tests {
     use super::Target;
-    use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
 

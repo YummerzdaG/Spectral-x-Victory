@@ -228,7 +228,7 @@ fn try_build_raw_cs(words: &[u32], threads: u32, lds_bytes: u32) -> Result<HostS
 }
 
 fn lower_compute(native: &NativeProgram) -> HostShader {
-    lower_synthetic_compute(&native)
+    lower_synthetic_compute(native)
 }
 
 fn lower_synthetic_compute(native: &NativeProgram) -> HostShader {

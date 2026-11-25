@@ -492,9 +492,9 @@ pub(crate) fn with_spill_phis<T>(f: impl FnOnce() -> T) -> T {
 
 /// A spill slot's lane, given as a constant.
 fn spill_lane(op: Option<&Operand>) -> Option<u32> {
-    match op? {
-        &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
-        &Operand::Literal(x) => Some(x),
+    match *op? {
+        Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+        Operand::Literal(x) => Some(x),
         _ => None,
     }
 }

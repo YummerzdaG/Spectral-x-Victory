@@ -9572,7 +9572,7 @@ impl<'a> Lower<'a> {
                     }
                 });
                 let threads = self.s.threads.map_or(u32::MAX, |t| t[0]);
-                let mesh_guard = if limit > 0 && threads > limit {
+                if limit > 0 && threads > limit {
                     let lim = self.s.m.i32(limit);
                     let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                     match guard {
@@ -9581,8 +9581,7 @@ impl<'a> Lower<'a> {
                     }
                 } else {
                     guard
-                };
-                mesh_guard
+                }
             } else {
                 guard
             };
