@@ -1128,6 +1128,9 @@ pub fn plain_floats() -> u32 {
     if let Some(bits) = TEST_PLAIN_FLOATS.get() {
         return bits;
     }
+    if let Some(bits) = PLAIN_FLOATS_HERE.get() {
+        return bits;
+    }
     static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *BITS.get_or_init(|| {
         std::env::var("VICTORY_PLAIN_FLOATS")
@@ -1135,6 +1138,21 @@ pub fn plain_floats() -> u32 {
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map_or(0, |n| n & 3)
     })
+}
+
+thread_local! {
+    /// See [`with_plain_floats`].
+    static PLAIN_FLOATS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`plain_floats`] giving `bits` on this thread: one program's translation
+/// with its own choice (`victory-gpu`'s `VICTORY_PLAIN_FLOATS_ONLY`, which measures the
+/// switch on a few named programs without every pipeline of a run being made anew).
+pub fn with_plain_floats<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    let was = PLAIN_FLOATS_HERE.replace(Some(bits & 3));
+    let r = f();
+    PLAIN_FLOATS_HERE.set(was);
+    r
 }
 
 #[cfg(test)]

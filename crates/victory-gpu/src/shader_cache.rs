@@ -87,6 +87,7 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_WATERFALL_NESTED",
             "VICTORY_WAVE_IDIOM_FIRST",
+            "VICTORY_PLAIN_FLOATS_ONLY",
         ] {
             hash.update(name.as_bytes());
             hash.update(b"=");
@@ -99,10 +100,37 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// `VICTORY_PLAIN_FLOATS_ONLY`'s hash prefixes (lower case), if it names any.
+fn plain_floats_only() -> Option<&'static [String]> {
+    static ONLY: OnceLock<Vec<String>> = OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("VICTORY_PLAIN_FLOATS_ONLY")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    (!only.is_empty()).then_some(&only[..])
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let run = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        // `VICTORY_PLAIN_FLOATS_ONLY=<hash prefix>,...`: `VICTORY_PLAIN_FLOATS` for the
+        // containers a run's log names by those hashes, and for no other.
+        match plain_floats_only() {
+            Some(only) => {
+                let hash = blake3::hash(c).to_hex();
+                let named = only.iter().any(|p| hash.starts_with(p.as_str()));
+                let bits = if named { victory_shader::emit::plain_floats() } else { 0 };
+                victory_shader::emit::with_plain_floats(bits, run)
+            }
+            None => run(),
+        }
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, build(), container, translate),
         None => translate(container),
