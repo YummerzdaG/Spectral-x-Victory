@@ -177,6 +177,18 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// The four words of a sampler given in the code.
+fn sampler_words(words: &[u32]) -> Result<[u32; 4], Why> {
+    words
+        .get(..4)
+        .and_then(|w| w.try_into().ok())
+        .ok_or("a sampler constant")
+}
+
+/// Immediate samplers control flow chose among, and the phi of the position of the choice
+/// (see `Lower::sampler_choices`).
+type SamplerChoices = (Vec<[u32; 4]>, Option<V>);
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -210,6 +222,9 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// The immediate sampler the image instruction being lowered takes where control flow
+    /// chose among several ([`Self::image_choices`]).
+    sampler_pick: Option<[u32; 4]>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1510,6 +1525,7 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             strides: HashMap::new(),
+            sampler_pick: None,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -4754,7 +4770,7 @@ impl<'a> Lower<'a> {
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
             }
-            Fields::Image { .. } => self.image(inst, b, i),
+            Fields::Image { .. } => self.image_choices(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
             Fields::Ds { .. } => self.ds(inst, b, i),
@@ -6120,23 +6136,18 @@ impl<'a> Lower<'a> {
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
-                let words: [u32; 4] = words
-                    .get(..4)
-                    .and_then(|w| w.try_into().ok())
-                    .ok_or("a sampler constant")?;
-                let n = match self.samplers.iter().position(|w| *w == words) {
-                    Some(n) => n,
-                    None => {
-                        self.samplers.push(words);
-                        self.samplers.len() - 1
-                    }
-                };
-                if props.0 & 0x8000 != 0 {
-                    // shortcut: one sampler used with and without comparison
-                    // would need two static samplers; it becomes a comparison one.
-                    self.s.cmp_samplers |= 1 << n;
-                }
-                Ok(self.s.sampler_handle(self.cur, n as u32))
+                let words = sampler_words(words)?;
+                Ok(self.immediate_sampler(words, props))
+            }
+            // One of the immediate samplers control flow chose among: the one this pass of
+            // the instruction takes ([`Self::image_choices`]).
+            Source::Phi { args, .. }
+                if sampler
+                    && self.sampler_pick.is_some()
+                    && args.iter().all(|a| matches!(a, Source::Constant(_))) =>
+            {
+                let words = self.sampler_pick.expect("checked");
+                Ok(self.immediate_sampler(words, props))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {
@@ -6204,6 +6215,111 @@ impl<'a> Lower<'a> {
                 Ok(self.s.heap_handle(self.cur, index, sampler, true, props))
             }
         }
+    }
+
+    /// The handle of the immediate sampler `words` (a static sampler).
+    fn immediate_sampler(&mut self, words: [u32; 4], props: (u32, u32)) -> V {
+        let n = match self.samplers.iter().position(|w| *w == words) {
+            Some(n) => n,
+            None => {
+                self.samplers.push(words);
+                self.samplers.len() - 1
+            }
+        };
+        if props.0 & 0x8000 != 0 {
+            // shortcut: one sampler used with and without comparison
+            // would need two static samplers; it becomes a comparison one.
+            self.s.cmp_samplers |= 1 << n;
+        }
+        self.s.sampler_handle(self.cur, n as u32)
+    }
+
+    /// The immediate samplers uniform control flow chose among for the sample at `site`
+    /// (each predecessor of the join naming a constant one), and which one a lane uses: the
+    /// position of the choice, picked at the join (none with one choice). `None` for any
+    /// other sampler.
+    fn sampler_choices(&mut self, site: Site) -> Result<Option<SamplerChoices>, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        let Some(&Source::Phi { block, args }) = self.descriptors.get(&(site, true)) else {
+            return Ok(None);
+        };
+        if !args.iter().all(|a| matches!(a, Source::Constant(_))) {
+            return Ok(None);
+        }
+        let block = *block;
+        let mut edges = Vec::new();
+        let mut choices: Vec<[u32; 4]> = Vec::new();
+        for (&q, arg) in self.x.p.blocks[block].preds.iter().zip(args) {
+            if self.block[q].is_none() {
+                continue;
+            }
+            let Source::Constant(words) = arg else {
+                unreachable!("checked above");
+            };
+            let words = sampler_words(words)?;
+            let tail = self.tail[q].ok_or(WHY)?;
+            let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
+            let k = match choices.iter().position(|c| *c == words) {
+                Some(k) => k,
+                None => {
+                    choices.push(words);
+                    choices.len() - 1
+                }
+            };
+            edges.push((at, k));
+        }
+        if choices.is_empty() {
+            return Err(WHY);
+        }
+        if choices.len() < 2 {
+            return Ok(Some((choices, None)));
+        }
+        let join = self.block[block].ok_or(WHY)?;
+        let mut incoming = Vec::new();
+        for (at, k) in edges {
+            incoming.push((self.s.m.i32(k as u32), at));
+        }
+        let phi = self.s.m.phi(join, self.s.t.i32);
+        self.s.m.set_phi(phi, incoming);
+        Ok(Some((choices, Some(phi))))
+    }
+
+    /// [`Self::image`], for a sample whose sampler uniform control flow chose among
+    /// immediate samplers too. Static samplers are one register each, so no shader array
+    /// can index them: the instruction is lowered once per choice and each result is the
+    /// chosen pass's (the choice is uniform, as the edge is). After Marvisak/VIctory#1008.
+    fn image_choices(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let Some((choices, pick)) = self.sampler_choices((b, i))? else {
+            return self.image(inst, b, i);
+        };
+        let mut passes: Vec<Vec<V>> = Vec::new();
+        for words in choices {
+            self.sampler_pick = Some(words);
+            let r = self.image(inst, b, i);
+            self.sampler_pick = None;
+            r?;
+            let mut xs = Vec::new();
+            for &(_, w) in &inst.writes {
+                match self.vals.remove(&w) {
+                    Some(Val::I32(x)) => xs.push(x),
+                    _ => return Err("an image result"),
+                }
+            }
+            passes.push(xs);
+        }
+        let c = self.cur;
+        for (n, &(_, w)) in inst.writes.iter().enumerate() {
+            let mut x = passes[0][n];
+            if let Some(pick) = pick {
+                for (k, other) in passes.iter().enumerate().skip(1) {
+                    let k = self.s.m.i32(k as u32);
+                    let here = self.s.m.cmp(c, pred::EQ, pick, k);
+                    x = self.s.m.select(c, here, other[n], x);
+                }
+            }
+            self.vals.insert(w, Val::I32(x));
+        }
+        Ok(())
     }
 
     /// The heap index a descriptor phi picks. Each predecessor computes its
