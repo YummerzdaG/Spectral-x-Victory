@@ -1008,6 +1008,9 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// The buffers of `crate::indirect::window_check`, made at its first use.
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
+    /// Buffers of constants copied on the card in this list
+    /// (`HostList::card_constants`).
+    const_chunks: Mutex<ConstChunks>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The pair of timestamps its run is timed with since its last reset
@@ -2251,6 +2254,25 @@ struct Deferred {
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
 }
+
+/// A list's buffers for constants copied on the card
+/// (`HostList::card_constants`): the buffers with the states this list
+/// leaves them in, how many are in use since the reset, the bytes taken of
+/// the last of those. (fps-next's fx-fill shares the type of its hoisted
+/// clamps' buffers, not in this tree.)
+#[derive(Default)]
+struct ConstChunks {
+    all: Vec<(ID3D12Resource, D3D12_RESOURCE_STATES)>,
+    used: usize,
+    at: u64,
+    waited: bool,
+}
+
+/// Constants copied on the card per frame (`crate::draw::card_constant`):
+/// views bound to their host copy, views copied there into a list's room,
+/// views left to a fill all the same (no room), the bytes copied.
+pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
@@ -4191,6 +4213,7 @@ impl Host {
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 window_check: OnceLock::new(),
+                const_chunks: Mutex::default(),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
@@ -6450,6 +6473,16 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        {
+            // Buffers of constants copied on the card: free again, and in the
+            // common state (a buffer decays to it once the submission that
+            // ran the list is done; one never submitted never left it).
+            let mut chunks = self.const_chunks.lock().unwrap_or_else(|e| e.into_inner());
+            (chunks.used, chunks.at, chunks.waited) = (0, 0, false);
+            for chunk in &mut chunks.all {
+                chunk.1 = D3D12_RESOURCE_STATE_COMMON;
+            }
+        }
         // SAFETY: the list is not executing.
         let reset = unsafe {
             self.allocator
@@ -7278,6 +7311,52 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
+    }
+
+    /// `bytes` of `src` from offset `src_at` copied on the card, here in the
+    /// list, into its room for constants (`VICTORY_FILL_FROM_CARD`): the GPU
+    /// address of the copy (256-byte aligned), readable as a constant
+    /// buffer by the commands after this. None for more than 64 KiB or if
+    /// no room can be made.
+    pub(crate) fn card_constants(&self, src: &ID3D12Resource, src_at: u64, bytes: u64) -> Option<u64> {
+        const CHUNK: u64 = 256 << 10;
+        let room = bytes.next_multiple_of(256);
+        if bytes == 0 || room > 64 << 10 {
+            return None;
+        }
+        let mut chunks = self.const_chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let (i, at) = if chunks.used > 0 && chunks.at + room <= CHUNK {
+            let at = chunks.at;
+            chunks.at += room;
+            (chunks.used - 1, at)
+        } else {
+            if chunks.used == chunks.all.len() {
+                let buffer = host()?.uav_buffer(CHUNK)?;
+                name(&buffer, || "constants copied on the card".to_string());
+                chunks.all.push((buffer, D3D12_RESOURCE_STATE_COMMON));
+            }
+            chunks.used += 1;
+            chunks.at = room;
+            (chunks.used - 1, 0)
+        };
+        let (buffer, state) = &mut chunks.all[i];
+        let buffer_now = buffer.clone();
+        // SAFETY: an open list and live buffers; the copy stays inside both
+        // (the caller checked the source's room, the chunk holds `room`).
+        unsafe {
+            if *state != D3D12_RESOURCE_STATE_COPY_DEST {
+                self.list.ResourceBarrier(&[transition(&buffer_now, *state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            self.list.CopyBufferRegion(&buffer_now, at, src, src_at, bytes);
+            self.list.ResourceBarrier(&[transition(
+                &buffer_now,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+            )]);
+        }
+        *state = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        // SAFETY: a live buffer.
+        Some(unsafe { buffer_now.GetGPUVirtualAddress() } + at)
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -8480,6 +8559,17 @@ impl Meter {
                     per_frame(4) / 1e6,
                     per_frame(5),
                     per_frame(6) / 1e3
+                );
+            }
+            if crate::draw::fill_from_card() != 0 {
+                let c = CARD_CONSTANTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "constant buffer views read from the card per frame (VICTORY_FILL_FROM_CARD): {:.1} bound to their host \
+                     copy, {:.1} copied on the card ({:.1} KB), {:.1} filled all the same (no room)",
+                    c[0],
+                    c[1],
+                    c[3] / 1024.0,
+                    c[2]
                 );
             }
             tracing::info!(
@@ -9891,5 +9981,71 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+#[cfg(test)]
+mod card_constants {
+    use super::*;
+
+    /// `HostList::card_constants` copies on the card from any offset of a
+    /// source buffer into 256-byte aligned room, one copy after another in a
+    /// chunk, each readable as constants at once; the bytes arrive as they
+    /// are; more than 64 KiB is refused; after a reset the room starts over.
+    #[test]
+    fn warp_constants_copied_on_the_card_land_aligned_and_whole() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((src, src_ptr)) = host.shared_buffer(1 << 20) else {
+            return;
+        };
+        // SAFETY: the mapped source buffer, 1 MiB.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(src_ptr, 1 << 20) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i * 7 + i / 251) as u8;
+        }
+        // Offsets a fill would have had to take: 16-byte steps, not 256.
+        let asks: [(u64, u64); 4] = [(0x1010, 48), (0x2340, 256), (0x7_0110, 4_000), (0x3_0030, 16)];
+        let got: Vec<u64> = asks.iter().map(|&(at, n)| list.card_constants(&src, at, n).expect("room")).collect();
+        assert!(got.iter().all(|g| g % 256 == 0), "aligned: {got:x?}");
+        assert_eq!(got[1] - got[0], 256);
+        assert_eq!(got[2] - got[1], 256);
+        assert_eq!(got[3] - got[2], 4_096);
+        assert!(list.card_constants(&src, 0, (64 << 10) + 1).is_none(), "more than a view reads");
+        // The chunk read back: copied as they were.
+        let chunk = list.const_chunks.lock().unwrap().all[0].0.clone();
+        // SAFETY: a live buffer.
+        let base = unsafe { chunk.GetGPUVirtualAddress() };
+        let Some((out, out_ptr)) = host.shared_buffer(64 << 10) else {
+            return;
+        };
+        // SAFETY: an open list, live buffers; the chunk is in the constant
+        // state after the copies.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(
+                &chunk,
+                D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(&out, 0, &chunk, 0, 64 << 10);
+        }
+        list.close();
+        host.execute(&[&list]);
+        // SAFETY: the copy is done; the mapped read-back buffer.
+        let back = unsafe { std::slice::from_raw_parts(out_ptr.cast_const(), 64 << 10) };
+        for (&(at, n), &g) in asks.iter().zip(&got) {
+            let o = (g - base) as usize;
+            assert_eq!(&back[o..o + n as usize], &bytes[at as usize..(at + n) as usize], "copy of {at:#x}+{n}");
+        }
+        list.reset();
+        let again = list.card_constants(&src, 0x10, 32).expect("room");
+        assert_eq!(again, base, "after a reset: the first chunk from its start");
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
     }
 }
