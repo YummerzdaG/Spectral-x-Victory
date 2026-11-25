@@ -626,9 +626,20 @@ fn emit_linked(
     // A loop latch's unrecorded EXEC join (the title's culling producers): a
     // last retry where everything else failed on a mask, so programs that
     // lower without it keep their form.
-    let l = match attempt() {
+    let joined = || match attempt() {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
-            lower::with_exec_joins(attempt).map_err(|_| first)?
+            lower::with_exec_joins(attempt).map_err(|_| first)
+        }
+        l => l,
+    };
+    // A 64-bit wave sum's low dword (the title's ray tracers count lanes
+    // that way): a last retry, so programs that lower without it keep
+    // their form.
+    let l = match joined() {
+        Err(first @ ShaderError::Unsupported { what, .. })
+            if what == "a whole-wave section step the simulation does not follow" =>
+        {
+            wave::with_wide_sums(joined).map_err(|_| first)?
         }
         l => l?,
     };

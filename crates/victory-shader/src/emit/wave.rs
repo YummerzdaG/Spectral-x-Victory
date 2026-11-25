@@ -34,13 +34,28 @@ pub(crate) enum Op {
     Xor,
 }
 
+thread_local! {
+    /// [`with_wide_sums`] is running.
+    static WIDE_SUMS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with `v_add_co_u32` followed as the low dword of a 64-bit
+/// add: the low dwords of a 64-bit wave sum are a 32-bit wave sum (the
+/// carry goes to an SGPR, which stays unknown, as `v_add_co_ci_u32` and
+/// so the high dword do). A last retry, so programs that lower without it
+/// keep their form (their `v_add_co_u32` steps are lowered per lane).
+pub(super) fn with_wide_sums<T>(f: impl FnOnce() -> T) -> T {
+    WIDE_SUMS.with(|w| w.set(true));
+    let r = f();
+    WIDE_SUMS.with(|w| w.set(false));
+    r
+}
+
 impl Op {
     fn of(name: &str) -> Option<Op> {
         Some(match name {
-            // The low dword of a 64-bit add (its carry goes to an SGPR,
-            // which the simulation leaves unknown, as `v_add_co_ci_u32`):
-            // the low dwords of a 64-bit wave sum are a 32-bit wave sum.
-            "v_add_nc_u32" | "v_add_co_u32" => Op::AddU,
+            "v_add_nc_u32" => Op::AddU,
+            "v_add_co_u32" if WIDE_SUMS.with(std::cell::Cell::get) => Op::AddU,
             "v_add_f32" => Op::AddF,
             "v_min_u32" => Op::MinU,
             "v_max_u32" => Op::MaxU,
@@ -924,7 +939,9 @@ mod tests {
             insts[n - 4].write(Reg::S(2)).unwrap(),
             insts[n - 3].write(Reg::S(3)).unwrap(),
         );
-        let found = sections(&p, 0);
+        // Outside the retry, `v_add_co_u32` is not followed.
+        assert_eq!(sections(&p, 0)[&0].shapes.get(&lo), None);
+        let found = with_wide_sums(|| sections(&p, 0));
         let shapes = &found[&0].shapes;
         assert_eq!(shapes.get(&lo), Some(&Shape::Active(Op::AddU, x, saved, 0)));
         // The high dword needs the carries: not followed.
