@@ -2219,7 +2219,12 @@ impl<'a> Lower<'a> {
                 e.cols = n;
             }
             let kept = cols.iter().take_while(|&&n| n != 0).count();
-            elements.truncate(kept);
+            // An element this lowering added sits after the ones left out,
+            // at an id the code holds: it cannot move down.
+            if elements.len() > cols.len() && kept < cols.len() {
+                return Err(unsupported(0, "an input or output added to a linked program"));
+            }
+            elements.drain(kept..cols.len());
         }
         let wave_size = self.s.wave_size;
         Ok(Lowered {

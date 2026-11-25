@@ -331,7 +331,9 @@ pub fn translate_linked(
 }
 
 /// A host pixel shader's arbitrary inputs: semantic name, index, and the
-/// components it reads (a mask over the row, as `ISG1` gives it).
+/// components it reads (a mask over the row, as `ISG1` gives it). Its
+/// barycentrics elements too ([`BARYCENTRICS`]): the lowering adds those
+/// ([`reserve_barycentrics`]).
 fn pixel_reads(ps_dxil: &[u8]) -> Result<Vec<(String, u32, u8)>, ShaderError> {
     let c = Container::parse(ps_dxil)?;
     let Some(part) = c.part(FourCC::ISG1) else {
@@ -342,12 +344,51 @@ fn pixel_reads(ps_dxil: &[u8]) -> Result<Vec<(String, u32, u8)>, ShaderError> {
     Ok(elements
         .into_iter()
         .enumerate()
-        .filter(|(_, e)| e.kind == 0)
+        .filter(|(_, e)| matches!(e.kind, 0 | 28))
         .map(|(i, e)| {
             let rw = part.data.get(base + 32 * i + 25).copied().unwrap_or(0xf);
-            (e.name, e.index, rw)
+            match e.kind {
+                28 => (BARYCENTRICS.to_owned(), e.index, rw),
+                _ => (e.name, e.index, rw),
+            }
         })
         .collect())
+}
+
+/// The semantic of the barycentrics a pixel program reads as an input.
+const BARYCENTRICS: &str = "SV_Barycentrics";
+
+/// A linked pixel program's inputs ([`link_elements`]: the kept ones, then
+/// the ones left out) with the barycentrics elements its lowering would add
+/// (`reads` names those the unlinked program ended with) put before the
+/// ones left out: added last they would sit after elements the finished
+/// signature drops, at ids the code already holds.
+fn reserve_barycentrics(
+    inputs: &mut Vec<container::SigElement>,
+    cols: &mut Vec<u8>,
+    reads: &[(String, u32, u8)],
+) {
+    let own = inputs.iter().filter(|e| e.kind == 28).count();
+    let wanted = reads.iter().filter(|r| r.0 == BARYCENTRICS).count();
+    let at = cols.iter().take_while(|&&n| n != 0).count();
+    for (k, index) in (own..wanted).enumerate() {
+        inputs.insert(
+            at + k,
+            container::SigElement {
+                name: BARYCENTRICS.into(),
+                index: index as u32,
+                kind: 28,
+                comp: 9,
+                interp: 0,
+                row: None,
+                col: 0,
+                cols: 3,
+                usage: 0,
+                half: false,
+            },
+        );
+        cols.insert(at + k, 3);
+    }
 }
 
 /// The columns arbitrary element `e` keeps between linked mesh and pixel
@@ -729,8 +770,11 @@ fn emit_program(
             _ => None,
         };
         if let Some(elements) = elements {
-            let (kept, cols) = link_elements(std::mem::take(elements), reads);
+            let (kept, mut cols) = link_elements(std::mem::take(elements), reads);
             *elements = kept;
+            if native.stage == HwStage::Ps {
+                reserve_barycentrics(elements, &mut cols, reads);
+            }
             linked_cols = Some(cols);
         }
     }
@@ -1604,6 +1648,49 @@ mod tests {
                 out[0][6]
             );
         }
+    }
+
+    /// A linked pixel program whose lowering adds barycentrics gets them
+    /// before the inputs the link leaves out, so the ids its code holds stay
+    /// in the finished signature.
+    #[test]
+    fn linked_pixel_inputs_reserve_the_barycentrics_the_lowering_adds() {
+        let element = |index: u32| SigElement {
+            name: "TEXCOORD".into(),
+            index,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(index),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        // TEXCOORD1 is never read; the unlinked program ended with two
+        // barycentrics elements (two interpolation modes).
+        let reads = vec![
+            ("TEXCOORD".to_owned(), 0, 0x3),
+            ("TEXCOORD".to_owned(), 2, 0xf),
+            (BARYCENTRICS.to_owned(), 0, 0x6),
+            (BARYCENTRICS.to_owned(), 1, 0x6),
+        ];
+        let (mut inputs, mut cols) = link_elements(vec![element(0), element(1), element(2)], &reads);
+        reserve_barycentrics(&mut inputs, &mut cols, &reads);
+        let order: Vec<(u8, u32)> = inputs.iter().map(|e| (e.kind, e.index)).collect();
+        assert_eq!(order, [(0, 0), (0, 2), (28, 0), (28, 1), (0, 1)]);
+        assert_eq!(cols, [2, 4, 3, 3, 0]);
+        // One the console's own signature declares is not added again.
+        let own = SigElement {
+            kind: 28,
+            name: BARYCENTRICS.into(),
+            ..element(3)
+        };
+        let (mut inputs, mut cols) = link_elements(vec![element(0), own, element(1)], &reads);
+        reserve_barycentrics(&mut inputs, &mut cols, &reads);
+        let order: Vec<(u8, u32)> = inputs.iter().map(|e| (e.kind, e.index)).collect();
+        assert_eq!(order, [(0, 0), (28, 3), (28, 1), (0, 1)]);
+        assert_eq!(cols, [2, 4, 3, 0]);
     }
 
     /// The interpolation modes a console `PSV0` part gives its signature
