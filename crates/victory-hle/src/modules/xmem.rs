@@ -92,6 +92,7 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    let asked_protect = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -154,6 +155,8 @@ pub extern "system" fn XMemVirtualAlloc(
         )
     };
     if base.is_null() {
+        // With VICTORY_SKIP_WC_BACK / _COMPARE: what the title asked for.
+        victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
         tracing::debug!(
             size,
             kind = format_args!("{kind:#x}"),
