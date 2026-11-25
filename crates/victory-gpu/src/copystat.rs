@@ -127,6 +127,23 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Recording threads that found the view heap's lock held by another
+    /// thread when they came to bring a slot up to date
+    /// (`descriptor::host::HostHeap::mirror`), and the nanoseconds they
+    /// stood waiting for it.
+    HeapLockWaits,
+    HeapLockNs,
+    /// Host copies of title textures made (`resource::hosted`: an
+    /// allocation on the card and a wait for its memory), and the
+    /// nanoseconds that took, on whatever thread asked first.
+    HostCopies,
+    HostCopyNs,
+    /// Of them, the ones made while the asking thread held no lock of the
+    /// view heap (`VICTORY_TEXTURE_MAKE_APART=1`), and the ones made
+    /// without the card zeroing their memory first
+    /// (`VICTORY_TEXTURE_NOT_ZEROED=1`).
+    HostCopiesApart,
+    HostCopiesNotZeroed,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -1117,7 +1134,9 @@ pub(crate) fn log(frames: f64) {
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
-         {:.0} steps {:.1} MB left out",
+         {:.0} steps {:.1} MB left out; the view heap's lock: {:.1} waits {:.1} ms (all \
+         recording threads); host copies of textures made: {:.1} in {:.1} ms ({:.1} of them \
+         with the heap's lock let go, {:.1} not zeroed)",
         c[C::RecordCalls as usize],
         c[C::RecordNs as usize] / 1e6,
         ms(c[C::PipelineWaitUs as usize]),
@@ -1136,6 +1155,12 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PaceUs as usize]),
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
+        c[C::HeapLockWaits as usize],
+        c[C::HeapLockNs as usize] / 1e6,
+        c[C::HostCopies as usize],
+        c[C::HostCopyNs as usize] / 1e6,
+        c[C::HostCopiesApart as usize],
+        c[C::HostCopiesNotZeroed as usize],
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));

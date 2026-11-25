@@ -210,7 +210,11 @@ pub(crate) fn retire<T: 'static>(object: T) {
     let started = STARTED.load(Ordering::Acquire);
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
+        if destroy_apart() {
+            destroy(vec![Retired(Box::new(object))]);
+        } else {
+            drop(object);
+        }
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
@@ -233,7 +237,63 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(done);
+    if destroy_apart() {
+        destroy(done.into_iter().map(|(_, object)| object).collect());
+    } else {
+        drop(done);
+    }
+}
+
+/// Whether host objects that are let go are destroyed by a thread of their
+/// own, not by the thread that lets them go (`VICTORY_DESTROY_APART=1`).
+/// The card's driver takes its time over each texture (its allocation and
+/// its address range: two calls into the kernel), and the thread that
+/// sweeps idle textures away once a second is the one that submits the
+/// title's lists: a tenth of it went there through a cutscene (run f1).
+/// Later than now is as safe as now: nothing names what is retired.
+/// Off: dropped where they are let go, as before.
+fn destroy_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESTROY_APART").is_some_and(|v| v == "1"))
+}
+
+/// Objects handed to the destroying thread, objects it has destroyed, and
+/// the microseconds that took it, since the start.
+static DESTROYED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Hands `objects` to the thread that destroys them (started on first
+/// use); dropped here if that thread cannot be had.
+fn destroy(objects: Vec<Retired>) {
+    if objects.is_empty() {
+        return;
+    }
+    static TO: OnceLock<Option<std::sync::mpsc::Sender<Vec<Retired>>>> = OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Vec<Retired>>();
+        std::thread::Builder::new()
+            .name("victory-destroy".into())
+            .spawn(move || {
+                for objects in from {
+                    let started = std::time::Instant::now();
+                    let n = objects.len() as u64;
+                    drop(objects);
+                    DESTROYED[1].fetch_add(n, Ordering::Relaxed);
+                    DESTROYED[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            })
+            .ok()
+            .map(|_| to)
+    });
+    let n = objects.len() as u64;
+    match to {
+        Some(to) => match to.send(objects) {
+            Ok(()) => {
+                DESTROYED[0].fetch_add(n, Ordering::Relaxed);
+            }
+            Err(back) => drop(back.0),
+        },
+        None => drop(objects),
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -6052,6 +6112,13 @@ impl Meter {
             tracing::info!(
                 "staging buffers since the start: {taken} taken from the pool, {new} made new, {given} given back; the pool holds {} MB",
                 upload_pool_bytes() >> 20
+            );
+        }
+        if destroy_apart() {
+            let [handed, done, us] = [0, 1, 2].map(|i| DESTROYED[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "host objects let go since the start: {handed} handed to the destroying thread, {done} destroyed by it in {} ms",
+                us / 1000
             );
         }
         {
