@@ -461,6 +461,16 @@ pub fn emit(
                 }
             }
         }
+        // Last of all, so that programs another form takes keep it: the skips left out
+        // through joins of a scalar with copies of itself, and a far-jump early-out
+        // ([`ir::without_skips_joined`]).
+        if let Some((p, st, io, res)) = &form(ir::without_skips_joined(p)) {
+            let again = emit_program(c, native, p, st, io, res);
+            report("without skips, joins followed", &again);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
     }
     // SCC of a mask operation joined with a scalar test behind a per-lane skip (the 32-lane
     // trace programs): right once the wave takes that skip together ([`widen`]; the

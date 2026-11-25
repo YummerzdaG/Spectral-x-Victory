@@ -637,6 +637,24 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    skips_left_out(p, deep, false)
+}
+
+/// As [`without_skips`] with `deep`, and two more shapes of the title's largest programs
+/// (`CS_ShadowRenderTiledCascadesAlphaCBPPPC`, 170 KB of code):
+/// - a join of a scalar with copies of itself is that scalar: the compiler parks a scalar in
+///   another register around an inner branch and takes it back before that branch's join, so
+///   the join merges the value with a copy of it; an outer skip around that join then sees
+///   the scalar it had before, not a changed one (a lane mask parked that way kept 22 nested
+///   skips);
+/// - the early-out as a far jump: where no branch reaches the program's end, the compiler
+///   branches on when a lane is left and otherwise jumps to the end through `s_setpc_b64`;
+///   left out like the plain early-out ([`without_early_outs`]).
+pub(crate) fn without_skips_joined(p: &Program) -> Option<Program> {
+    skips_left_out(p, true, true)
+}
+
+fn skips_left_out(p: &Program, deep: bool, joined: bool) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -690,7 +708,53 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
         }
     }
+    // (`joined`) Scalar joins all of whose arguments are one value, through copies and
+    // through such joins: that value. A join's own value among its arguments (a loop that
+    // leaves the scalar alone) says nothing.
+    let mut same: std::collections::HashMap<Value, Value> = Default::default();
+    let resolve = |mut v: Value, same: &std::collections::HashMap<Value, Value>| {
+        // (each step goes to a value defined by another instruction or join: no cycles; the
+        // bound is a guard only)
+        for _ in 0..=2 * n + copy.len() {
+            match copy.get(&v).or_else(|| same.get(&v)) {
+                Some(&c) => v = c,
+                None => break,
+            }
+        }
+        v
+    };
+    let mut again = joined;
+    while again {
+        again = false;
+        for block in &p.blocks {
+            for phi in &block.phis {
+                if same.contains_key(&phi.value) || !matches!(phi.reg, Reg::S(_)) {
+                    continue;
+                }
+                let mut one = None;
+                let mut all = true;
+                for &a in &phi.args {
+                    let r = resolve(a, &same);
+                    if r == phi.value {
+                        continue;
+                    }
+                    if one.is_some_and(|o| o != r) {
+                        all = false;
+                        break;
+                    }
+                    one = Some(r);
+                }
+                if let (true, Some(r)) = (all, one) {
+                    same.insert(phi.value, r);
+                    again = true;
+                }
+            }
+        }
+    }
     let root = |mut v: Value| {
+        if joined {
+            return resolve(v, &same);
+        }
         while deep && let Some(&c) = copy.get(&v) {
             v = c;
         }
@@ -748,11 +812,27 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     };
     let mut blocks = p.blocks.clone();
     let mut any = false;
+    // (`joined`) The early-out of a program too long for a branch to reach its end: the
+    // branch goes on when a lane is left (`s_cbranch_execnz`) and otherwise falls into the
+    // compiler's far jump to the end, a block of its own that only this branch enters.
+    let far_end = |from: usize, b: usize| {
+        let names: Vec<&str> = p.blocks[b].insts.iter().map(Inst::name).collect();
+        names == ["s_getpc_b64", "s_add_u32", "s_addc_u32", "s_setpc_b64"]
+            && matches!(p.blocks[b].exit, Exit::Jump(t) if ends(t))
+            && p.blocks[b].preds == [from]
+    };
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+        let last = p.blocks[b].insts.last().map(Inst::name);
+        if joined && last == Some("s_cbranch_execnz") && taken != not_taken && far_end(b, not_taken) {
+            blocks[b].insts.pop();
+            blocks[b].exit = Exit::Jump(taken);
+            any = true;
+            continue;
+        }
+        if last != Some("s_cbranch_execz") {
             continue;
         }
         if ends(taken) || skipped(b, taken, not_taken).is_some() {
