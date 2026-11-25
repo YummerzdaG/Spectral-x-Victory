@@ -6178,6 +6178,9 @@ impl Meter {
                     h[2]
                 );
             }
+            if crate::wc::trapping() {
+                crate::wc::trap_report(frames);
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
