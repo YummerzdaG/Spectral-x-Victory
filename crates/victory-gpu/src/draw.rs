@@ -2620,7 +2620,12 @@ impl State {
         // A draw of a run: clamped at the end of the part before this one
         // (`crate::indirect::hoisting`), so that nothing of ours comes
         // between the run's draws.
-        let hoisted = if kind != DISPATCH && !windowed && parts.is_none() && self.hoists_into(list) {
+        let hoisted = if kind != DISPATCH
+            && !windowed
+            && parts.is_none()
+            && crate::indirect::clamps_hoisted()
+            && self.hoists_into(list)
+        {
             let clamped = sink.and_then(|sink| {
                 args.refresh(sink, arguments, len);
                 if let Some((s, at)) = &counter {

@@ -444,14 +444,32 @@ fn record_clamp_as(
 /// draws. A run ends where the list may write title memory again (a title
 /// copy, a deferred run, a declared shader write: `HostList::arg_writes`),
 /// at a cut for a wait, and where the list closes.
+///
+/// `VICTORY_HOIST_CLAMPS=cut` (diagnostic): the list is cut where a run
+/// starts all the same, but every clamp stays in place, to tell a wrong
+/// picture of the cuts (the state set again on the new list) from one of
+/// the hoisted clamps.
 pub(crate) fn hoisting() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_HOIST_CLAMPS").is_some_and(|v| v == "1");
-        if on {
+    hoist_mode() != 0
+}
+
+/// With [`hoisting`]: the clamps go before the run (not with `=cut`).
+pub(crate) fn clamps_hoisted() -> bool {
+    hoist_mode() == 1
+}
+
+fn hoist_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HOIST_CLAMPS").as_deref() {
+        Ok("1") => {
             tracing::warn!("VICTORY_HOIST_CLAMPS=1: clamps of indirect draws are recorded before their runs (alex3112)");
+            1
         }
-        on
+        Ok("cut") => {
+            tracing::warn!("VICTORY_HOIST_CLAMPS=cut: lists are cut where a run of indirect draws starts, clamps stay in place (diagnostic)");
+            2
+        }
+        _ => 0,
     })
 }
 
