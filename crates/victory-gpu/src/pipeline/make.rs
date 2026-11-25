@@ -172,8 +172,46 @@ fn wait_budget() -> Duration {
 fn slow(p: &Pending) -> bool {
     // A pass a title runs once (it unpacks a model, say) is lost if its
     // pipeline is not there; a draw comes again in the next frame.
-    let most = if p.computes() { 10 } else { 3 };
+    let (graphics, compute) = slow_seconds();
+    let most = if p.computes() { compute } else { graphics };
     p.begun.get().is_some_and(|at| at.elapsed() > Duration::from_secs(most))
+}
+
+/// `VICTORY_PIPELINE_SLOW_S=<graphics>,<compute>` (default 3,10): how long
+/// the driver may be at a pipeline before no frame waits for it. With a
+/// cold cache the driver makes hundreds at once and each takes longer than
+/// that (lod-streaming 11-25: 46 loading frames waited ~350 ms each while
+/// 606 were being made, and the passes that style the hair strands and
+/// build the face, which run while a character is made, were lost for the
+/// whole run). The per-frame and per-run bounds still hold.
+fn slow_seconds() -> (u64, u64) {
+    static SECONDS: OnceLock<(u64, u64)> = OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        let value = std::env::var("VICTORY_PIPELINE_SLOW_S").unwrap_or_default();
+        let mut parts = value.split(',').map(|v| v.trim().parse::<u64>().ok());
+        let graphics = parts.next().flatten().unwrap_or(3);
+        let compute = parts.next().flatten().unwrap_or(10);
+        if !value.is_empty() {
+            tracing::info!(graphics, compute, "seconds at the driver before no frame waits for a pipeline");
+        }
+        (graphics, compute)
+    })
+}
+
+/// Logs the first pipelines no frame waited for because the driver was
+/// slow at them (they are dropped until made).
+fn note_slow(p: &Pending) {
+    static NOTED: AtomicU64 = AtomicU64::new(0);
+    let n = NOTED.fetch_add(1, Ordering::Relaxed);
+    if n < 64 || n.is_power_of_two() {
+        let shaders: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+        tracing::info!(
+            count = n + 1,
+            seconds = p.begun.get().map_or(0, |at| at.elapsed().as_secs()),
+            ?shaders,
+            "a pipeline the driver is slow at: no frame waits for it"
+        );
+    }
 }
 
 /// What a frame may wait while a world loads: pipelines are asked for by
@@ -271,7 +309,11 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let budget = wait_budget();
-    if budget.is_zero() || slow(p) {
+    if budget.is_zero() {
+        return;
+    }
+    if slow(p) {
+        note_slow(p);
         return;
     }
     // What was waited past the budget since the start, in milliseconds; the
