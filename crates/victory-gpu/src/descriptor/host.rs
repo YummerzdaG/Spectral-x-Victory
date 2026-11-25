@@ -2179,6 +2179,22 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// The title address of the acceleration structure a ray-tracing shader view
+/// names (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`: made with no
+/// resource, the structure's address in the description).
+pub(crate) fn acceleration_structure(view: &View) -> Option<u64> {
+    let View::Shader(_, Some(words)) = view else {
+        return None;
+    };
+    let desc = srv_desc(words);
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+        return None;
+    }
+    // SAFETY: the union member of that dimension.
+    let location = unsafe { desc.Anonymous.RaytracingAccelerationStructure.Location };
+    (location != 0).then_some(location)
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -3169,6 +3185,26 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A ray-tracing view (no resource) gives its structure's address; a
+    /// buffer view and a view without a description give none.
+    #[test]
+    fn acceleration_structure_views_give_their_address() {
+        let mut words = [0u32; 10];
+        words[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        words[4] = 0x1234_5600;
+        words[5] = 0xD5;
+        assert_eq!(acceleration_structure(&View::Shader(0, Some(words))), Some(0xD5_1234_5600));
+        assert_eq!(buffer_range(&View::Shader(0, Some(words))), None);
+        let mut buffer = words;
+        buffer[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        assert_eq!(acceleration_structure(&View::Shader(0, Some(buffer))), None);
+        assert_eq!(acceleration_structure(&View::Shader(0, None)), None);
+        words[4] = 0;
+        words[5] = 0;
+        assert_eq!(acceleration_structure(&View::Shader(0, Some(words))), None);
+    }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.

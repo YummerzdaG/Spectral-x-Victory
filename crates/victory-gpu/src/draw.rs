@@ -792,15 +792,21 @@ impl State {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
         }
-        // The title address of the buffer view at that dword of the table.
-        let address = match self.roots_ref(compute).get(usize::from(slot)) {
-            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
-                .and_then(|view| crate::descriptor::host::buffer_range(&view))
-                .map_or(0, |range| range.0),
-            _ => 0,
+        // The title address of the buffer view at that dword of the table,
+        // or of the acceleration structure a ray-tracing view names (the
+        // trace programs take the top level's address that way).
+        let view = match self.roots_ref(compute).get(usize::from(slot)) {
+            Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4),
+            _ => None,
         };
+        let address = view.as_ref().map_or(0, |view| {
+            crate::descriptor::host::buffer_range(view)
+                .map(|range| range.0)
+                .or_else(|| crate::descriptor::host::acceleration_structure(view))
+                .unwrap_or(0)
+        });
         if address == 0 {
-            once!(slot, dword, "a shader takes the address of a buffer view that is not there: it reads 0");
+            once!(slot, dword, view = ?view, "a shader takes the address of a buffer view that is not there: it reads 0");
         }
         if kind == USER_VIEW_ADDRESS {
             address as u32
