@@ -636,11 +636,12 @@ fn emit_linked(
     // that way): a last retry, so programs that lower without it keep
     // their form.
     let l = match joined() {
-        Err(first @ ShaderError::Unsupported { what, .. })
-            if what == "a whole-wave section step the simulation does not follow" =>
-        {
-            wave::with_wide_sums(joined).map_err(|_| first)?
-        }
+        Err(
+            first @ ShaderError::Unsupported {
+                what: "a whole-wave section step the simulation does not follow",
+                ..
+            },
+        ) => wave::with_wide_sums(joined).map_err(|_| first)?,
         l => l?,
     };
     Ok(HostShader {
