@@ -17,6 +17,8 @@ pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub mod ffx;
+#[cfg(windows)]
 pub mod files;
 pub mod controls;
 pub mod gameinput;
@@ -71,5 +73,9 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
+    #[cfg(windows)]
+    if ffx::installed() {
+        all.push(ffx::module());
+    }
     all
 }

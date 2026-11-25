@@ -19,6 +19,14 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    // The title's FidelityFX loader, answered by us (pass-through to its
+    // upscaler DLL) only when asked: VICTORY_FFX=1, or VICTORY_FFX_TRACE=1
+    // to log the descriptors too. Before any import is bound.
+    let ffx_trace = std::env::var("VICTORY_FFX_TRACE").is_ok_and(|v| v == "1");
+    if ffx_trace || std::env::var("VICTORY_FFX").is_ok_and(|v| v == "1") {
+        victory_hle::modules::ffx::install(ffx_trace, None);
+        println!("fidelityfx     answered by victory (trace {ffx_trace})");
+    }
     victory_hle::modules::controls::configure(cfg.controls.as_ref())
         .map_err(anyhow::Error::msg)?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
