@@ -5789,6 +5789,28 @@ impl Meter {
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
+        {
+            let (outcomes, created) = crate::pipeline::take_outcomes();
+            if outcomes.iter().flatten().any(|&n| n > 0) {
+                let [g, c] = outcomes;
+                tracing::info!(
+                    "pipelines not made when asked for, since the last line: graphics {} made within the wait, {} not waited for \
+                     (driver slow), {} not waited for (no budget left), {} waited out; compute {} made within the wait, {} not waited \
+                     for (driver slow), {} not waited for (no budget left), {} waited out; title pipelines created so far: {} \
+                     graphics, {} compute",
+                    g[0],
+                    g[1],
+                    g[2],
+                    g[3],
+                    c[0],
+                    c[1],
+                    c[2],
+                    c[3],
+                    created[0],
+                    created[1]
+                );
+            }
+        }
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
