@@ -282,6 +282,9 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
     is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
 }
 
+#[cfg(windows)]
+pub(crate) use make::frame_drew;
+
 /// Whether the draws and dispatches of the title's pipeline `this` are dropped now: a part
 /// of `VICTORY_SKIP_PASSES` that holds at the frame being recorded names it
 /// ([`crate::skip_passes`]).
@@ -434,6 +437,13 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// What became of the askings that found their pipeline not made, since the
+/// last call, and the title's pipelines created so far (`make::take_outcomes`).
+#[cfg(windows)]
+pub(crate) fn take_outcomes() -> ([[u64; 4]; 2], [u64; 2]) {
+    make::take_outcomes()
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
