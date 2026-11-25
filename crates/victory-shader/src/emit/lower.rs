@@ -11070,6 +11070,11 @@ impl<'a> Lower<'a> {
             } => {
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
+                    // A proven waterfall loop inside another: no lane goes round again
+                    // (`resource::Waterfall::single`).
+                    _ if taken == b && self.x.res.waterfall.single.contains(&b) => {
+                        (self.s.m.bool(false), taken, not_taken)
+                    }
                     _ if self.x.st.wide.contains(&b) => {
                         let c = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
