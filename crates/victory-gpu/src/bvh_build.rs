@@ -103,9 +103,11 @@ enum C {
     ReadUs,
     StoreUs,
     StoredBytes,
+    SameDest,
+    SameCount,
 }
 
-const NAMES: [&str; 21] = [
+const NAMES: [&str; 23] = [
     "bottom",
     "top",
     "rehydrated",
@@ -127,9 +129,11 @@ const NAMES: [&str; 21] = [
     "read_us",
     "store_us",
     "stored_bytes",
+    "same_dest",
+    "same_count",
 ];
 
-static COUNTS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
+static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 /// `VICTORY_BVH_REUSE=1`: a bottom level built again at the same destination
 /// from the same triangles is not built and written again, while the header
@@ -141,8 +145,8 @@ fn reuse() -> bool {
 }
 
 /// Per bottom-level destination: the hash of the triangles last built
-/// there and of the header written.
-static LAST: Mutex<Option<std::collections::HashMap<u64, (u64, u64)>>> = Mutex::new(None);
+/// there, of the header written, and the triangle count.
+static LAST: Mutex<Option<std::collections::HashMap<u64, (u64, u64, usize)>>> = Mutex::new(None);
 
 /// FNV-1a over 64-bit words.
 fn fnv(words: impl IntoIterator<Item = u64>) -> u64 {
@@ -169,14 +173,21 @@ fn add(c: C, n: u64) {
     COUNTS[c as usize].fetch_add(n, Ordering::Relaxed);
 }
 
-/// Logs the counters when the count of built structures is a power of two.
+/// Logs the counters when the count of built structures is a power of two,
+/// and every ten seconds while structures are built.
 fn built(c: C) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LOGGED_MS: AtomicU64 = AtomicU64::new(0);
     add(c, 1);
     let n: u64 = [C::Bottom, C::Top, C::Rehydrated, C::Copied]
         .iter()
         .map(|&c| COUNTS[c as usize].load(Ordering::Relaxed))
         .sum();
-    if n.is_power_of_two() && n >= 16 {
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let last = LOGGED_MS.load(Ordering::Relaxed);
+    let due = now >= last + 10_000
+        && LOGGED_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if (n.is_power_of_two() && n >= 16) || due {
         let all: Vec<String> = NAMES
             .iter()
             .zip(&COUNTS)
@@ -856,7 +867,15 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
                         .unwrap_or_else(|e| e.into_inner())
                         .as_ref()
                         .and_then(|m| m.get(&dest).copied());
-                    if let Some((_, header)) = last.filter(|&(h, _)| h == input) {
+                    // Built at this destination before, and from as many
+                    // triangles: what a late or a refitted update could use.
+                    if let Some((_, _, n)) = last {
+                        add(C::SameDest, 1);
+                        if n == tris.len() {
+                            add(C::SameCount, 1);
+                        }
+                    }
+                    if let Some((_, header, _)) = last.filter(|&(h, _, _)| h == input) {
                         add(C::SameInput, 1);
                         if reuse() && title(dest, 64).is_some_and(|b| header_hash(&b) == header) {
                             add(C::Reused, 1);
@@ -870,7 +889,7 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
                         LAST.lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .get_or_insert_with(Default::default)
-                            .insert(dest, (input, header_hash(o)));
+                            .insert(dest, (input, header_hash(o), tris.len()));
                     }
                     out
                 }
