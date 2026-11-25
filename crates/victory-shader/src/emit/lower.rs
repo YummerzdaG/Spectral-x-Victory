@@ -5521,13 +5521,14 @@ impl<'a> Lower<'a> {
             let is_buffer = self.s.m.cmp(self.cur, pred::NE, stride, zero);
             let at = self.begin_guarded(Some(is_buffer));
             let h = self.handle(site, src, false, (11, 0))?;
-            // A structured view may start early (`view_skip`).
-            let addr = self.skipped(h, addr);
+            // A structured view may start early (`view_skip`). Only here: the
+            // constant-buffer branch below is not inside this block.
+            let raw_addr = self.skipped(h, addr);
             let mut raw = Vec::new();
             for k in 0..count {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
-                let a = self.s.m.bin(b, Bin::Add, addr, off);
+                let a = self.s.m.bin(b, Bin::Add, raw_addr, off);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
