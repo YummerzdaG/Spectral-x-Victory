@@ -163,6 +163,19 @@ pub(crate) struct Psv<'a> {
     pub wave_size: Option<u32>,
 }
 
+/// Whether two elements of a signature share a row with different
+/// interpolation modes, which DXIL does not allow ("signature element has
+/// interpolation mode that differs from another element packed into the
+/// same row").
+pub(crate) fn mixed_rows(sig: &[SigElement]) -> bool {
+    sig.iter().enumerate().any(|(n, a)| {
+        a.row.is_some()
+            && sig[n + 1..]
+                .iter()
+                .any(|b| b.row == a.row && b.interp != a.interp)
+    })
+}
+
 /// `PSV0` with runtime info version 2 (validator 1.6).
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {

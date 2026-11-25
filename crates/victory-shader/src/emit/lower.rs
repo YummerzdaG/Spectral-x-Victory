@@ -59,8 +59,7 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
-    /// Two elements of one signature share a row with different
-    /// interpolation modes (DXIL does not allow it).
+    /// See `container::mixed_rows`.
     pub mixed_rows: bool,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
@@ -2227,15 +2226,8 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
-        let mixed = |sig: &[SigElement]| {
-            sig.iter().enumerate().any(|(n, a)| {
-                a.row.is_some()
-                    && sig[n + 1..]
-                        .iter()
-                        .any(|b| b.row == a.row && b.interp != a.interp)
-            })
-        };
-        let mixed_rows = mixed(&self.s.inputs) || mixed(&self.s.outputs) || mixed(&self.s.prims);
+        let s = &self.s;
+        let mixed_rows = [&s.inputs, &s.outputs, &s.prims].iter().any(|e| super::container::mixed_rows(e));
         Ok(Lowered {
             wave_size,
             mixed_rows,
