@@ -2551,6 +2551,13 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    if timing() {
+        let [title, prelude, compare, up] = OWNER_US.each_ref().map(|u| u.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        tracing::info!(
+            "the card's time by owner per frame (timing run): the title's lists {title:.1} ms; ours: preludes {prelude:.1} ms, copies sent up and hashed {up:.1} ms, compare of copies after the last list {compare:.1} ms (each waited for alone)"
+        );
+    }
     if !late() {
         return;
     }
@@ -2597,13 +2604,6 @@ fn late_line(frames: f64) {
             w[WHY_MOST],
             w[WHY_WRITES],
             w[WHY_FENCE],
-        );
-    }
-    #[cfg(feature = "diagnostics")]
-    if timing() {
-        let [title, prelude, compare, up] = OWNER_US.each_ref().map(|u| u.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-        tracing::info!(
-            "the card's time by owner per frame (timing run): the title's lists {title:.1} ms; ours: preludes {prelude:.1} ms,              copies sent up and hashed {up:.1} ms, compare of copies after the last list {compare:.1} ms (each waited for alone)"
         );
     }
     if relay() {
