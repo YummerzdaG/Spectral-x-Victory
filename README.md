@@ -82,6 +82,97 @@ Tested on one machine: Windows 11, Intel i7-14700KF, NVIDIA RTX 4070 12 GB,
 
 ### Newest (2026-11-25, later the same day)
 
+**Update, 2026-11-25 afternoon: what a frame is made of, measured, and two
+changes that hold.** First rooms, about 3,850 draws a frame: 104 ms a frame
+(9.6 frames a second) with the first two changes below, 97 ms (10.3)
+with all of them, from about 120 ms in the morning. Still far from the console's 33 ms.
+- How the title paces itself (new meters in `fence.rs` and
+  `console_insn.rs`): it never asks for an event. Each frame begins with
+  one small submission and a signal, and a title thread then waits for
+  that fence value by reading it in memory with `monitorx` / `mwaitx`
+  (AMD-only: about 280,000 emulated exceptions a second on an Intel
+  processor, all from this wait). The value is set when the layer has
+  finished the whole frame before. So a frame is the time the layer needs
+  for one frame's burst of submissions plus about 20 ms of the title's
+  own; putting presents behind the line, or giving the title's threads
+  more processors, changes nothing (both measured).
+- Two walls stand side by side and both are full: the layer's submit
+  thread (about 95 ms of a 120 ms frame in the morning) and the card
+  (about 102 ms busy, by a timestamp pair around every host list:
+  `cardmeter.rs`). Taking time off one alone moved the frame by 0 to 7 %.
+- `VICTORY_JOIN_PARTS=1` (off by default): the title's lists wait for
+  memory values, which cut its ~15 submissions a frame into ~29 parts;
+  parts that follow one another now go to the host as one submission
+  (9 a frame), the same lists in the same order. About 6 %.
+- `VICTORY_BACK_OWN_VIEW=1` (off by default): what shaders wrote goes
+  back into title view memory through a view of the layer's own, so the
+  copy that wrote it is not read in again. About 9 % (submit thread 93 ->
+  81 ms a frame, 104 -> 80 MB a frame checked). A CORRECTION: an earlier
+  run seemed to show washed-out frames with this switch; the same frames
+  turn up in about 6 of 21 runs with no switch at all (cause not known),
+  and `VICTORY_BACK_OWN_CHECK=1` counted 0 stores gone astray in 1.36
+  million.
+- Where the card's time goes now (`VICTORY_CARD_METER_PIPELINES=1`, a
+  table by pipeline): no pass is large. About 82 ms of the title's lists
+  are spread over ~3,400 pipeline bindings a frame; ~2,400 of the
+  indirect commands still get a clamp pass of the layer's with draw
+  windows on (960 are compute dispatches; about 1,000 are mesh records
+  the title keeps scattered through a 100 MB argument buffer, which a
+  window of records at one step cannot serve).
+- `VICTORY_INDIRECT_GATHER=1` (off by default): a single indirect record
+  that misses its window gets a slot in a scratch buffer of its list, and
+  the list's prelude clamps all such records in one pass by a table of
+  their offsets (the clamp shader with a gather bit), where each draw had
+  a compute pass of the layer's in front of it. Proved by clamping every
+  gathered record again at its draw and comparing on the card
+  (`VICTORY_INDIRECT_WINDOW_CHECK=1`): 7.9 million records, none differed.
+  About 600 of the ~1,600 draws that missed a window are served; the
+  others come after a dispatch or a storing draw in their list. With
+  `VICTORY_CARD_REHASH_RUNS=1`: 104 -> 97 ms a frame (10.3 frames a
+  second at 3,800 draws).
+- What the card's time is now, added up: of ~87 ms busy in a 97 ms
+  frame, the layer's own lists are ~19 ms and its clamp passes 10-20 ms;
+  about 50 ms are the title's own ~30 compute passes and its geometry at
+  2560x1440 as translated. With every pass of the layer's gone, this
+  scene would still be near 20 frames a second on this card: the
+  translated shaders have to get cheaper too.
+- The frame rate is drawn into the top left corner of every frame shown
+  (`fpsbox.rs`; `VICTORY_FPS_COUNTER=0`: not): the window's caption has
+  it too, but a capture of the picture does not carry the caption.
+- `VICTORY_COPY_CHANGED=1` (off by default): a refresh of a copy in the
+  card's memory sends on only the 256-byte chunks that differ from the
+  copy's CPU side. The layer's sync lists on the card fall from 12 to 8
+  ms a frame, the submit thread pays 3.6 ms for the compare and is then
+  the limit: no net gain yet.
+- HONEST LIMIT OF ALL THE ABOVE: those numbers are the scene standing
+  still. While the camera moves the title streams assets, and about half
+  the time goes to frames of ~490 ms in which the card is idle for ~330
+  ms: some 850 remaps of title memory, 260 texture uploads and 450 disk
+  reads in one frame. That is the next thing to measure and cut.
+- The dips while moving, measured (a sampling profile of the opening
+  cutscene, and a 370 s play session): the mean is 4.5 frames a second,
+  with half the time in frames of ~490 ms in which the card is idle for
+  ~330 ms. In those frames the title's render thread waits for its own
+  jobs, not for the layer. One of those jobs is the title's page-mapping
+  copies (`CopyPageMappingsBatchX` -> `xmem::map_alias`): the title maps
+  every streamed texture page into its tiled heap, a range of one page
+  each (over 4,096 different pool pages in a minute, about 850 pages in
+  a frame that streams), and each is a view taken away and a view mapped
+  in the kernel: 32 ms of every cutscene frame, 246 ms of a streaming
+  frame, nearly all of it waiting on the process's address space.
+- Two attempts on that, both taken back out: leaving alone pages that
+  already show what is asked (counted: there are none, every remap is a
+  real change), and mapping pool pages in a row as one view (1.8 to 4.2
+  pages a view, remap time 140 -> 79 ms a frame, BUT faces came out black
+  or red and one run drew garbage in 3 launches of 3, against none in 6
+  launches without it). Reverted; why a longer view breaks texture
+  streaming is not known yet.
+- Measured and found to give nothing (switches left in, off):
+  `VICTORY_REFRESH_ONCE`, `VICTORY_ASYNC_PRESENT`, `VICTORY_VIEW_KNOWN`,
+  `VICTORY_SPREAD`, `VICTORY_QUEUE2=3`, `VICTORY_WINDOW_JUMP`. Each has an
+  `=alt` form (twenty seconds on, twenty off, each change said in the
+  log) so that one run measures both in the same scene.
+
 **Update, the same night: the first room now renders right on the test
 machine** (walls, textures, people, lamps), at 190 to 450 ms a frame (2 to 5
 frames a second): the picture work has caught up, the frame rate has not.
@@ -115,10 +206,119 @@ What did it, on top of the list below:
   0 here, but the card got busier, so no gain is claimed yet). The frame is
   still 250 to 380 ms: the card is the limit now, most of it the
   per-record clamp before each of some 6,700 indirect draws a frame.
-- Tried and NOT in this tree: pull request #220 (cheaper indirect draws)
-  with `VICTORY_INDIRECT_WINDOW=1` cut the card's time from about 100-150
-  to 35-80 ms a frame here, and lost the device twice (once with a page
-  fault on the card after 160 s). Do not turn windows on with it yet.
+- Pull request #220 (cheaper indirect draws) is IN this tree now, its
+  windows off by default (`VICTORY_INDIRECT_WINDOW=1`). History, so nobody
+  repeats it: with windows on it lost the device three times here. Its own
+  checker (`VICTORY_INDIRECT_WINDOW_CHECK=1`) then showed one list drawing
+  90 records of 2^24 vertices from a window, where the per-draw path lets
+  eight through; a record of 2^23 vertices an instance or more now runs
+  empty. Since that fix: eight runs with windows on, seven without a
+  device loss and one that lost the device 44 s into the world (cause not
+  found; see the driver watch below). One earlier loss after the fix had
+  the in-flight fetch (#648) on as well; do not combine the two. The
+  in-flight fetch itself measured slower here in two runs and stays off.
+- Frame rate, second night (an RTX 4070; the first room went from about
+  3.5-4 to 6-7 frames a second with ALL of the switches below; the
+  defaults are unchanged and give about 4.5-5):
+  - `VICTORY_ASYNC_SUBMIT=1`: submissions are prepared and sent by a
+    thread of the layer, not by the title's render thread, which a
+    profile showed inside the submit path for 257 of 292 ms a frame.
+  - `VICTORY_QUEUE2=1`: fetches of what shaders wrote go to a copy queue
+    (brought back, with the fix for a piece fetched beside a later
+    flight); the copy-back thread's wait fell from about 125 to 7 ms a
+    frame.
+  - `VICTORY_INDIRECT_WINDOW=1`: see above.
+  - `VICTORY_TEXTURE_NO_WAIT=1`: a texture refresh no longer waits while
+    the title remaps memory; the loading phase had 5 readings over a
+    second where it had 18.
+  - `VICTORY_MERGE_GAP=64 VICTORY_MERGE_RUNS=4096`: title bytes put in
+    under flights' shader writes are joined over small gaps (NOT exact:
+    read the comment at `merge_gap` before using it).
+  - On by default: fills of upload memory and read-only buffer copies no
+    longer wait for flights and are checked against what the flights then
+    wrote (`VICTORY_FILL_WAIT=1` waits as before; no mismatch in any run
+    so far); up to 512 idle host lists and texture staging buffers are
+    reused instead of made and freed every frame.
+  - `VICTORY_PROFILE=1` (diagnostics builds): a sampling profiler inside
+    the layer; it is how the above was found.
+- Frame rate, third session: measuring first (same RTX 4070, first room).
+  - A frame log (`VICTORY_FRAME_LOG`, on in diagnostics builds): every
+    frame's length, and for the usual frame and each long one what it was
+    made of (the render thread's time in the present call, the submit
+    thread's work, copies, copy-back, recording, texture work, faults,
+    disk). A card meter (`VICTORY_CARD_METER`) adds the card's time by
+    kind of list from a timestamp at each list's start and end.
+  - What they showed, windows off: a usual frame of 136 ms; the title's
+    render thread waits 77 ms of it in the present call for the submit
+    thread, which works 118 ms (copies of title memory 41, copy-back 40);
+    the card is 85-98 % busy, of about 130 ms a frame 16 ms in our lists
+    that bring card copies up to date, 10 ms in our compare lists and 102
+    ms in the title's own lists with the per-record clamp. Frame time is
+    linear in draws (about 32 microseconds a draw all-in): the title draws
+    about twice as much on some frames, which are the long ones.
+  - The regular dips of earlier test runs were the test harness: a saved
+    frame (`VICTORY_CAPTURE_WORLD`, every 8th world frame) is read back
+    and written as a PNG inside the present, 235 ms each.
+    `VICTORY_CAPTURE_WORLD_EVERY=64` for runs that measure speed.
+  - `VICTORY_INDIRECT_WINDOW=1` measured again with those instruments. A
+    CORRECTION: the first figures given here (6.0 against 8.9 frames a
+    second) compared two runs that stood in different scenes during the
+    measured window (about 4,300 against 1,550 draws a frame) and are
+    withdrawn. Compared at equal draws, by a line fitted to each run's
+    frame times against its draws per frame: windows off 145 ms at 4,500
+    draws and 271 ms at 10,000; windows on with `VICTORY_COPY_PLAIN=1`
+    124 ms and 211 ms. On screen: 7-8 frames a second in the first rooms,
+    10-12 in their lighter views.
+  - A driver watch (on by default; `VICTORY_DRIVER_WATCH=0` off): the
+    layer subscribes to the system's event log and logs every entry of a
+    display driver as it is recorded; the first one turns draw windows
+    off for the rest of the run. Every device loss here had such entries
+    2.7 to 55 seconds before the device was removed, and no run without
+    them lost its device.
+  - A copy between two title textures that share one host texture is no
+    longer recorded (the host does not allow a texture copied onto
+    itself): 402 of them in a five-minute run.
+  - The list of shader-visible heaps is a reader-writer lock (recording
+    threads waited 48 ms a frame, summed, behind the heap sync); the heap
+    sync looks at a changed page's records under one lock, fingerprint
+    first; guarded view memory is left out of a submission's write-watch
+    askings ahead (after triippywhale).
+  - `VICTORY_COPY_PLAIN=1`: copies of title memory made in place by this
+    process, with a handler that falls back to the kernel's copy on a
+    missing page. Its first form also took the layer's one-byte "is this
+    page there" reads, 1,000 to 1,300 faults a frame, and won nothing;
+    reads under 256 bytes now stay with the kernel and a source that
+    faulted is left alone for two seconds (4 to 9 faults a frame). The
+    submit thread's kernel time fell from 44 to 20 ms a frame; the
+    picture is the same.
+  - The layer's submit and copy-back threads ask for the fast cores of a
+    hybrid processor (`VICTORY_FAST_CORES=0`: not): the submit thread was
+    found on a slow core in 6 % of its looks, now in none of 21,059.
+    `VICTORY_DISK_CORES=slow` (off, not measured) asks the slow cores for
+    the DirectStorage workers, which are as many as the logical
+    processors and free to run anywhere.
+  - Behind switches, built and unit-tested, not yet shown to pay:
+    `VICTORY_REFRESH_ONCE=1`, `VICTORY_VIEW_KNOWN=1`,
+    `VICTORY_BACK_OWN_VIEW=1` (picture to be checked),
+    `VICTORY_ASYNC_PRESENT=1` (the present goes behind the queue's line;
+    no gain while the card is the limit).
+  - Tried and refused: `VICTORY_BVH_HOLD=1` holds back the 64 programs
+    that walk ray-tracing structures nothing has built; the picture loses
+    its indirect light with it, so it stays off.
+  - The process opts out of the system's efficiency mode
+    (`VICTORY_EFFICIENCY_MODE=1` leaves it); on a hybrid processor the
+    frame log found the title's render and recording threads on fast
+    cores in every look of a run, and the layer's submit thread on a slow
+    core in 6 % of its looks.
+  Still open: the per-record clamp is most of the card's time, and the
+  copies between the PC's memory and the card's are most of the submit
+  thread's; the cause of the one device loss with windows is not known.
+  A first play session past the first rooms reached the open world and
+  lost the device there with no driver entry (reason "device removed"):
+  the card had no room for new textures from the opening cutscene on
+  (9.2 of a 10.3 GB budget on a 12 GB card; 2,073 passes made no texture
+  for lack of room; 44,613 textures let go and made again in 13 minutes).
+  Cause of that removal not known either.
 - Known and counted, not fixed yet: an indirect compute pass asks for
   about 77,500 thread groups in x where one dispatch runs 65,535 (the
   rest is cut off).
