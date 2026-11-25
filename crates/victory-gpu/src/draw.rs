@@ -446,6 +446,49 @@ pub(crate) fn dispatched() -> u64 {
     DISPATCHED.load(Ordering::Relaxed)
 }
 
+thread_local! {
+    /// Set while this thread records a `DispatchX` whose flags count
+    /// threads ([`counted_in_threads`]).
+    static IN_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says whether the dispatches this thread records next give thread counts
+/// (`DispatchX` with the console's `USE_THREAD_DIMENSIONS`), for the note
+/// of [`State::dispatch`].
+pub(crate) fn counted_in_threads(on: bool) {
+    IN_THREADS.with(|c| c.set(on));
+}
+
+/// A dispatch counted in threads that runs on the host, where its counts
+/// are taken for groups: every thread group past `count / group size` runs
+/// too. The first sixteen programs are named, then the count at each power
+/// of two.
+///
+/// Known this way: four stages of the ray-tracing structure builder (header
+/// copies, the rehydration of 32-bit and 16-bit boxes, triangle reloads),
+/// which run only with `VICTORY_BVH_BUILDER=1`; their box stages then write
+/// empty nodes far past their levels (found by PiloteCode in
+/// RENOxDECEPTION/victory-fork, docs/fork-ray-tracing.md). Nothing here cuts
+/// the counts down yet: this says whether any other program is run so.
+fn note_thread_counts(name: &str, counts: [u32; 3]) {
+    static NAMED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let run = RUN.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let new = named.len() < 16 && !named.iter().any(|n| n == name);
+    if new {
+        named.push(name.to_owned());
+    }
+    if new || run.is_power_of_two() {
+        tracing::warn!(
+            program = name,
+            threads = format_args!("{}x{}x{}", counts[0], counts[1], counts[2]),
+            run,
+            "a dispatch counted in threads runs as that many groups"
+        );
+    }
+}
+
 /// The host address of a root view: its buffer's host copy, or for a
 /// constant buffer not 256-byte aligned there (the console needs 16) a
 /// copy in upload memory.
@@ -2103,6 +2146,9 @@ impl State {
                 crate::pipeline::builder_off("one of its dispatches could not be bound");
             }
             return;
+        }
+        if IN_THREADS.with(|c| c.get()) {
+            note_thread_counts(&p.name, [x, y, z]);
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));

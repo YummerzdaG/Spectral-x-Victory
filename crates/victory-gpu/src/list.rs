@@ -1323,14 +1323,42 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
     0
 }
 
-/// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
-/// host has no use for (the ray-tracing builder dispatches this way).
-extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+/// `DispatchX(x, y, z, flags)`: a dispatch with the console's dispatch
+/// initiator bits as flags (the ray-tracing builder dispatches this way).
+///
+/// shortcut: with `USE_THREAD_DIMENSIONS` (0x20) x, y and z count threads,
+/// the last group cut short; here they run as group counts all the same.
+/// The first call with each of the first eight flag values is logged, and
+/// [`crate::draw`] names the programs that run so.
+extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
+    const USE_THREAD_DIMENSIONS: u32 = 0x20;
     #[cfg(windows)]
-    state::dispatch(this, x, y, z);
+    {
+        static SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 8 && !seen.contains(&flags) {
+                seen.push(flags);
+                tracing::info!(
+                    flags = format_args!("{flags:#x}"),
+                    counts = format_args!("{x}x{y}x{z}"),
+                    in_threads = flags & USE_THREAD_DIMENSIONS != 0,
+                    "DispatchX: the first dispatch with these flags"
+                );
+            }
+        }
+        let threads = flags & USE_THREAD_DIMENSIONS != 0;
+        if threads {
+            crate::draw::counted_in_threads(true);
+        }
+        state::dispatch(this, x, y, z);
+        if threads {
+            crate::draw::counted_in_threads(false);
+        }
+    }
     #[cfg(not(windows))]
     {
-        let _ = (this, x, y, z);
+        let _ = (this, x, y, z, flags, USE_THREAD_DIMENSIONS);
         count_dispatch();
     }
 }
