@@ -2187,8 +2187,8 @@ impl<'a> Tracer<'a> {
         let only = |block: &crate::ir::Block, names: &[&str]| {
             block.insts.iter().all(|i| names.iter().any(|n| i.name().starts_with(n)))
         };
-        if !only(header, &["v_readfirstlane_b32", "v_cmp_eq_", "v_cmpx_eq_", "s_load_dword", "s_mov_b64"])
-            || !only(latch, &["s_mov_b64", "s_andn2_wrexec_b64", "s_cbranch_execnz"])
+        if !only(header, &["v_readfirstlane_b32", "v_cmp_eq_", "v_cmpx_eq_", "s_load_dword", "s_mov_b", "s_waitcnt", "s_nop"])
+            || !only(latch, &["s_mov_b", "s_andn2_wrexec_b", "s_cbranch_execnz", "s_waitcnt", "s_nop"])
         {
             return Err(SPLIT);
         }
@@ -3402,6 +3402,91 @@ pub(crate) mod tests {
         0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
         0xBF81_0000, // s_endpgm
     ];
+
+    /// [`WATERFALL_INDEXED_WAVE32`] with a sampler of each lane's own too, as the console
+    /// compiler nests the two loops (the title's ped and skin pixel programs): the outer loop
+    /// reads the first active lane's sampler offset (v8 = (lane & 2) * 8: entry 0 or 1 of the
+    /// table at s1), narrows EXEC to the lanes with the same one and loads that sampler; the
+    /// inner loop is the image's waterfall over those lanes; the block after it restores the
+    /// outer loop's lanes and drops the ones just served. Hand-encoded from the forms above.
+    pub(crate) const WATERFALL_NESTED_WAVE32: &[u32] = &[
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+        0x7E06_0302, // v_mov_b32 v3, v2
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+        0x3610_0082, // v_and_b32 v8, 2, v0
+        0x3410_1083, // v_lshlrev_b32 v8, 3, v8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE97_037E, // s_mov_b32 s23, exec_lo
+        0xBE98_037E, // s_mov_b32 s24, exec_lo
+        0x7E32_0508, // 0x40: v_readfirstlane_b32 s25, v8
+        0x7DA4_1019, // v_cmpx_eq_u32 exec_lo, s25, v8
+        0xF408_0203,
+        0x3200_0000, // s_load_dwordx4 s[8:11], s[6:7], s25
+        0xBE9A_037E, // s_mov_b32 s26, exec_lo
+        0xBE95_037E, // s_mov_b32 s21, exec_lo
+        0x7E28_0507, // 0x58: v_readfirstlane_b32 s20, v7
+        0x7DA4_0E14, // v_cmpx_eq_u32 exec_lo, s20, v7
+        0xF40C_0302,
+        0x2800_0000, // s_load_dwordx8 s[12:19], s[4:5], s20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+        0xBF89_FFF6, // s_cbranch_execnz -> 0x58
+        0xBEFE_031A, // s_mov_b32 exec_lo, s26
+        0xBE98_4718, // s_andn2_wrexec_b32 s24, s24
+        0xBF89_FFED, // s_cbranch_execnz -> 0x40
+        0xBEFE_0317, // s_mov_b32 exec_lo, s23
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    #[test]
+    fn a_waterfall_inside_another_is_proven_only_when_asked() {
+        // As the title has it: the inner loop's reads are not all its own, nothing is proven
+        // and the loops are lowered as they stand.
+        TEST_WATERFALL_NESTED.set(Some(false));
+        let r = waterfall(WATERFALL_NESTED_WAVE32, false).unwrap();
+        assert_eq!(r.waterfall, Waterfall::default());
+        // Asked: one compare and one first-lane read per loop, both loads per lane, and the
+        // inner block marked as one no lane goes round again.
+        TEST_WATERFALL_NESTED.set(Some(true));
+        let r = waterfall(WATERFALL_NESTED_WAVE32, false).unwrap();
+        TEST_WATERFALL_NESTED.set(None);
+        assert_eq!(r.waterfall.compares.len(), 2, "{:?}", r.waterfall);
+        assert_eq!(r.waterfall.reads.len(), 2);
+        assert_eq!(r.waterfall.loads.len(), 2);
+        assert_eq!(r.waterfall.single.len(), 1);
+        let (inner, outer) = (r.waterfall.single[0], r.waterfall.loads.iter().map(|l| l.0).min().unwrap());
+        assert!(outer < inner, "{:?}", r.waterfall);
+        assert!(r.waterfall.compares.contains(&(outer, 1)) && r.waterfall.compares.contains(&(inner, 1)));
+    }
+
+    #[test]
+    fn a_nested_waterfall_with_work_between_its_loops_is_not_proven() {
+        // `v_mov_b32 v3, v2` in place of the wait in the outer loop's header: work that
+        // would run once for every pass a lane waits through.
+        let mut words = WATERFALL_NESTED_WAVE32.to_vec();
+        let at = words.iter().position(|w| *w == 0xBE9A_037E).unwrap();
+        words.insert(at, 0x7E06_0302);
+        // (the outer way back is one word longer)
+        let back = words.iter().position(|w| *w == 0xBF89_FFED).unwrap();
+        words[back] = 0xBF89_FFEC;
+        TEST_WATERFALL_NESTED.set(Some(true));
+        let r = waterfall(&words, false).unwrap();
+        TEST_WATERFALL_NESTED.set(None);
+        assert_eq!(r.waterfall, Waterfall::default());
+    }
 
     #[test]
     fn the_console_waterfall_over_a_first_lane_offset_is_one() {

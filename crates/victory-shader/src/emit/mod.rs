@@ -170,6 +170,13 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// `VICTORY_WAVE_IDIOM_FIRST=1`: see [`emit`]. Part of the translation: the shader cache
+/// keys on it (`victory-gpu`'s does).
+pub fn wave_idiom_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_IDIOM_FIRST").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -311,6 +318,39 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // `VICTORY_WAVE_IDIOM_FIRST=1`: a console wave64 compute program on a host of 32-lane
+    // waves that translates as two host waves which exchange (group barriers and shared
+    // memory at every wave operation), where its wave operations are only the allocation
+    // idiom ([`lower::wave_local`]): each host wave as a wave of its own instead, which
+    // needs no exchange. Off by default: it changes programs that translate today.
+    if wave_idiom_first()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(&original, Ok((_, wave)) if *wave != Some(64))
+        && match lower::wave_local_alike(p, st, res, native) {
+            Ok(()) => true,
+            Err((offset, what)) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE64-IDIOM-FIRST: not the allocation idiom at {offset:#x}: {what}");
+                }
+                false
+            }
+        }
+    {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &local {
+                Ok((_, wave)) => eprintln!("WAVE64-IDIOM-FIRST: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-IDIOM-FIRST: {e}"),
+            }
+        }
+        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            return local.map(|(shader, _)| shader);
+        }
+        // (what the refused attempt left behind)
+        lower::take_needs();
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -367,6 +407,41 @@ pub fn emit(
             ("without early-outs", form(ir::without_early_outs(p))),
             ("without skips", form(ir::without_skips(p, false))),
         ];
+        // `VICTORY_WAVE_IDIOM_FIRST=1`: where the wave operations are the allocation idiom,
+        // each host wave on its own before the forms below, which exchange between the two
+        // host waves through group barriers.
+        if wave_idiom_first() && local_on && !exact_only {
+            // (strictly the idiom: first-lane reads only of what every lane holds alike)
+            let idiom = |p: &ir::Program, st: &structure::Structured, res: &resource::Resources| {
+                match lower::wave_local_alike(p, st, res, native) {
+                    Ok(()) => true,
+                    Err((offset, what)) => {
+                        if why {
+                            eprintln!("WAVE64-RETRY local waves first: not strictly the allocation idiom at {offset:#x}: {what}");
+                        }
+                        false
+                    }
+                }
+            };
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f
+                    && idiom(p, st, res)
+                {
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (idiom) first, {name}"), &local);
+                    if done(&local) {
+                        return local.map(|(shader, _)| shader);
+                    }
+                }
+            }
+            if idiom(p, st, res) {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report("local waves (idiom) first", &local);
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
+                }
+            }
+        }
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);

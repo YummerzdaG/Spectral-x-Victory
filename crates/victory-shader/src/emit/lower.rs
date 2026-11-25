@@ -453,6 +453,23 @@ fn need(block: usize) {
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
 fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
+    lane_uniform_with(p, st, all, &|_, _| false, false)
+}
+
+/// [`lane_uniform`], where a buffer load at an address made of such values also counts if
+/// `fixed` says (by block and instruction) that it reads a view no shader writes: every lane
+/// then reads the same bytes, and the two host waves of a console wave do too, whenever each
+/// gets there. With `spans`, a vector operand is the dwords it names and no more: not the
+/// old value of a result register above it, which the instruction is also listed as reading
+/// (the lanes outside EXEC keep it) and which says nothing about what the lanes that run the
+/// instruction get.
+fn lane_uniform_with(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    fixed: &dyn Fn(usize, usize) -> bool,
+    spans: bool,
+) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let mut same: HashSet<Value> = HashSet::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
@@ -475,16 +492,30 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                 {
                     v.src.clone()
                 }
+                Fields::Buffer { addr, soffset, offen, idxen, lds: false, .. }
+                    if name.starts_with("buffer_load_") && fixed(b, i) =>
+                {
+                    let mut ops = vec![*soffset];
+                    if *offen || *idxen {
+                        ops.push(*addr);
+                    }
+                    ops
+                }
                 _ => continue,
             };
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
+                Operand::Vector { reg, dwords } => {
                     // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+                    let end = if spans { u16::from(reg) + u16::from(dwords.max(1)) } else { u16::MAX };
+                    let read: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|r| matches!(r.0, Reg::V(x) if x >= reg && u16::from(x) < end))
+                        .map(|r| r.1)
+                        .collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
@@ -531,12 +562,66 @@ enum Wave {
 // host wave's first lane), and a guarded write of a plain value over a wave-dependent one is
 // the only mix of old and new lanes that is looked at.
 pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'static str)> {
+    wave_local_with(p, st, None)
+}
+
+/// [`wave_local`] without its shortcut for `v_readfirstlane`: a first-lane read of a value
+/// the idiom did not make must read one every lane holds alike ([`lane_uniform_with`], with
+/// loads from the views the program's layout lists as read-only), so that the first lane of
+/// each host wave reads what the console wave's first lane reads. For programs that
+/// translate either way (`VICTORY_WAVE_IDIOM_FIRST`), where "close enough" is not enough.
+pub(super) fn wave_local_alike(
+    p: &Program,
+    st: &Structured,
+    res: &Resources,
+    native: &NativeProgram,
+) -> Result<(), (usize, &'static str)> {
+    let all = all_lane_blocks(st).ok_or((0, "an indirect exit"))?;
+    let alike = lane_uniform_with(p, st, &all, &|b, i| read_only(native, res, (b, i)), true);
+    wave_local_with(p, st, Some(&alike))
+}
+
+/// Whether the buffer access at `site` reads a view the program's layout lists as a
+/// read-only one (an SRV or a constant buffer of a descriptor table).
+fn read_only(native: &NativeProgram, res: &Resources, site: Site) -> bool {
+    fn used<'n>(native: &'n NativeProgram, res: &Resources, src: &Source) -> Option<&'n UsedResource> {
+        let (Source::Loaded { load, first } | Source::Fetched { load, first }) = src else {
+            return None;
+        };
+        let a = res.scalar.iter().find(|s| s.0 == *load)?.1;
+        if a.dynamic.is_some() {
+            return None;
+        }
+        let rp = native.layout.get(a.param)?;
+        if rp.root != RootType::Table {
+            return None;
+        }
+        let dword = (a.offset / 4) + u32::from(*first);
+        native
+            .used
+            .iter()
+            .filter(|u| u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords <= dword)
+            .max_by_key(|u| u.table_offset_dwords)
+    }
+    res.descriptors
+        .iter()
+        .find(|d| d.site == site && d.role == Role::Resource)
+        .and_then(|d| used(native, res, &d.source))
+        .is_some_and(|u| matches!(u.kind, ResourceType::Srv | ResourceType::Cbv))
+}
+
+fn wave_local_with(
+    p: &Program,
+    st: &Structured,
+    alike: Option<&HashSet<Value>>,
+) -> Result<(), (usize, &'static str)> {
     use super::wave::{Op, Shape};
     const FIRST: Why = "a wave's first-lane number used as data";
     const TOTAL: Why = "a count or sum over the wave used as data";
     const PREFIX: Why = "a count or sum over the lanes below used without a reserved base";
     const MIXED: Why = "a value that depends on the wave on some paths only";
     const EFFECT: Why = "a write by the wave's first lane other than its reservation";
+    const UNLIKE: Why = "a first-lane read of a value the lanes may not hold alike";
     fn of(kind: &HashMap<Value, Wave>, v: Option<Value>) -> Wave {
         v.and_then(|v| kind.get(&v).copied()).unwrap_or(Wave::Plain)
     }
@@ -587,6 +672,15 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
+        // Strict ([`wave_local_alike`]): the first lane of a host wave stands for the console
+        // wave's only where every lane holds the same.
+        if let Some(alike) = alike
+            && name == "v_readfirstlane_b32"
+            && kinds == [Wave::Plain]
+            && !ops.first().and_then(&val).is_some_and(|v| alike.contains(&v))
+        {
+            return Err(UNLIKE);
+        }
         // Everything else it reads (addresses, descriptors, SCC, the high dwords of wide
         // operands) must not depend on the wave. Not EXEC, and not the old value of a VGPR it
         // writes, which only the lanes outside EXEC keep.
