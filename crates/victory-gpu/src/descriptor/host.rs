@@ -1800,9 +1800,11 @@ impl HostHeap {
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
             // The title address of the buffer view, after the strides
             // (`victory_shader::emit::SLOT_ADDRESSES`): low dword, then high.
+            // (A ray-tracing view: its structure's address, as `host_word`
+            // gives for one read from a table.)
             let address = view
-                .and_then(buffer_range)
-                .map_or(0, |range| range.0);
+                .and_then(|v| buffer_range(v).map(|range| range.0).or_else(|| acceleration_structure(v)))
+                .unwrap_or(0);
             // SAFETY: as above, two dwords inside the mapping.
             unsafe {
                 let at = (*data as *mut u32).add((victory_shader::emit::SLOT_ADDRESSES + 2 * index) as usize);
