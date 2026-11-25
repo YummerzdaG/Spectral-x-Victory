@@ -162,6 +162,13 @@ impl Memory {
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
                 let (first, len) = shadow.span();
+                if (n + 1).is_power_of_two() {
+                    tracing::info!(
+                        copies = n + 1,
+                        newest = format_args!("{first:#x}+{len:#x}"),
+                        "title memory by address: copies numbered"
+                    );
+                }
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     // SAFETY: inside the directory's mapping.

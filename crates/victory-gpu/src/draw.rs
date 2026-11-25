@@ -808,6 +808,27 @@ impl State {
         if address == 0 {
             once!(slot, dword, view = ?view, "a shader takes the address of a buffer view that is not there: it reads 0");
         }
+        // The first few distinct answers, for the log: which table place
+        // gave which address, and whether it named a structure.
+        {
+            static SEEN: std::sync::Mutex<Vec<(u8, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 24 && !seen.contains(&(slot, dword, address)) {
+                seen.push((slot, dword, address));
+                let structure = view
+                    .as_ref()
+                    .and_then(crate::descriptor::host::acceleration_structure)
+                    .is_some();
+                tracing::info!(
+                    slot,
+                    dword,
+                    address = format_args!("{address:#x}"),
+                    structure,
+                    compute,
+                    "a shader takes a view's address"
+                );
+            }
+        }
         if kind == USER_VIEW_ADDRESS {
             address as u32
         } else {
