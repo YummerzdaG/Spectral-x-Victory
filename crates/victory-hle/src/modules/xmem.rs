@@ -930,12 +930,23 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
-    let stats = WorkingSet {
+    let mut stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
         title_used: counters.PagefileUsage,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
+    // Diagnostics of the Series S start (fps-next 11-25), off unless set:
+    // `VICTORY_WS_USED_MB` reports that many MB as used instead of the
+    // process's commit, `VICTORY_WS_GPU_OPTIMAL_MB` that GPU-optimal limit
+    // (Series S gives 0 now).
+    let mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|v| v << 20);
+    if let Some(used) = mb("VICTORY_WS_USED_MB") {
+        stats.title_used = used;
+    }
+    if let Some(limit) = mb("VICTORY_WS_GPU_OPTIMAL_MB") {
+        stats.gpu_optimal_limit = limit;
+    }
     // What the title is told, logged at the first asking and at every
     // 1,024th: "used" is all the process has committed, the layer's own
     // memory and the card's included (27 GB in run 60's gameplay against a
@@ -946,12 +957,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    if asked < 8 || asked.is_multiple_of(1024) {
         tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
+            gpu_optimal_limit_mb = stats.gpu_optimal_limit >> 20,
             "the title asks how much memory it uses"
         );
     }

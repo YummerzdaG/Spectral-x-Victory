@@ -2566,6 +2566,11 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        let [wrote, kept, left] = crate::shadow::echo_stats().map(|n| n as f64 / frames);
+        tracing::info!(
+            "the relay's write-back per frame: {wrote:.0} pages of 64 KiB written into title memory, {kept:.0} of them kept \
+             current in their copy (VICTORY_ECHO_SKIP=1), {left:.0} to be read in again by the next refresh (the echo)"
+        );
     }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
