@@ -127,6 +127,31 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// `watch::writes` kernel askings that failed (the range is not
+    /// write-watched: view memory or not watchable).
+    WatchFailed,
+    /// `watch::writes` askings not made because the range's first block is
+    /// already known to be guarded view memory (no kernel call).
+    WatchKnownView,
+    /// Recording threads that found the view heap's lock held by another
+    /// thread when they came to bring a slot up to date
+    /// (`descriptor::host::HostHeap::mirror`), and the nanoseconds they
+    /// stood waiting for it.
+    HeapLockWaits,
+    HeapLockNs,
+    /// Host copies of title textures made (`resource::hosted`: an
+    /// allocation on the card and a wait for its memory), and the
+    /// nanoseconds that took, on whatever thread asked first.
+    HostCopies,
+    HostCopyNs,
+    /// Of them, the ones made while the asking thread held no lock of the
+    /// view heap (`VICTORY_TEXTURE_MAKE_APART=1`), and the ones made by
+    /// threads of ours ahead of the pass of textures picked by index
+    /// (`VICTORY_TEXTURE_MAKE_AHEAD`), with the nanoseconds those took
+    /// (part of `HostCopyNs`, and no time of a thread that records).
+    HostCopiesApart,
+    HostCopiesAhead,
+    HostCopyAheadNs,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -978,6 +1003,9 @@ pub(crate) fn recorded(started: std::time::Instant) {
     let ns = started.elapsed().as_nanos() as u64;
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
+    crate::framelog::add(crate::framelog::T::RecordCalls, 1);
+    crate::framelog::add(crate::framelog::T::RecordNs, ns);
+    crate::framelog::here(crate::framelog::H::RecordNs, ns);
     if !RECORDED_SINCE.load(Relaxed) && !RECORDED_SINCE.swap(true, Relaxed) {
         let began = now_us().saturating_sub(ns / 1000);
         add(C::UntilRecordUs, began.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -991,6 +1019,12 @@ pub(crate) fn recorded(started: std::time::Instant) {
         return;
     }
     UNSENT.with(|u| u.set((0, 0)));
+    if crate::framelog::on() {
+        crate::framelog::add(crate::framelog::T::RecordLooks, 1);
+        if crate::framelog::on_slow_core() {
+            crate::framelog::add(crate::framelog::T::RecordSlow, 1);
+        }
+    }
     let id = thread_id();
     let mut all = RECORDERS.lock().unwrap_or_else(|e| e.into_inner());
     match all.iter_mut().find(|r| r.0 == id) {
@@ -1117,7 +1151,9 @@ pub(crate) fn log(frames: f64) {
          {:.1} submissions, snapshots {:.1} ms, {:.1} MB compared back; sparse reads {:.1} ms; \
          guards {:.1} ms; {:.1} MB copied whole (memory not watched); {:.1} frame waits \
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
-         {:.0} steps {:.1} MB left out",
+         {:.0} steps {:.1} MB left out; the view heap's lock: {:.1} waits {:.1} ms (all \
+         recording threads); host copies of textures made: {:.1} in {:.1} ms ({:.1} of them \
+         with the heap's lock let go, {:.1} by threads of ours in {:.1} ms)",
         c[C::RecordCalls as usize],
         c[C::RecordNs as usize] / 1e6,
         ms(c[C::PipelineWaitUs as usize]),
@@ -1136,6 +1172,13 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::PaceUs as usize]),
         c[C::GpuWritesLeftOut as usize],
         mb(c[C::GpuWritesLeftOutBytes as usize]),
+        c[C::HeapLockWaits as usize],
+        c[C::HeapLockNs as usize] / 1e6,
+        c[C::HostCopies as usize],
+        c[C::HostCopyNs as usize] / 1e6,
+        c[C::HostCopiesApart as usize],
+        c[C::HostCopiesAhead as usize],
+        c[C::HostCopyAheadNs as usize] / 1e6,
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));
@@ -1274,6 +1317,15 @@ pub(crate) fn log(frames: f64) {
             longest as f64 / 1e3
         );
     }
+    tracing::info!(
+        "  write-watch askings per frame that failed in the kernel: {:.0}; not made because the range \
+         is known guarded view memory: {:.0} (VICTORY_VIEW_ASK=1 asks the kernel anyway); such ranges left \
+         out of the submissions' askings ahead: {:.0}",
+        c[C::WatchFailed as usize],
+        c[C::WatchKnownView as usize],
+        crate::watch::AHEAD_VIEWS.swap(0, Relaxed) as f64 / frames,
+    );
+    crate::draw::window_line(frames);
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
          for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
