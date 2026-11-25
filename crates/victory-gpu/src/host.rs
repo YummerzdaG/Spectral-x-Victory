@@ -1616,8 +1616,9 @@ enum Step {
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
-    /// Work that writes host memory only.
-    Host(Box<dyn Fn() + Send>),
+    /// Work that writes host memory only, and the title memory it reads in
+    /// place (address, bytes), if any.
+    Host(Option<(usize, usize)>, Box<dyn Fn() + Send>),
     /// Shaders write a range (address, bytes) of a buffer's host copy.
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
@@ -1632,6 +1633,8 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// The staging buffers the list's commands copy into their textures.
+    staged: Vec<std::sync::Arc<crate::texture::Staging>>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -2104,6 +2107,57 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
+/// Whether a step of ours that reads title memory in place waits for the
+/// flights whose shaders may write it (on; `VICTORY_LATE_HOST_READS=0`: it
+/// reads at once, as before).
+fn late_host_reads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_HOST_READS").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame line: submissions held back for a step of ours
+/// that reads title memory in place ([`blocked_by`]); waits for the card
+/// before a staging buffer was detiled again, and their microseconds
+/// ([`staging_free`]).
+static SETTLE_MORE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether the card may still read a staging buffer marked with `until`
+/// (the host fence's value behind the last submission sent ahead that
+/// copies it; 0: none) when the fence has reached `completed`.
+fn staging_read(until: u64, completed: u64) -> bool {
+    until > completed
+}
+
+/// Before a texture's staging buffer is written again: waits until the
+/// card has run the submission behind which `value` was signalled on the
+/// host's fence (0: none), the last one sent ahead ([`late`]) whose lists
+/// copy the buffer into the texture. The card reads the buffer when it
+/// runs that copy; detiling new texels into it before then gave the
+/// texture a mix of the old and the new ones, and the list that set it
+/// right came a frame later or, for a texture no list uploads again,
+/// never. No lock of ours is needed by the card to get there.
+/// `VICTORY_LATE_STAGING_WAIT=0`: no wait, as before.
+pub(crate) fn staging_free(value: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if value == 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LATE_STAGING_WAIT").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let Some(host) = host() else { return };
+    // SAFETY: plain fence calls; a null event blocks until the value (a
+    // removed device completes every value).
+    unsafe {
+        if !staging_read(value, host.fence.GetCompletedValue()) {
+            return;
+        }
+        let waiting = std::time::Instant::now();
+        if let Err(e) = host.fence.SetEventOnCompletion(value, HANDLE::default()) {
+            tracing::warn!(error = %e, "no wait for the card before a staging buffer is written again");
+        }
+        SETTLE_MORE[1].fetch_add(1, Ordering::Relaxed);
+        SETTLE_MORE[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
     if written.is_empty() {
         return None;
@@ -2137,7 +2191,20 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) => {}
+                // A step of ours that reads title memory in place (a
+                // rectangle list's vertices): what a flight's shaders wrote
+                // there is not in title memory until the flight has landed.
+                // It was passed over, so nothing waited for those flights
+                // (`VICTORY_LATE_HOST_READS=0`: as before).
+                &Step::Host(Some((at, len)), _) => {
+                    if late_host_reads() && touches(written, at, at + len) {
+                        if count {
+                            SETTLE_MORE[0].fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Some(WHY_READ);
+                    }
+                }
+                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(None, _) => {}
             }
         }
     }
@@ -2553,6 +2620,19 @@ fn late_line(frames: f64) {
             w[WHY_FENCE],
         );
     }
+    {
+        let m: Vec<f64> = SETTLE_MORE.iter().map(|m| m.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if m[0] > 0.0 || m[1] > 0.0 {
+            tracing::info!(
+                "sent ahead, per frame: {:.2} submissions held back for a step of ours reading title memory in place \
+                 (VICTORY_LATE_HOST_READS=0: not held), {:.2} waits of {:.2} ms in all for the card before a staging \
+                 buffer it still reads was detiled again (VICTORY_LATE_STAGING_WAIT=0: no wait)",
+                m[0],
+                m[1],
+                m[2] / 1e3
+            );
+        }
+    }
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -2579,7 +2659,37 @@ fn late_line(frames: f64) {
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{WHY_READ, blocked_by, continues, join_ranges, staging_read, touches};
+
+    /// A step of ours that reads title memory in place holds its
+    /// submission back while a flight's shaders may write that memory; a
+    /// step that reads none, or reads elsewhere, does not.
+    #[test]
+    fn host_steps_reading_title_memory_wait_for_flights_writing_it() {
+        let Some(host) = super::host() else { return };
+        let written = [(0x1000usize, 0x2000usize), (0x8000, 0x9000)];
+        let reads = host.new_list().unwrap();
+        reads.defer_host_reading(0x1f00, 0x200, || {});
+        assert_eq!(blocked_by(&written, &[&reads], false), Some(WHY_READ));
+        let beside = host.new_list().unwrap();
+        beside.defer_host_reading(0x2000, 0x1000, || {});
+        beside.defer_host(|| {});
+        assert_eq!(blocked_by(&written, &[&beside], false), None);
+        // Any list of the submission holds it back.
+        assert_eq!(blocked_by(&written, &[&beside, &reads], false), Some(WHY_READ));
+        // Nothing in the air: nothing to wait for.
+        assert_eq!(blocked_by(&[], &[&reads], false), None);
+    }
+
+    /// The card may read a staging buffer until the fence has reached the
+    /// value behind the last submission that copies it.
+    #[test]
+    fn a_staging_buffer_is_read_until_its_flight_has_run() {
+        assert!(!staging_read(0, 0));
+        assert!(staging_read(7, 6));
+        assert!(!staging_read(7, 7));
+        assert!(!staging_read(7, u64::MAX));
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -4062,6 +4172,13 @@ impl Host {
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
+            // The staging buffers these lists upload from are read by the
+            // card when it gets there, not now: marked before the lists go.
+            for list in runs {
+                for staging in &list.deferred().staged {
+                    staging.flies(*submitted);
+                }
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 self.queue.ExecuteCommandLists(&lists);
@@ -5078,7 +5195,7 @@ impl HostList {
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
             // asked for, the groups asked in all): taken, then zeroed.
-            deferred.copies.push(Step::Host(Box::new(move || unsafe {
+            deferred.copies.push(Step::Host(None, Box::new(move || unsafe {
                 let words = at as *mut u32;
                 let (largest, all) = (words.add(1).read_volatile(), words.add(2).read_volatile());
                 MESH_GROUPS[0].fetch_max(u64::from(largest), Ordering::Relaxed);
@@ -5139,9 +5256,24 @@ impl HostList {
         self.deferred().refreshed.clear();
     }
 
-    /// As [`HostList::defer`], for work that writes only host memory.
+    /// As [`HostList::defer`], for work that writes only host memory and
+    /// reads no title memory.
     pub(crate) fn defer_host(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Host(Box::new(work)));
+        self.deferred().copies.push(Step::Host(None, Box::new(work)));
+    }
+
+    /// As [`HostList::defer_host`], for work that reads `[at, at + len)` of
+    /// title memory in place: a submission sent ahead whose shaders may
+    /// write there is landed first ([`late`]).
+    pub(crate) fn defer_host_reading(&self, at: usize, len: usize, work: impl Fn() + Send + 'static) {
+        self.deferred().copies.push(Step::Host(Some((at, len)), Box::new(work)));
+    }
+
+    /// The list copies `staging`'s buffer into its texture: while a
+    /// submission of it sent ahead has not run on the card, the buffer is
+    /// not detiled again ([`staging_free`]).
+    pub(crate) fn note_upload(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().staged.push(staging);
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -5189,7 +5321,7 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
-                Step::Run(work) | Step::Host(work) => {
+                Step::Run(work) | Step::Host(_, work) => {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
                     }

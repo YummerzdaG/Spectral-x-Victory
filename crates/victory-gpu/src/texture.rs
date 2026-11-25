@@ -58,6 +58,11 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// The value signalled on the host's fence behind the last submission
+    /// sent ahead whose lists copy the staging buffer into the texture (0:
+    /// none): the card reads the buffer until it has reached that value
+    /// (`crate::host::staging_free`).
+    flying_until: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
 }
@@ -654,6 +659,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    // The copies read the buffer when the card runs them.
+    list.note_upload(staging.clone());
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -669,6 +676,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
 }
 
 impl Staging {
+    /// A submission whose lists copy the buffer was sent ahead, with
+    /// `value` signalled on the host's fence behind it.
+    pub(crate) fn flies(&self, value: u64) {
+        self.flying_until.fetch_max(value, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         (self.memory as usize, self.size)
@@ -909,6 +922,8 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        // A submission sent ahead may still copy the buffer as it is.
+        crate::host::staging_free(self.flying_until.load(std::sync::atomic::Ordering::Acquire));
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
@@ -1262,6 +1277,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        flying_until: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
     });
     map.insert(resource as usize, s.clone());
