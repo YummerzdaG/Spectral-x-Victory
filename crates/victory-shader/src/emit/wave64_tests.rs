@@ -1071,6 +1071,75 @@ fn paired_lanes_sum_halves_as_the_consoles_tree() {
     eprintln!("ran on the hardware device: the sum {tree:#x} of the console's tree");
 }
 
+/// One console wave of 64 threads counting the lanes below s0 in doubles, as the title's water
+/// volumetrics count theirs (`water_shading:CS_TransmissionVolumetrics_Tiled`): 1.0 in the
+/// lanes below s0 and +0.0 in the others, `v_add_f64` of each dword pair moved by DPP, by
+/// `v_permlanex16` and from lane 32, the sum taken back as a float (`v_cvt_f32_f64`). In the
+/// paired form the host wave sums its lower and its upper lanes and adds the two. The tree is
+/// the one of #854's `a_wave_sum_of_doubles_is_the_consoles`, with a constant for each term.
+#[test]
+fn paired_lanes_sum_doubles_over_both_halves() {
+    let mut words = vec![
+        vop1(0x01, 29, k(0)), // v_mov_b32 v29, 0
+        vop1(0x01, 30, LIT),  // v_mov_b32 v30, 0x3ff00000: v[29:30] is 1.0
+        0x3FF0_0000,
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_046A, // s_mov_b64 s[12:13], vcc
+        0xBE90_25C1, // s_or_saveexec_b64 s[16:17], -1
+        0x7E04_0280, // v_mov_b32 v2, 0
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x8792_100C, // s_and_b64 s[18:19], s[12:13], s[16:17]
+        0xD501_0002,
+        0x004A_3B02, // v_cndmask_b32 v2, v2, v29, s[18:19]
+        0xD501_0003,
+        0x004A_3D03, // v_cndmask_b32 v3, v3, v30, s[18:19]
+    ];
+    // v_mov_b32 v4, v2 / v5, v3 with each DPP pattern, then v_add_f64 v[2:3], v[4:5], v[2:3]
+    for (code, dpp) in [(0xE9, 0xDE54_C100), (0xE9, 0x9360_1200), (0xE9, 0x0009_2400), (0xFA, 0xFF09_4000)] {
+        words.extend([0x7E08_0200 | code, dpp | 2, 0x7E0A_0200 | code, dpp | 3, 0xD564_0002, 0x0002_0504]);
+    }
+    words.extend([
+        0xD778_0004,
+        0x0201_0102, // v_permlanex16_b32 v4, v2, 0, 0
+        0xD778_0005,
+        0x0201_0103, // v_permlanex16_b32 v5, v3, 0, 0
+        0xD564_0002,
+        0x0002_0504, // v_add_f64 v[2:3], v[4:5], v[2:3]
+        0xD760_0012,
+        0x0001_4102, // v_readlane_b32 s18, v2, 32
+        0xD760_0013,
+        0x0001_4103, // v_readlane_b32 s19, v3, 32
+        0xD564_0002,
+        0x0002_0412, // v_add_f64 v[2:3], s[18:19], v[2:3]
+        0xD760_0012,
+        0x0001_0102, // v_readlane_b32 s18, v2, 0
+        0xD760_0013,
+        0x0001_0103, // v_readlane_b32 s19, v3, 0
+        0xBE94_0312, // s_mov_b32 s20, s18
+        0xBE95_0313, // s_mov_b32 s21, s19
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        0x7E00_1E14, // v_cvt_f32_f64 v0, s[20:21]
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+    let native = native(&words);
+    // the section leaves the dwords of a 64-bit float sum (in the registers and their copies)
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let dwords = (0..p.blocks.len())
+        .flat_map(|b| super::wave::sections(&p, b).into_values())
+        .flat_map(|s| s.shapes.into_values())
+        .filter(|s| matches!(s, super::wave::Shape::ActiveF64(..)))
+        .count();
+    assert!(dwords >= 2, "{dwords} dwords of 64-bit sums");
+    let shader = paired(&native);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for s0 in [64u32, 40, 33, 32, 1, 0] {
+        let Some(got) = on_the_card(&shader, [s0, 0]) else { return };
+        assert_eq!(f32::from_bits(got), s0 as f32, "the lanes below {s0}");
+    }
+    eprintln!("ran on the hardware device: the lanes below s0 counted in doubles over both halves");
+}
+
 /// The lens-flare scans' allocation (`lens_flares:CS_ScanMip1`, 0x5c0-0x61c): in a branch
 /// of the lanes below s0, the first lane adds the wave's count times a size (s1) to a
 /// counter, and each lane takes base + below × size with `v_mad_u32_u24`. That is the

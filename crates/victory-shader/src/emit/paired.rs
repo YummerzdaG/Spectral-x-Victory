@@ -7,7 +7,8 @@
 //!
 //! From fxceless/victory-fork #854 (PiloteCode, 26600c61e3: "Shaders: wave64 programs in a
 //! paired form on 32-lane hosts ..."), taken by hand; only with `VICTORY_WAVE_PAIRS` set
-//! (`emit`'s `pairs_mode`). Not taken from it here: 64-bit float wave sums in this form.
+//! (`emit`'s `pairs_mode`). Its 64-bit float module is not taken: the one 64-bit float wave sum
+//! this form needs is `paired_sum64` here, made as `lower`'s `active_f64_sum` makes its own.
 
 use super::*;
 
@@ -221,6 +222,39 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The 64-bit float wave sum (`Shape::ActiveF64`, `active_f64_sum`) in the paired form,
+    /// over the console wave's 64 lanes: each lane's `mask ? f64(lo, hi) : +0.0`, the host
+    /// wave's sum over the lower lanes and its sum over the upper lanes, added the lower
+    /// half's first, as two host waves add theirs; dword `high` of the total, for both lanes
+    /// of this thread. After #854's `paired_sum64` (which makes the sum once a block for both
+    /// dwords; this makes it per dword asked for, as `active_f64_sum` does). The title's water
+    /// volumetrics count their lanes this way.
+    /// shortcut: the host adds a wave's terms in its own order, not the console's tree of
+    /// lanes; the sum can differ in its last bits where terms round (as `active_f64_sum`'s).
+    fn paired_sum64(&mut self, lo: Value, hi: Value, mask: Value, high: bool) -> Result<[V; 2], Why> {
+        let &m = self.x.st.masks.get(&mask).ok_or("a wave reduction's untracked mask")?;
+        let c = self.cur;
+        let f64t = self.s.m.double();
+        let [x0, x1] = self.both(|l| {
+            let on = l.boolean(m, c)?;
+            let (dl, dh) = (l.i32_of(lo)?, l.i32_of(hi)?);
+            let z = l.s.m.i32(0);
+            let (dl, dh) = (l.s.m.select(c, on, dl, z), l.s.m.select(c, on, dh, z));
+            Ok(l.s.op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[dl, dh]))
+        })?;
+        self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
+        let [s0, s1] = [x0, x1].map(|x| {
+            let (k0, k0b) = (self.s.m.i8(0), self.s.m.i8(0));
+            self.s.op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[x, k0, k0b])
+        });
+        let total = self.s.m.bin(c, Bin::Add, s0, s1);
+        let i32t = self.s.t.i32;
+        let split_ty = self.s.m.named_struct("dx.types.splitdouble", vec![i32t, i32t]);
+        let split = self.s.op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[total]);
+        let x = if high { self.s.m.extract(c, split, 1) } else { self.s.m.extract(c, split, 0) };
+        Ok([x, x])
+    }
+
     /// [`Self::shape`] of a reduction or prefix in the paired form, over the console wave's 64
     /// lanes: for the lower and the upper lane of this thread. Each half is a host wave
     /// operation over the lower or the upper lanes, and the halves join as two host waves' do
@@ -228,9 +262,8 @@ impl<'a> Lower<'a> {
     /// lanes' total.
     pub(super) fn paired_shape(&mut self, shape: super::super::wave::Shape) -> Result<[V; 2], Why> {
         use super::super::wave::{Op, Shape};
-        // (a 64-bit float sum is not taken here yet: such a program keeps the form it has)
-        if let Shape::ActiveF64(..) = shape {
-            return Err("a wave sum of 64-bit floats in paired lanes");
+        if let Shape::ActiveF64(lo, hi, mask, high) = shape {
+            return self.paired_sum64(lo, hi, mask, high);
         }
         let (op, src, mask, ident, prefix) = match shape {
             Shape::Active(op, src, mask, ident) => (op, src, mask, ident, None),
