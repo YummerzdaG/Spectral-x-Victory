@@ -139,11 +139,13 @@ pub(crate) enum C {
     HostCopies,
     HostCopyNs,
     /// Of them, the ones made while the asking thread held no lock of the
-    /// view heap (`VICTORY_TEXTURE_MAKE_APART=1`), and the ones made
-    /// without the card zeroing their memory first
-    /// (`VICTORY_TEXTURE_NOT_ZEROED=1`).
+    /// view heap (`VICTORY_TEXTURE_MAKE_APART=1`), and the ones made by
+    /// threads of ours ahead of the pass of textures picked by index
+    /// (`VICTORY_TEXTURE_MAKE_AHEAD`), with the nanoseconds those took
+    /// (part of `HostCopyNs`, and no time of a thread that records).
     HostCopiesApart,
-    HostCopiesNotZeroed,
+    HostCopiesAhead,
+    HostCopyAheadNs,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -1136,7 +1138,7 @@ pub(crate) fn log(frames: f64) {
          sleeping {:.1} ms (all threads); ranges of shaders that cannot store to buffers: \
          {:.0} steps {:.1} MB left out; the view heap's lock: {:.1} waits {:.1} ms (all \
          recording threads); host copies of textures made: {:.1} in {:.1} ms ({:.1} of them \
-         with the heap's lock let go, {:.1} not zeroed)",
+         with the heap's lock let go, {:.1} by threads of ours in {:.1} ms)",
         c[C::RecordCalls as usize],
         c[C::RecordNs as usize] / 1e6,
         ms(c[C::PipelineWaitUs as usize]),
@@ -1160,7 +1162,8 @@ pub(crate) fn log(frames: f64) {
         c[C::HostCopies as usize],
         c[C::HostCopyNs as usize] / 1e6,
         c[C::HostCopiesApart as usize],
-        c[C::HostCopiesNotZeroed as usize],
+        c[C::HostCopiesAhead as usize],
+        c[C::HostCopyAheadNs as usize] / 1e6,
     );
     let [together, written, mapped] =
         [0, 1, 2].map(|n| crate::watch::ALIASES[n].load(std::sync::atomic::Ordering::Relaxed));

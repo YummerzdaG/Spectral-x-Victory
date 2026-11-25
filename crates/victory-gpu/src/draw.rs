@@ -1665,6 +1665,29 @@ impl State {
         crate::resource::card_accounting(room, due, never, gone);
     }
 
+    /// Has a thread of ours make the host copy of the texture at title slot
+    /// `index` if the pass of textures picked by index ([`Self::heap_textures`])
+    /// will make it when it comes to the slot: a view of a placed texture,
+    /// all of the memory it shows mapped, not a slot waiting for another
+    /// look only.
+    fn make_ahead_of(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, index: u32) {
+        if host.texture_slot_checked(index).is_some() {
+            return;
+        }
+        let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+            return;
+        };
+        let View::Placed(false, resource, desc) = &view else {
+            return;
+        };
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        let len = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc)).unwrap_or(1);
+        if crate::texture::mapped_bytes(address as *const u8, len as usize) < len {
+            return;
+        }
+        crate::descriptor::host::make_ahead_of(&view);
+    }
+
     /// The texture side of [`State::heap_buffers`]: textures the title fills
     /// itself (streamed pages, layout-library copies) whose views sit in the
     /// view heap are created (placed textures have no host texture until
@@ -1787,9 +1810,24 @@ impl State {
             None => (span, per_frame),
         };
         let began = std::time::Instant::now();
-        for (index, write) in due {
+        // Host copies made ahead (`VICTORY_TEXTURE_MAKE_AHEAD`): while the
+        // pass is at one slot, threads of ours make the copies the next
+        // slots will ask for. Only of slots the pass will make when it
+        // comes to them: a placed texture all of whose memory is mapped,
+        // with room on the card, and not a slot that is only looked at
+        // again (its copy may have been let go for good).
+        let ahead = crate::descriptor::host::make_ahead();
+        let mut looked = 0;
+        for (at, &(index, write)) in due.iter().enumerate() {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 break;
+            }
+            if ahead > 0 && room {
+                let until = (at + 1 + ahead).min(due.len());
+                for &(next, _) in &due[looked.max(at + 1).min(until)..until] {
+                    Self::make_ahead_of(heap, host, next);
+                }
+                looked = looked.max(until);
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
