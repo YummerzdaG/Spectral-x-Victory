@@ -2222,7 +2222,7 @@ impl Shadow {
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => written.into_iter().any(|(page, write)| {
-                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+                page >= base && copied.get(page - base).is_none_or(|&at| page_stale(at, write))
             }),
             None => true,
         })
@@ -2280,7 +2280,7 @@ impl Shadow {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 written
                     .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| page_stale(at, write)))
                     .map(|(page, _)| page)
                     .collect()
             };
@@ -2441,7 +2441,7 @@ impl Shadow {
                 _ => 0,
             };
             let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
+            if page_stale(*at, write) {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -2655,9 +2655,112 @@ impl Shadow {
             return 0;
         }
         crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+        if echo_skip() && self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            self.write_back_quiet(start + at, n, title);
+        } else {
+            crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
+            let pages = ((start + at + n).div_ceil(PAGE) - (start + at) / PAGE) as u64;
+            ECHO[0].fetch_add(pages, Ordering::Relaxed);
+        }
         n
     }
+
+    /// `VICTORY_ECHO_SKIP`: writes `bytes` into title memory at `addr` (in
+    /// this copy, whose CPU side already holds them) so that this copy's
+    /// next refresh does not read them in again, send them up and hash them
+    /// on the card: our own write would otherwise show as the title's in
+    /// the write watch (the echo).
+    ///
+    /// The kernel is asked just before the write and just after it, and no
+    /// other asking may come between (else, as when the memory is not
+    /// write-watched, the write is an ordinary one). A page of this copy is
+    /// kept current only if it was current before the write (no title write
+    /// since its last copy), the second asking found no written kernel page
+    /// but the ones our bytes lie in, and those kernel pages read back now
+    /// as the CPU side holds them (a title write between our write and the
+    /// asking would differ). Its stamp then names exactly that asking
+    /// ([`ECHO_BIT`]): any later asking that finds it written makes it
+    /// stale again. Every other host copy of these bytes still sees the
+    /// pages written and copies them, as before.
+    fn write_back_quiet(&self, addr: usize, n: usize, bytes: &[u8]) {
+        const KERNEL: usize = 4096;
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (first, last) = (addr / PAGE, (addr + n).div_ceil(PAGE));
+        let pages = (last - first) as u64;
+        let base = start / PAGE;
+        let before = crate::watch::ask_fine(first * PAGE, last * PAGE);
+        let fresh: Vec<usize> = match before {
+            Some(_) => {
+                let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                (first..last)
+                    .filter(|&p| p >= base && p - base < copied.len())
+                    .filter(|&p| !page_stale(copied[p - base], crate::watch::last_write(p)))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        crate::host::write_mapped(addr as *mut u8, bytes.as_ptr(), n);
+        let after = crate::watch::ask_fine(first * PAGE, last * PAGE);
+        let kept = match (before, after) {
+            (Some((_, r0, _)), Some((now, r1, found))) if r1 == r0 + 1 && !fresh.is_empty() => {
+                let (lo, hi) = (addr / KERNEL * KERNEL, (addr + n).div_ceil(KERNEL) * KERNEL);
+                let ours = found.iter().all(|&k| k >= lo && k < hi);
+                let (lo, hi) = (lo.max(start), hi.min(end));
+                let mut now_bytes = vec![0u8; hi.saturating_sub(lo)];
+                // SAFETY: `[lo, hi)` lies in the copy's mapping.
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(lo - start), now_bytes.len()) };
+                if ours && lo < hi && crate::host::read_into(lo as *const u8, &mut now_bytes) && now_bytes == held {
+                    let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut kept = 0u64;
+                    for &p in &fresh {
+                        if crate::watch::last_write(p) == now {
+                            copied[p - base] = now | ECHO_BIT;
+                            kept += 1;
+                        }
+                    }
+                    kept
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        ECHO[0].fetch_add(pages, Ordering::Relaxed);
+        ECHO[1].fetch_add(kept, Ordering::Relaxed);
+        ECHO[2].fetch_add(pages - kept.min(pages), Ordering::Relaxed);
+    }
+}
+
+/// In a page's stamp (`Shadow::copied`): the page is current as long as the
+/// journal's last write of it is exactly the asking in the other bits
+/// ([`Shadow::write_back_quiet`]).
+const ECHO_BIT: u64 = 1 << 63;
+
+/// A page stamped `at` (the asking of its last copy; 0 never copied) is
+/// stale if the journal found it written by asking `write` since.
+fn page_stale(at: u64, write: u64) -> bool {
+    if at & ECHO_BIT != 0 {
+        return write != at & !ECHO_BIT;
+    }
+    at == 0 || write > at
+}
+
+/// `VICTORY_ECHO_SKIP=1` (off by default): the relay's write-back of what
+/// shaders wrote does not count as the title's write for the copy it came
+/// from ([`Shadow::write_back_quiet`]).
+fn echo_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ECHO_SKIP").is_ok_and(|v| v == "1"))
+}
+
+/// Since the last frame line: 64 KiB pages the relay wrote back into title
+/// memory; of them kept current in their copy (`VICTORY_ECHO_SKIP`); and
+/// left to be read in again.
+static ECHO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`ECHO`], taken.
+pub(crate) fn echo_stats() -> [u64; 3] {
+    ECHO.each_ref().map(|e| e.swap(0, Ordering::Relaxed))
 }
 
 struct Entry {

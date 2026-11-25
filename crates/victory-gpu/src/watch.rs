@@ -36,6 +36,8 @@ const KERNEL_PAGE: usize = 4096;
 struct Journal {
     /// Numbers the askings; 0 is "never".
     asked: u64,
+    /// Kernel askings that reset written pages, all kinds counted.
+    resets: u64,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// Room for the kernel's answer.
@@ -53,6 +55,7 @@ struct Journal {
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     asked: 0,
+    resets: 0,
     written: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
@@ -226,6 +229,55 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Asks the kernel, always (not the journal), for the written kernel pages
+/// of `[start, end)` (whole 64 KiB pages) and resets them; notes their
+/// pages in the journal under a new asking. Returns that asking and the
+/// addresses of the written 4 KiB pages, or `None` if the memory is not
+/// write-watched. For [`crate::shadow`]'s write-back without the echo
+/// (`VICTORY_ECHO_SKIP`): one asking just before our write, one just after.
+pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>)> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
+        return None;
+    }
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = &mut *j;
+    let mut count = (last - first) * PAGE / KERNEL_PAGE;
+    j.found.resize(count.max(j.found.len()), 0);
+    let mut granularity = 0;
+    // SAFETY: the answer buffer holds `count` entries.
+    let failed = unsafe {
+        GetWriteWatch(
+            WRITE_WATCH_FLAG_RESET,
+            (first * PAGE) as *const _,
+            (last - first) * PAGE,
+            j.found.as_mut_ptr().cast(),
+            &mut count,
+            &mut granularity,
+        )
+    } != 0;
+    j.resets += 1;
+    if failed {
+        return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::Watches, 1);
+    j.asked += 1;
+    let now = j.asked;
+    let found: Vec<usize> = j.found[..count].to_vec();
+    for &at in &found {
+        j.written.insert(at / PAGE, now);
+    }
+    Some((now, j.resets, found))
+}
+
+/// The asking that last found page `page` written (0: never).
+pub(crate) fn last_write(page: usize) -> u64 {
+    JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).written.get(&page).copied().unwrap_or(0)
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -266,6 +318,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
             &mut granularity,
         )
     } != 0;
+    j.resets += 1;
     if failed {
         return false;
     }
@@ -335,6 +388,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             &mut granularity,
         )
     } != 0;
+    j.resets += 1;
     let guarded = if failed {
         count = 0;
         if !guarded {
