@@ -18,6 +18,7 @@ pub fn run(
 
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    victory_hle::modules::lifecycle::limit_memory();
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::controls::configure(cfg.controls.as_ref())
         .map_err(anyhow::Error::msg)?;
