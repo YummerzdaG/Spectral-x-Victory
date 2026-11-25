@@ -127,6 +127,12 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// Parts recorded before `host` that run right before it, without
+    /// waits: the last of them is still open while the clamps of `host`'s
+    /// indirect draws are recorded at its end ([`hoist`]). A list with them
+    /// is not cut ([`cut_list`]): they go wherever its host list goes.
+    #[cfg(windows)]
+    hoisted: Vec<crate::host::HostList>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -151,6 +157,105 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// [`with_state`], also with the part before the host list that holds the
+/// clamps of its indirect draws while they are hoisted ([`hoist`]).
+#[cfg(windows)]
+fn with_state_hoisted(
+    this: This,
+    f: impl FnOnce(&crate::host::HostList, Option<&crate::host::HostList>, &mut crate::draw::State),
+) {
+    let Some(host) = host_list(this) else { return };
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    f(host, list.hoisted.last(), &mut list.state.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started);
+}
+
+/// Before an indirect draw (`crate::indirect::hoisting`, ported from
+/// alex3112/VIctory ccab9730): unless the clamps of the list's indirect
+/// draws already go to the part before it and nothing recorded since may
+/// have written their arguments, the recording is cut here. What was
+/// recorded stays open as a part of its own ([`List::hoisted`]); the
+/// clamps of the draws to come are recorded at its end, and the title's
+/// calls record into a new host list after it, with the state the title
+/// set. Not in a list cut at waits (its parts take another way to the
+/// queue).
+#[cfg(windows)]
+fn hoist(this: This) {
+    if !crate::indirect::hoisting() || this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if !list.earlier.is_empty() || !list.gate.is_empty() {
+        return;
+    }
+    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if state.hoists_into(current) {
+        return;
+    }
+    end_hoist(&mut state, &list.hoisted);
+    let Some(next) = fresh_list() else {
+        return;
+    };
+    let Some(before) = list.host.replace(next) else {
+        return;
+    };
+    list.hoisted.push(before);
+    if let Some(next) = list.host.as_ref() {
+        state.replay(next);
+        state.hoist_into(next);
+    }
+    crate::indirect::HOISTED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ends the hoisting of clamps, if any: the part that holds them (the last
+/// of `hoisted`) makes their arguments readable and closes.
+#[cfg(windows)]
+fn end_hoist(state: &mut crate::draw::State, hoisted: &[crate::host::HostList]) {
+    if state.take_hoist()
+        && let Some(before) = hoisted.last()
+    {
+        before.clamp_end();
+        before.close();
+    }
+}
+
+/// Before the list is cut at a wait: the hoisting ends, and the parts made
+/// for it become parts without waits of their own, in order.
+#[cfg(windows)]
+fn flush_hoisted(list: &mut List) {
+    end_hoist(&mut list.state.lock().unwrap_or_else(|e| e.into_inner()), &list.hoisted);
+    for host in list.hoisted.drain(..) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host });
+    }
+}
+
+/// The host lists of `lists` in the order they run: each title list's
+/// hoisted parts ([`hoist`]), then its host list.
+#[cfg(windows)]
+pub(crate) fn host_lists<'a>(lists: &[This]) -> Vec<&'a crate::host::HostList> {
+    let mut all = Vec::new();
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        // SAFETY: the title passes our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        all.extend(list.hoisted.iter());
+        all.extend(list.host.as_ref());
+    }
+    all
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -303,6 +408,7 @@ fn cut(this: This, wait: ValueWait) {
     // SAFETY: the title passes one of our lists; a list is recorded by one
     // thread at a time and is not submitted while it records.
     let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    flush_hoisted(list);
     let Some(current) = list.host.as_ref() else {
         return;
     };
@@ -396,21 +502,25 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        end_hoist(&mut list.state.lock().unwrap_or_else(|e| e.into_inner()), &list.hoisted);
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
+        let hoisted = std::mem::take(&mut list.hoisted);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
+        let single = earlier.is_empty() && gate.is_empty() && hoisted.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
-            .map(|part| {
+            .map(|part| (part.waits, part.host))
+            .chain(hoisted.into_iter().map(|host| (Vec::new(), host)))
+            .map(|(waits, host)| {
                 (
-                    part.waits,
+                    waits,
                     Detached {
-                        host: part.host,
+                        host,
                         _uploads: Vec::new(),
                         _state: Default::default(),
                     },
@@ -455,8 +565,10 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         if this.is_null() {
             continue;
         }
-        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
-            order.push(i);
+        // Named again: all its parts run again ([`hoist`]).
+        let again: Vec<usize> = (0..taken.len()).filter(|&i| taken[i].0 == this).collect();
+        if !again.is_empty() {
+            order.extend(again);
             continue;
         }
         let Some(fresh) = fresh_list() else {
@@ -468,7 +580,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
-        let (host, uploads, state) = unsafe {
+        let (host, uploads, state, hoisted) = unsafe {
+            end_hoist(&mut (*list).state.lock().unwrap_or_else(|e| e.into_inner()), &(*list).hoisted);
             let Some(host) = (*list).host.replace(fresh) else {
                 continue;
             };
@@ -476,8 +589,19 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
             let state =
                 std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
-            (host, uploads, state)
+            (host, uploads, state, std::mem::take(&mut (*list).hoisted))
         };
+        for host in hoisted {
+            order.push(taken.len());
+            taken.push((
+                this,
+                Detached {
+                    host,
+                    _uploads: Vec::new(),
+                    _state: Default::default(),
+                },
+            ));
+        }
         order.push(taken.len());
         taken.push((
             this,
@@ -589,6 +713,8 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        hoisted: Vec::new(),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -620,6 +746,9 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        end_hoist(&mut list.state.lock().unwrap_or_else(|e| e.into_inner()), &list.hoisted);
         host.close();
     }
     S_OK
@@ -646,6 +775,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Parts hoisted before the host list ([`hoist`]): run, or never
+        // submitted.
+        end_hoist(&mut list.state.lock().unwrap_or_else(|e| e.into_inner()), &list.hoisted);
+        list.hoisted.clear();
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -1696,8 +1829,11 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+        if kind != DISPATCH {
+            hoist(this);
+        }
+        with_state_hoisted(this, |list, before, s| {
+            ran = s.execute_indirect(list, before, (kind, stride, max), address, counter);
         });
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -2005,6 +2141,7 @@ fn value_written(this: This, address: u64, value: u64) {
         // SAFETY: the title passes one of our lists; a list is recorded by
         // one thread at a time and is not submitted while it records.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        flush_hoisted(list);
         let Some(current) = list.host.as_ref() else {
             return;
         };
