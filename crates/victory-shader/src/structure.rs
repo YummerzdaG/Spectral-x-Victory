@@ -489,6 +489,22 @@ pub fn structure_spills(program: &Program) -> Result<Structured, ShaderError> {
     run(l)
 }
 
+thread_local! {
+    /// [`with_spill_joins`] is running.
+    static SPILL_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with [`structure_spills`] also following a spill slot through
+/// the phis of its register (a slot other paths write other lanes of). A
+/// further retry, after the spill retry itself failed, so programs that
+/// lower with the straight chains alone keep their form.
+pub fn with_spill_joins<T>(f: impl FnOnce() -> T) -> T {
+    SPILL_JOINS.with(|j| j.set(true));
+    let r = f();
+    SPILL_JOINS.with(|j| j.set(false));
+    r
+}
+
 /// [`structure_console`] with [`structure_spills`]' spill slots.
 pub fn structure_console_spills(program: &Program) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program, true)?;
@@ -908,10 +924,11 @@ impl<'a> Lanes<'a> {
     /// that a chain of `v_writelane_b32` filled (the compiler's SGPR spill
     /// slots): the scalar written to that lane, the writes to other lanes
     /// skipped. `v` itself when it is no such read; `None` when the chain
-    /// ends elsewhere (another write to the register). A slot the program
-    /// fills on several paths is a phi of the register: every edge is
-    /// followed, and all must end at the same scalar, which no path may
-    /// compute again on its way to the read without spilling it again.
+    /// ends elsewhere (another write to the register, or a phi of it).
+    /// Under [`with_spill_joins`] a slot the program fills on several paths
+    /// (a phi of the register) is followed along every edge: all must end
+    /// at the same scalar, which no path may compute again on its way to
+    /// the read without spilling it again.
     fn spilled(&self, v: Value) -> Option<Value> {
         let lane = |op: Option<&Operand>| match op? {
             &Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
@@ -951,6 +968,9 @@ impl<'a> Lanes<'a> {
                     return None;
                 }
                 if let Some(&(b, i)) = self.phis.get(&slot) {
+                    if !SPILL_JOINS.with(std::cell::Cell::get) {
+                        return None;
+                    }
                     joined = true;
                     if seen.insert(slot) {
                         todo.extend(self.p.blocks[b].phis[i].args.iter().copied());
@@ -1531,18 +1551,21 @@ mod tests {
         };
         // v_writelane_b32 v1, 0, 5 (another lane)
         let p = build(&words([0xD761_0001, 0x0001_0A80]), false);
-        let s = structure_spills(&p).unwrap();
         let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
         let last = p.blocks.iter().rposition(|b| !b.insts.is_empty()).unwrap();
         let read = &p.blocks[last].insts[0];
         assert_eq!(read.name(), "v_readlane_b32");
         assert_eq!(p.blocks[last].preds.len(), 2);
         let read = read.write(Reg::S(6)).unwrap();
+        // The spill retry alone stops at the phi.
+        let s = structure_spills(&p).unwrap();
+        assert_ne!(s.masks.get(&read), s.masks.get(&cmp));
+        let s = with_spill_joins(|| structure_spills(&p)).unwrap();
         assert!(s.masks.contains_key(&read));
         assert_eq!(s.masks.get(&read), s.masks.get(&cmp));
         // v_writelane_b32 v1, 0, 4: the lane differs by path, no one mask.
         let p = build(&words([0xD761_0001, 0x0001_0880]), false);
-        let s = structure_spills(&p).unwrap();
+        let s = with_spill_joins(|| structure_spills(&p)).unwrap();
         let cmp = p.blocks[0].insts[0].write(Reg::S(VCC)).unwrap();
         let last = p.blocks.iter().rposition(|b| !b.insts.is_empty()).unwrap();
         let read = p.blocks[last].insts[0].write(Reg::S(6)).unwrap();

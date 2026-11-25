@@ -614,12 +614,17 @@ fn emit_linked(
     };
     // A mask the structure lost through a spill slot: a last retry with
     // spill slots followed, so programs that lower without it keep their form.
+    // (A slot other paths write other lanes of is a phi where the mask is
+    // read back: followed in a further retry, after the first failed.)
     let attempt = || match lower_with(st, false) {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
-            match structure::structure_spills(p) {
-                Ok(spilled) => lower_with(&spilled, true).map_err(|_| first),
-                Err(_) => Err(first),
-            }
+            let spilled = || match structure::structure_spills(p) {
+                Ok(spilled) => lower_with(&spilled, true).map_err(|_| ()),
+                Err(_) => Err(()),
+            };
+            spilled()
+                .or_else(|()| structure::with_spill_joins(spilled))
+                .map_err(|()| first)
         }
         l => l,
     };
