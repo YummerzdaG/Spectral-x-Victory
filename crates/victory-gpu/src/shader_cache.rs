@@ -1,7 +1,14 @@
-//! Offline warm-up and title execution share the same shader cache. A key
-//! includes the console container, translator sources and configuration,
-//! and the host wave width and descriptor-heap limit used by the emitter.
-//! Translated DXIL and deterministic unsupported results are persisted.
+//! Translated shaders kept on disk (decision 0003): under the configured
+//! cache folder, keyed by the container's content and by the VIctory build
+//! that translated it (the BLAKE3 of the translator's sources), so a changed
+//! translator never serves an old translation and one that did not change
+//! keeps its own through a rebuild. Entries go through
+//! `victory-pipeline`'s content-addressed cache, which writes them
+//! atomically; an entry that does not read back is translated again.
+//!
+//! The entry is our own encoding of [`HostShader`]: a field added to it
+//! must be added to `encode` and `decode` too (entries of older builds
+//! are ignored anyway).
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -63,12 +70,13 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// Identifies the translator independently of the surrounding executable.
+/// What identifies this translator: the BLAKE3 of its sources, of this
+/// file (the entries' encoding) and of the translation settings it runs
+/// with (the loop limit, which a diagnostics build can change at run time,
+/// and what the host's device said).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let mut key = blake3::Hasher::new();
-        key.update(victory_shader::SOURCE_HASH.as_bytes());
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -76,29 +84,46 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key.update(&limit.to_le_bytes());
-        key.update(&[victory_shader::emit::group_sync()]);
-        key.update(&victory_shader::emit::shader_opt().to_le_bytes());
+        let mut hash = blake3::Hasher::new();
+        for source in victory_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hash.update(&[u8::from(cfg!(feature = "diagnostics"))]);
+        // The view heap's null slot differs by host GPU: probe it before it is read.
+        crate::descriptor::host::probe_view_limit();
+        for n in [
+            limit,
+            victory_shader::emit::view_heap_limit(),
+            victory_shader::emit::host_max_wave(),
+            // Which group barriers wait is part of the translation too.
+            u32::from(victory_shader::emit::group_sync()),
+            // And which clean-up passes ran over the translated code.
+            victory_shader::emit::shader_opt(),
+        ] {
+            hash.update(&n.to_le_bytes());
+        }
+        // So are the switches that pick the form of a wave64 program:
+        // without them here a run with `VICTORY_WAVE_WIDE=0` was served
+        // the translations an earlier run had cached with the switch unset.
         for name in [
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_F16_NEAREST",
             "VICTORY_WAVE_LOCAL",
-            "VICTORY_MESH_OUTPUT_STRICT",
+            "VICTORY_F16_NEAREST",
             "VICTORY_STRICT_JOINS",
+            "VICTORY_MESH_OUTPUT_STRICT",
         ] {
-            match std::env::var_os(name) {
-                None => key.update(&[0]),
-                Some(value) => {
-                    let bytes = value.as_encoded_bytes();
-                    key.update(&[1]);
-                    key.update(&(bytes.len() as u64).to_le_bytes());
-                    key.update(bytes)
-                }
-            };
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
         }
-        *key.finalize().as_bytes()
+        *hash.finalize().as_bytes()
     })
 }
 

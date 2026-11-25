@@ -307,13 +307,10 @@ pub fn find(file: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     let mut chunk = vec![0u8; 0x20000];
     // One zlib stream at `at`: its output and the bytes it took.
     let mut inflate = |at: usize| {
-        use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
-        use miniz_oxide::inflate::TINFLStatus;
-        let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
-            | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-        let (status, used, out) =
-            decompress(&mut DecompressorOxide::new(), file.get(at..)?, &mut chunk, 0, flags);
-        (status == TINFLStatus::Done).then(|| (chunk[..out].to_vec(), used))
+        let mut state = zlib_rs::Inflate::new(true, 15);
+        let status = state.decompress(file.get(at..)?, &mut chunk, zlib_rs::InflateFlush::Finish).ok()?;
+        let (out, used) = (state.total_out() as usize, state.total_in() as usize);
+        (status == zlib_rs::Status::StreamEnd).then(|| (chunk[..out].to_vec(), used))
     };
     let zlib = |at: usize| {
         file[at] == 0x78 && u16::from_be_bytes([file[at], file[at + 1]]).is_multiple_of(31)
@@ -468,16 +465,24 @@ mod tests {
         assert_eq!((c[0].stage.program, c[0].stage.metadata), (&[2; 12][..], None));
     }
 
+    /// `data` as one zlib stream.
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+        let (packed, rc) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::new(6));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
+
     #[test]
     fn finds_a_pack_inside_an_archive() {
         let pack = pack_bytes();
         // Junk (with a zlib stream of something else), then the pack in
         // chunks of 100 bytes, each stream at a multiple of 16.
         let mut archive = vec![0x5A; 0x103];
-        archive.extend(miniz_oxide::deflate::compress_to_vec_zlib(b"not a pack", 6));
+        archive.extend(zlib(b"not a pack"));
         for part in pack.chunks(100) {
             archive.resize(archive.len().next_multiple_of(16), 0);
-            archive.extend(miniz_oxide::deflate::compress_to_vec_zlib(part, 6));
+            archive.extend(zlib(part));
         }
         archive.extend([0; 40]);
         assert_eq!(find(&archive).as_deref(), Some(&pack[..]));
