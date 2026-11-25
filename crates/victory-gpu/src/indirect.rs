@@ -724,6 +724,114 @@ void main() {
         }
     }
 
+    /// The wide and the narrow compare side by side on the same copy, over
+    /// random data, skews, sizes and changes of 1 to 64 bytes in random
+    /// places, through store (0), compare (1) and compare-and-store (2):
+    /// wherever the narrow one flags a piece, the wide one must too (and
+    /// both must flag every piece whose widened span holds a changed byte).
+    #[test]
+    fn warp_wide_and_narrow_compares_agree_on_random_changes() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let narrow = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("narrow compiles");
+        let wide = compile_cs(&warp.device, crate::host::CARD_COMPARE_WIDE).expect("wide compiles");
+        const PIECE: usize = 64 << 10;
+        const MOST: u32 = 6;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let room = PIECE * MOST as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(room as u64);
+        let (_hn, _, hn_gpu) = warp.shared_buffer(16 * u64::from(MOST) + 16);
+        let (_hw, _, hw_gpu) = warp.shared_buffer(16 * u64::from(MOST) + 16);
+        let (_dn, dn_ptr, dn_gpu) = warp.shared_buffer(4 * u64::from(MOST));
+        let (_dw, dw_ptr, dw_gpu) = warp.shared_buffer(4 * u64::from(MOST));
+        for round in 0..80 {
+            let skew = (next() % (PIECE as u64)) as u32 & !3;
+            let pieces = 1 + (next() % u64::from(MOST - 1)) as u32;
+            // The copy: `size` bytes, a multiple of 64 KiB, at least the pieces' span.
+            let size = (pieces as usize * PIECE).min(room);
+            // SAFETY: inside the mapping.
+            unsafe {
+                for i in 0..size {
+                    now_ptr.add(i).write_volatile((next() >> 24) as u8);
+                }
+            }
+            let run = |warp: &mut WarpHarness, mode: u32| -> (Vec<u32>, Vec<u32>) {
+                // SAFETY: our open list, live buffers, the compares' own root
+                // signatures; the mappings hold what is read and written.
+                unsafe {
+                    for p in 0..pieces as usize {
+                        dn_ptr.cast::<u32>().add(p).write_volatile(7);
+                        dw_ptr.cast::<u32>().add(p).write_volatile(7);
+                    }
+                    let constants = [0u32, skew, size as u32, pieces, 0, mode];
+                    for (c, hashes, differs, groups) in
+                        [(&narrow, hn_gpu, dn_gpu, pieces.div_ceil(64)), (&wide, hw_gpu, dw_gpu, pieces)]
+                    {
+                        warp.list.SetComputeRootSignature(&c.root);
+                        warp.list.SetPipelineState(&c.pso);
+                        warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                        warp.list.SetComputeRootUnorderedAccessView(2, hashes);
+                        warp.list.SetComputeRootUnorderedAccessView(3, differs);
+                        warp.list.Dispatch(groups, 1, 1);
+                    }
+                }
+                warp.submit_and_wait();
+                // SAFETY: as above.
+                unsafe {
+                    (
+                        (0..pieces as usize).map(|p| dn_ptr.cast::<u32>().add(p).read_volatile()).collect(),
+                        (0..pieces as usize).map(|p| dw_ptr.cast::<u32>().add(p).read_volatile()).collect(),
+                    )
+                }
+            };
+            run(&mut warp, 0);
+            let mode = if round % 2 == 0 { 1 } else { 2 };
+            for _ in 0..4 {
+                // Change 1-64 bytes at a random place inside the pieces' span.
+                let span_end = ((pieces as usize * PIECE).saturating_sub(skew as usize)).min(size);
+                // Half of them end just before a piece's boundary, where a
+                // copy that starts off 16 bytes has its widened chunk.
+                let (len, at) = if next() % 2 == 0 {
+                    let k = 1 + (next() % 20) as usize;
+                    let boundary = (1 + (next() % u64::from(pieces)) as usize) * PIECE - skew as usize;
+                    (1 + (next() % k as u64) as usize, boundary.saturating_sub(k).min(span_end.saturating_sub(1)))
+                } else {
+                    let len = 1 + (next() % 64) as usize;
+                    (len, (next() as usize) % span_end.saturating_sub(len).max(1))
+                };
+                // SAFETY: inside the mapping.
+                unsafe {
+                    for i in at..(at + len).min(size) {
+                        let b = now_ptr.add(i).read_volatile();
+                        now_ptr.add(i).write_volatile(b ^ 0xA5);
+                    }
+                }
+                let (n, w) = run(&mut warp, mode);
+                for p in 0..pieces as usize {
+                    let lo = (p * PIECE).saturating_sub(skew as usize) & !15;
+                    let hi = (((p + 1) * PIECE - skew as usize).min(size) + 15) & !15;
+                    let touched = at < hi && at + len > lo;
+                    assert!(n[p] <= w[p], "round {round} skew {skew} piece {p}: narrow flagged, wide did not (at {at} len {len})");
+                    if touched {
+                        assert_eq!(w[p], 1, "round {round} skew {skew} piece {p}: wide missed a change (at {at} len {len})");
+                    }
+                }
+                if mode == 1 {
+                    // Store the new hashes before the next change.
+                    run(&mut warp, 0);
+                }
+            }
+        }
+    }
+
     /// Where in the second piece the compare tests change a byte.
     const PIECE_SPOT: usize = 1234;
 
