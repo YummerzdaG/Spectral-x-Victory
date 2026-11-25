@@ -1118,11 +1118,51 @@ static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 /// ([`title_memory_remapping`]).
 pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>, std::time::Instant);
 
+/// Since the last frame-rate line: times the runtime took the remapping
+/// lock, microseconds it waited for it, and microseconds it held it (what
+/// texture refreshes wait behind: "waiting for title memory to hold still").
+pub static REMAPPINGS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 impl Drop for Remapping {
     fn drop(&mut self) {
-        // From asking for the lock until it is let go (the frame log).
-        crate::framelog::add(crate::framelog::T::RemapUs, self.1.elapsed().as_micros() as u64);
+        let held = self.1.elapsed().as_micros() as u64;
+        REMAPPINGS[2].fetch_add(held, std::sync::atomic::Ordering::Relaxed);
+        // The frame log's remapping time is from asking until let go: the
+        // wait was added when the lock was had (`title_memory_remapping`).
+        crate::framelog::add(crate::framelog::T::RemapUs, held);
     }
+}
+
+/// Since the last frame-rate line, where the runtime's remappings spend
+/// their time (nanoseconds) and what they move (counts and bytes), by part:
+/// 0 waiting for the page table, 1 unmapping views, 2 splitting the
+/// placeholder and mapping, 3 committing, 4 all of
+/// [`title_memory_remapped`], of it 5 the texture slots' note, 6 the views
+/// forgotten, 7 what was in place let go, 8 waiting for the guards, 9 the
+/// guards' own work, 10 all of `title_memory_view`, of it 11 the other
+/// views' guards opened; 12 views unmapped, 13 their bytes, 14 those larger
+/// than the range asked for (mapped again around it), 15 views mapped, 16
+/// their bytes, 17 calls that map a run of pages, 18 scatter calls, 19
+/// page-mapping copies of the card's, 20 pages asked for where they
+/// already were shown, 21 splitting the placeholder alone (part of 2), 22
+/// placeholder splits asked for, 23 views mapped and unmapped for one write
+/// of ours into physical pages (a DirectStorage destination); with
+/// `VICTORY_REMAP_TOUCHED=1`, of the views unmapped: 24 never touched and
+/// 25 touched among those the title's own calls mapped, 26 never touched
+/// and 27 touched among those the card's page copies mapped, 28 the asking.
+pub static REMAP_PARTS: [std::sync::atomic::AtomicU64; 32] = [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+
+/// Adds `n` to part `i` of the remapping account ([`REMAP_PARTS`]).
+pub fn remap_part(i: usize, n: u64) {
+    REMAP_PARTS[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `f`'s result, its nanoseconds added to part `i` of the remapping account.
+pub fn remap_timed<T>(i: usize, f: impl FnOnce() -> T) -> T {
+    let started = std::time::Instant::now();
+    let out = f();
+    remap_part(i, started.elapsed().as_nanos() as u64);
+    out
 }
 
 /// The runtime is about to map, unmap or move physical pages of title
@@ -1130,22 +1170,39 @@ impl Drop for Remapping {
 /// place is under way and none begins ([`title_memory_reading`]). Taken
 /// around the whole change, the unmapping and the mapping again.
 pub fn title_memory_remapping() -> Remapping {
+    use std::sync::atomic::Ordering::Relaxed;
     let asked = std::time::Instant::now();
-    let held = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let guard = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let waited = asked.elapsed().as_micros() as u64;
+    REMAPPINGS[0].fetch_add(1, Relaxed);
+    REMAPPINGS[1].fetch_add(waited, Relaxed);
     crate::framelog::add(crate::framelog::T::Remaps, 1);
-    crate::framelog::add(crate::framelog::T::RemapWaitUs, asked.elapsed().as_micros() as u64);
-    Remapping(held, asked)
+    crate::framelog::add(crate::framelog::T::RemapWaitUs, waited);
+    crate::framelog::add(crate::framelog::T::RemapUs, waited);
+    Remapping(guard, std::time::Instant::now())
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>, std::time::Instant);
+
+/// Since the last frame-rate line: reads in place that held the lock, and
+/// microseconds they held it (what a remapping waits behind).
+pub static READINGS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        READINGS[0].fetch_add(1, Relaxed);
+        READINGS[1].fetch_add(self.1.elapsed().as_micros() as u64, Relaxed);
+    }
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()), std::time::Instant::now())
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -1153,8 +1210,8 @@ pub fn title_memory_reading() -> Reading {
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
     match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
+        Ok(guard) => Some(Reading(guard, std::time::Instant::now())),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner(), std::time::Instant::now())),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
@@ -1163,14 +1220,16 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    let whole = std::time::Instant::now();
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
-    crate::descriptor::host::remapped(at, len);
+    remap_timed(5, || crate::descriptor::host::remapped(at, len));
     // The views the runtime told us of there are no longer what it shows.
-    crate::inplace::views_gone(at, len);
+    remap_timed(6, || crate::inplace::views_gone(at, len));
     // And nothing stays in place over it.
-    crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
+    remap_timed(7, || crate::inplace::title_memory_freeing(at, len));
+    let mut g = remap_timed(8, guards);
+    let working = std::time::Instant::now();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
@@ -1197,6 +1256,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         // (run 235: 266 to 565 failed askings a frame with the blocks
         // remembered from their guards alone, no fewer than without).
         g.viewed.extend(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK));
+        drop(g);
+        remap_part(9, working.elapsed().as_nanos() as u64);
+        remap_part(4, whole.elapsed().as_nanos() as u64);
         return;
     }
     // What the range shows is new: no longer known to be a view.
@@ -1204,6 +1266,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     for block in viewed {
         g.viewed.remove(&block);
     }
+    drop(g);
+    remap_part(9, working.elapsed().as_nanos() as u64);
+    remap_part(4, whole.elapsed().as_nanos() as u64);
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead

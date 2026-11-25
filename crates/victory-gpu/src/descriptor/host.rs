@@ -2130,6 +2130,32 @@ impl HostHeap {
         (looked, due.len() as u64)
     }
 
+    /// The lock of what the host slots are made from, for a thread that
+    /// records: the times it found another thread holding it, and how long
+    /// it stood waiting, are counted (the recording line of diagnostics
+    /// builds).
+    #[cfg(feature = "diagnostics")]
+    fn lock_made(&self) -> std::sync::MutexGuard<'_, Vec<u64>> {
+        use crate::copystat::{C, add};
+        match self.made.try_lock() {
+            Ok(made) => made,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let started = std::time::Instant::now();
+                let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+                add(C::HeapLockWaits, 1);
+                add(C::HeapLockNs, started.elapsed().as_nanos() as u64);
+                made
+            }
+        }
+    }
+
+    /// The lock of what the host slots are made from.
+    #[cfg(not(feature = "diagnostics"))]
+    fn lock_made(&self) -> std::sync::MutexGuard<'_, Vec<u64>> {
+        self.made.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
@@ -2153,7 +2179,7 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        let mut made = self.lock_made();
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
@@ -2169,6 +2195,24 @@ impl HostHeap {
             return None;
         };
         if made[index as usize] != key {
+            // A draw is about to make this slot, and with it the host copy
+            // of the texture it shows if this is the texture's first use.
+            // The card takes milliseconds over one (an allocation, then a
+            // wait for its memory), and every thread that records comes
+            // through this lock for each slot it reads: with five of them
+            // recording a cutscene, 0.6 threads stood here at any moment
+            // behind the one that made a texture (run f1). The copy is made
+            // first, with the lock let go; the slot is made as before once
+            // it is there (`VICTORY_TEXTURE_MAKE_APART=1`).
+            if for_draw && make_apart() && may_make_texture(&view) {
+                drop(made);
+                host_copy_first(&view);
+                made = self.lock_made();
+                if made[index as usize] == key {
+                    // Another thread made the slot meanwhile.
+                    return Some(view);
+                }
+            }
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -3178,6 +3222,131 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
         }
     }
+}
+
+/// Whether a draw that is about to make a slot first makes the host copy of
+/// the texture the slot shows without holding the view heap's lock
+/// (`VICTORY_TEXTURE_MAKE_APART=1`; off: made inside `make`, under the lock,
+/// as before).
+fn make_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_MAKE_APART").is_some_and(|v| v == "1"))
+}
+
+/// Whether making `view`'s slot may make a host texture first: a view of a
+/// texture object that has no host copy yet (or whose copy another thread
+/// is making now), or of a texture the title placed in memory itself (its
+/// resource and its host copy are both made on first use, and looking them
+/// up takes locks of their own: left to [`host_copy_first`]).
+fn may_make_texture(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            crate::resource::host_copy_pending(*r as crate::object::This)
+        }
+        View::Placed(false, resource, _) => resource[0] != BUFFER,
+        _ => false,
+    }
+}
+
+/// How many of the slots after the one the pass of textures picked by index
+/// is at may have the host copies of their textures in the making by
+/// threads of ours (`VICTORY_TEXTURE_MAKE_AHEAD=<n>`, at most 256; unset or
+/// 0: none, the pass makes each copy as it comes to its slot, on the
+/// title's thread that records). A copy is an allocation on the card and a
+/// wait for its memory (0.3 ms, 150 to 270 of them a frame while a scene
+/// streams in): with this the title's thread finds most of them made.
+pub(crate) fn make_ahead() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_MAKE_AHEAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(256)
+    })
+}
+
+/// Views handed to the threads that make host copies ahead and not yet
+/// done with.
+static AHEAD_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The threads that make host copies ahead of the pass.
+const AHEAD_THREADS: usize = 3;
+
+/// Has a thread of ours make the host copy of the placed texture `view`
+/// shows, if it has none and fewer than [`make_ahead`] such views wait
+/// already: what the pass of textures picked by index is about to ask for
+/// (`draw.rs` `heap_textures`, which says which slots: only ones it will
+/// make). False if the view was not taken.
+pub(crate) fn make_ahead_of(view: &View) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    const BUFFER: u32 = 1;
+    let View::Placed(false, resource, desc) = view else {
+        return false;
+    };
+    if resource[0] == BUFFER {
+        return false;
+    }
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if !crate::resource::placed_host_pending(address, resource) {
+        return false;
+    }
+    if AHEAD_WAITING.load(Relaxed) >= make_ahead() {
+        return false;
+    }
+    static TO: std::sync::OnceLock<Option<std::sync::mpsc::Sender<View>>> = std::sync::OnceLock::new();
+    let to = TO.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<View>();
+        let from = std::sync::Arc::new(Mutex::new(from));
+        let mut started = 0;
+        for n in 0..AHEAD_THREADS {
+            let from = from.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("victory-texmake-{n}"))
+                .spawn(move || {
+                    crate::resource::ahead_thread();
+                    loop {
+                        // (The lock is let go before the copy is made: the
+                        // next thread takes the next view meanwhile.)
+                        let view = from.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok(view) = view else {
+                            break;
+                        };
+                        host_copy_first(&view);
+                        AHEAD_WAITING.fetch_sub(1, Relaxed);
+                    }
+                });
+            started += usize::from(spawned.is_ok());
+        }
+        (started > 0).then_some(to)
+    });
+    let Some(to) = to else {
+        return false;
+    };
+    AHEAD_WAITING.fetch_add(1, Relaxed);
+    if to.send(view.clone()).is_err() {
+        AHEAD_WAITING.fetch_sub(1, Relaxed);
+        return false;
+    }
+    true
+}
+
+/// Makes the host copy of the texture `view` shows if it has none: what
+/// [`make`] does first for such a view, for a caller that holds no lock of
+/// the heap meanwhile. Asking is a use of the texture, as it is there.
+fn host_copy_first(view: &View) {
+    crate::resource::made_apart(|| match view {
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            let _ = crate::resource::host_resource(*r as crate::object::This);
+        }
+        View::Placed(false, ..) => {
+            if let Some(View::Shader(r, _)) = placed_texture(view) {
+                let _ = crate::resource::host_resource(r as crate::object::This);
+            }
+        }
+        _ => {}
+    });
 }
 
 /// Writes of a slot with another view of the placed texture it showed,

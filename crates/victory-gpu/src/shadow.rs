@@ -2421,7 +2421,7 @@ pub(crate) fn let_go_idle() {
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
-        crate::host::retire(shadow);
+        crate::host::retire_slow(shadow);
     }
 }
 
@@ -3875,7 +3875,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     }
     let n = gone.len() as u64;
     for shadow in gone {
-        crate::host::retire(shadow);
+        crate::host::retire_slow(shadow);
     }
     n
 }

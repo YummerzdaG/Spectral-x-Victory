@@ -317,9 +317,19 @@ fn shared_budget() -> bool {
 /// being made and 759 draws and dispatches dropped a frame, among them the
 /// passes that style a character's hair and build the face, which the title
 /// runs once).
-fn wait_together() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_TOGETHER").is_some_and(|v| v == "1"))
+/// `=compute` waits together for compute pipelines only: the passes a title
+/// runs once are dispatches, and a draw that goes without its pipeline comes
+/// again in the next frame, while a frame that waits out its budget for
+/// graphics pipelines stands still (three frames of 1.3 to 2.4 s in a
+/// cutscene with 19 to 33 pipelines being made, run x2).
+fn wait_together(compute: bool) -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_PIPELINE_WAIT_TOGETHER").as_deref() {
+        Ok("1") => 2,
+        Ok("compute") => 1,
+        _ => 0,
+    });
+    mode == 2 || mode == 1 && compute
 }
 
 /// What became of the askings that found their pipeline not made, since the
@@ -456,7 +466,7 @@ fn wait(p: &Pending, frame: u64) {
     let past_total = &LOADINGS[usize::from(compute)];
     let loading = loading_left(Duration::from_millis(past_total.load(Ordering::Relaxed)));
     let budget = budget.max((if compute { LOADING_FRAME_COMPUTE } else { LOADING_FRAME }).min(loading));
-    if wait_together() {
+    if wait_together(compute) {
         return wait_as_one(p, frame, compute, budget, past_total);
     }
     // The frame the budget belongs to, and what was waited of it (or is

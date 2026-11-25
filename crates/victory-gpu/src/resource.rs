@@ -480,7 +480,7 @@ fn twin_texture(
         ..Default::default()
     };
     let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
+    // SAFETY: the description has the host layout, as in `host_texture_as`;
     // the out pointer is ours.
     let made = unsafe {
         host.device.CreateCommittedResource(
@@ -1294,6 +1294,87 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+/// Whether asking for the host copy of title texture `this` may take long:
+/// it has none yet (the asking makes it), or another thread is making it
+/// now. Never waits and makes nothing; no use of the texture.
+#[cfg(windows)]
+pub(crate) fn host_copy_pending(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || r.host.refused.load(Relaxed) {
+        return false;
+    }
+    match r.host.made.try_lock() {
+        Ok(made) => made.is_none(),
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().is_none(),
+        Err(std::sync::TryLockError::WouldBlock) => true,
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+thread_local! {
+    /// Set while this thread asks for host copies with no lock of the view
+    /// heap held ([`made_apart`]): the copies it makes are counted so.
+    static APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set on the threads of ours that make host copies ahead of the pass
+    /// of textures picked by index ([`ahead_thread`]): the copies they
+    /// make, and the time that takes them, are counted apart.
+    static AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Says that the calling thread is one of ours that makes host copies
+/// ahead of the pass (`descriptor::host::make_ahead_of`): for the counts
+/// of diagnostics builds.
+#[cfg(windows)]
+pub(crate) fn ahead_thread() {
+    #[cfg(feature = "diagnostics")]
+    AHEAD.set(true);
+}
+
+/// Whether the texture placed at `address` with the description `desc`
+/// would get its host copy made by its next use: it has no resource yet,
+/// or its resource has no host copy (and the host has refused it none).
+/// Makes nothing, waits for nothing, and is no use of the texture.
+#[cfg(windows)]
+pub(crate) fn placed_host_pending(address: u64, desc: &[u32; 14]) -> bool {
+    let mut key = *desc;
+    if !placed_filler_kept() {
+        key[1] = 0;
+        key[13] = 0;
+    }
+    let found = PLACED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(address, key))
+        .copied();
+    match found {
+        Some(r) => host_copy_pending(r as This),
+        None => true,
+    }
+}
+
+/// Whether the filler words of a placed texture's description are part of
+/// what names it (`VICTORY_PLACED_FILLER=1`, as before; see [`texture_at`]).
+#[cfg(windows)]
+fn placed_filler_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"))
+}
+
+/// Runs `ask`; diagnostics builds count the host copies it makes as made
+/// with the view heap's lock let go (`descriptor::host::host_copy_first`).
+#[cfg(windows)]
+pub(crate) fn made_apart(ask: impl FnOnce()) {
+    #[cfg(feature = "diagnostics")]
+    let before = APART.replace(true);
+    ask();
+    #[cfg(feature = "diagnostics")]
+    APART.set(before);
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -1308,6 +1389,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let clear = r
             .host
             .clear
@@ -1353,7 +1436,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc, r.host.state, clear),
+            None => host_texture_as(&r.desc, r.host.state, clear, false),
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1387,6 +1470,20 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::copystat::{C, add};
+            let ns = started.elapsed().as_nanos() as u64;
+            add(C::HostCopies, 1);
+            add(C::HostCopyNs, ns);
+            if APART.get() {
+                add(C::HostCopiesApart, 1);
+            }
+            if AHEAD.get() {
+                add(C::HostCopiesAhead, 1);
+                add(C::HostCopyAheadNs, ns);
+            }
+        }
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
@@ -1800,7 +1897,7 @@ pub(crate) fn let_go_idle() {
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            crate::host::retire_slow(host);
         }
     }
     if went > 0 {
@@ -2042,17 +2139,11 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
-#[cfg(windows)]
-fn host_texture(
-    desc: &ResourceDesc,
-    state: u32,
-    clear: *const c_void,
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    host_texture_as(desc, state, clear, false)
-}
-
-/// [`host_texture`]; `reserved`: without memory of its own, to be given
+/// `reserved`: without memory of its own, to be given
 /// tiles level by level (`crate::tiles`).
+/// (Made with `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`, a copy took as long as
+/// a zeroed one: 0.31 ms against 0.28, the wait for the card's sync object
+/// still in it, run h2. The card's zeroing is not what a copy costs.)
 #[cfg(windows)]
 fn host_texture_as(
     desc: &ResourceDesc,
@@ -2361,9 +2452,9 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
-            crate::host::retire(host);
+            crate::host::retire_slow(host);
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                crate::host::retire_slow(twin);
             }
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
@@ -2629,10 +2720,9 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // them each got a resource and a host copy of their own, on a card
     // that fills at world entry. They are not part of what a texture is.
     // `VICTORY_PLACED_FILLER=1`: kept in the key, as before.
-    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+    if !placed_filler_kept() {
         key[1] = 0;
         key[13] = 0;
     }

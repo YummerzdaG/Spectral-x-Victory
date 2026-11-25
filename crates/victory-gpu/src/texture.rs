@@ -73,9 +73,11 @@ pub(crate) struct Staging {
     /// recorded again about a second later if the card has room by then
     /// ([`upload`]).
     waiting: std::sync::atomic::AtomicU64,
-    /// The size of the buffer if it came from the pool of spare staging
-    /// buffers and goes back to it ([`staging_buffer`]); 0: a buffer of its
-    /// own, released when this is dropped.
+    /// The size of the buffer if it came from a pool and goes back to it
+    /// when the staging goes: the host's upload pool with
+    /// `VICTORY_UPLOAD_POOL=1` (`crate::host::give_upload_buffer`), else the
+    /// pool of spare staging buffers ([`staging_buffer`]); 0: a buffer of
+    /// its own, released when this is dropped.
     pooled: u64,
 }
 
@@ -486,6 +488,18 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 /// device, for a reason not found. The read in place is safe now for
 /// another reason (`crate::watch::title_memory_reading`); this switch is
 /// left to tell whether the copy was what lost the device.
+/// `VICTORY_TEXTURE_SHORT_HOLD=1` (off by default): a texture read in place
+/// is copied into this thread's read buffer while title memory is held
+/// still, and hashed and detiled after it is let go. Without it the hold
+/// lasts through the hash and the detiling, the runtime's remapping waits
+/// behind it and every other refresh behind the remapping (lod-streaming
+/// 11-25: 174 of 189 ms a frame of texture refreshes waited for title
+/// memory to hold still in the club cutscene).
+fn short_hold() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SHORT_HOLD").is_some_and(|v| v == "1"))
+}
+
 fn through_copy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
@@ -511,8 +525,12 @@ impl Drop for Staging {
         STAGED[0].fetch_sub(1, Relaxed);
         STAGED[1].fetch_sub(self.bytes, Relaxed);
         // Nothing holds the staging any more (lists keep it until they are
-        // reset, after their submission has run): its buffer is spare.
-        if self.pooled != 0 {
+        // reset, after their submission has run): its buffer is spare, for
+        // the pool it came from (`VICTORY_UPLOAD_POOL=1`: the host's upload
+        // pool; else this file's spare staging, `VICTORY_STAGING_POOL`).
+        if self.pooled != 0 && crate::host::upload_pool() {
+            crate::host::give_upload_buffer(self.buffer.clone(), self.data, self.pooled);
+        } else if self.pooled != 0 {
             let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
             if all.1 + self.pooled <= spare_most() {
                 all.1 += self.pooled;
@@ -1177,6 +1195,27 @@ impl Staging {
                 size
             });
         }
+        if short_hold() {
+            return with_read(size, |read| {
+                // SAFETY: as below; only the copy happens under `_mapped`.
+                unsafe { std::ptr::copy_nonoverlapping(self.memory, read.as_mut_ptr(), size) };
+                drop(_mapped);
+                let hash = blake3::hash(read);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                if unseen && last.hash.is_some() {
+                    self.unseen_write(last);
+                }
+                last.hash = Some(hash);
+                self.detile(read);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                size
+            });
+        }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
@@ -1617,7 +1656,8 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
             Some(&mut total),
         );
     }
-    let (buffer, data, pooled) = staging_buffer(host, total)?;
+    let (buffer, data, pooled) =
+        if crate::host::upload_pool() { host.staging_buffer(total)? } else { staging_buffer(host, total)? };
     crate::host::name(&buffer, || {
         format!(
             "staging of {resource:?} {}x{}x{} f{}",
