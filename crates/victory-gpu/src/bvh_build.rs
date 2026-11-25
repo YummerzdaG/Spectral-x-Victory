@@ -100,9 +100,12 @@ enum C {
     Updates,
     SameInput,
     Reused,
+    ReadUs,
+    StoreUs,
+    StoredBytes,
 }
 
-const NAMES: [&str; 18] = [
+const NAMES: [&str; 21] = [
     "bottom",
     "top",
     "rehydrated",
@@ -121,9 +124,12 @@ const NAMES: [&str; 18] = [
     "updates",
     "same_input",
     "reused",
+    "read_us",
+    "store_us",
+    "stored_bytes",
 ];
 
-static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+static COUNTS: [AtomicU64; 21] = [const { AtomicU64::new(0) }; 21];
 
 /// `VICTORY_BVH_REUSE=1`: a bottom level built again at the same destination
 /// from the same triangles is not built and written again, while the header
@@ -274,8 +280,11 @@ fn title(at: u64, len: usize) -> Option<Vec<u8>> {
 /// Writes `b` over title memory at `at` (pages that are not mapped are
 /// left alone).
 fn store(at: u64, b: &[u8]) {
+    let started = std::time::Instant::now();
     crate::watch::writing(at as usize, b.len());
     crate::host::write_mapped(at as *mut u8, b.as_ptr(), b.len());
+    add(C::StoreUs, started.elapsed().as_micros() as u64);
+    add(C::StoredBytes, b.len() as u64);
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -816,15 +825,32 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
             out
         });
     } else {
-        if flags & 0x4 != 0 {
+        // D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.
+        if flags & 0x20 != 0 {
             add(C::Updates, 1);
+        }
+        {
+            static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 8 && !seen.contains(&flags) {
+                seen.push(flags);
+                tracing::info!(
+                    target: "bvh",
+                    flags = format_args!("{flags:#x}"),
+                    triangles = count,
+                    geometries = n,
+                    "BVH builder: the first bottom level with these build flags"
+                );
+            }
         }
         let place = if threads() > 1 { on_workers } else { at_submission };
         place(hl, C::BottomUs, dest, size, move || {
+            let started = std::time::Instant::now();
             match triangles(&geoms) {
                 Ok(tris) => {
                     add(C::Triangles, tris.len() as u64);
                     let input = triangles_hash(&tris);
+                    add(C::ReadUs, started.elapsed().as_micros() as u64);
                     let last = LAST
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
