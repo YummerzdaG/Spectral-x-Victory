@@ -43,6 +43,8 @@ pub fn run(
     if fsr_path {
         println!("upscaler path  FidelityFX on Series X (for DLSS)");
     }
+    victory_hle::modules::controls::configure(cfg.controls.as_ref())
+        .map_err(anyhow::Error::msg)?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();

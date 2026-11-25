@@ -29,6 +29,8 @@ pub struct Config {
     pub fidelityfx_dir: Option<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
+    /// `[controls]`: keyboard and mouse bindings, read by `victory-hle`.
+    pub controls: Option<toml::Table>,
 }
 
 /// Graphics pacing and presentation settings (`[graphics]` in `victory.toml`).
@@ -192,6 +194,7 @@ struct FileConfig {
     paths: FilePaths,
     #[serde(default)]
     graphics: FileGraphics,
+    controls: Option<toml::Table>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -247,7 +250,11 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed, source, |k| std::env::var_os(k))
+        let mut parsed = parsed;
+        let controls = parsed.controls.take();
+        let mut cfg = Self::resolve(parsed, source, |k| std::env::var_os(k))?;
+        cfg.controls = controls;
+        Ok(cfg)
     }
 
     fn resolve(
@@ -304,6 +311,7 @@ impl Config {
             test_titles,
             graphics,
             source,
+            controls: None,
         })
     }
 
@@ -443,6 +451,7 @@ mod tests {
                 allow_tearing: Some(false),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let env = |k: &str| {
             matches!(
