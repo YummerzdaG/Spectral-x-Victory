@@ -137,12 +137,25 @@ pub(crate) fn pipeline(
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    save_after(if now { std::time::Duration::ZERO } else { SAVE_EVERY });
+}
+
+/// While pipelines are still being made: [`save`], at most every five
+/// minutes. Serialising holds the library, which every worker's next
+/// pipeline waits for, and a library kept across many builds is gigabytes
+/// (2.66 GB, 11-24: the workers stood at its lock most of a run's start,
+/// saved every 20 s). The queue's drain and the exit save as before.
+pub(crate) fn save_busy() {
+    save_after(std::time::Duration::from_secs(300));
+}
+
+fn save_after(every: std::time::Duration) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if !every.is_zero() && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
         *last = Some(std::time::Instant::now());
