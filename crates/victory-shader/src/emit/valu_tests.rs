@@ -3215,9 +3215,12 @@ fn build_spilled_cbv_cs(read_word_as_data: bool) -> Result<HostShader, String> {
 
 #[test]
 fn a_spilled_constant_buffer_descriptor_keeps_its_vgpr_readable() {
-    let refused = build_spilled_cbv_cs(true).expect_err("a descriptor word read as a number");
+    let refused = lower::with_descriptor_spills(|| build_spilled_cbv_cs(true))
+        .expect_err("a descriptor word read as a number");
     assert!(refused.contains("descriptor read as data"), "{refused}");
-    let shader = build_spilled_cbv_cs(false).expect("lower");
+    // Outside the last retry the spill loses the VGPR, as before.
+    assert!(build_spilled_cbv_cs(false).is_err(), "first attempt");
+    let shader = lower::with_descriptor_spills(|| build_spilled_cbv_cs(false)).expect("lower");
     let input: Vec<u32> = (0..16).map(|i| 1000 + i).collect();
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let mut ran = 0;

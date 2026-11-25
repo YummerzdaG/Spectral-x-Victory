@@ -220,6 +220,20 @@ pub fn with_mesh_pos_guard<T>(f: impl FnOnce() -> T) -> T {
 thread_local! {
     /// Set during [`with_exec_joins`] only.
     static EXEC_JOINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set during [`with_descriptor_spills`] only.
+    static DESCRIPTOR_SPILLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the spills of descriptor dwords that only descriptors read
+/// back (`resource::Resources::descriptor_spills`) keeping their lane's old
+/// value when the dword has no host value. A last retry only: a VGPR such a
+/// spill kept makes its other lanes' reads lower too, so programs that lower
+/// without it keep their form.
+pub(super) fn with_descriptor_spills<T>(f: impl FnOnce() -> T) -> T {
+    DESCRIPTOR_SPILLS.with(|j| j.set(true));
+    let r = f();
+    DESCRIPTOR_SPILLS.with(|j| j.set(false));
+    r
 }
 
 /// Runs `f` with console-flow joins that take EXEC joined at another block's
@@ -6247,13 +6261,15 @@ impl<'a> Lower<'a> {
                 // The lane given takes the scalar; the others keep their value.
                 // A descriptor dword with no host value spilled where only
                 // descriptor uses read it back (see
-                // `resource::Resources::descriptor_spills`): the lane keeps
-                // its old value, so the other lanes' spills stay readable.
+                // `resource::Resources::descriptor_spills`, last retry
+                // [`with_descriptor_spills`]): the lane keeps its old value,
+                // so the other lanes' spills stay readable.
                 let a = match s(self, 0) {
                     Err(_)
-                        if self.x.res.descriptor_spills.iter().any(|&(b, i)| {
-                            std::ptr::eq(&self.x.p.blocks[b].insts[i], inst)
-                        }) =>
+                        if DESCRIPTOR_SPILLS.with(std::cell::Cell::get)
+                            && self.x.res.descriptor_spills.iter().any(|&(b, i)| {
+                                std::ptr::eq(&self.x.p.blocks[b].insts[i], inst)
+                            }) =>
                     {
                         let Some(Operand::Vector { reg, .. }) = v.dst else {
                             return Err("a lane write");

@@ -626,9 +626,18 @@ fn emit_linked(
     // A loop latch's unrecorded EXEC join (the title's culling producers): a
     // last retry where everything else failed on a mask, so programs that
     // lower without it keep their form.
-    let l = match attempt() {
+    let full = || match attempt() {
         Err(first @ ShaderError::Unsupported { what, .. }) if what.contains("mask") => {
-            lower::with_exec_joins(attempt).map_err(|_| first)?
+            lower::with_exec_joins(attempt).map_err(|_| first)
+        }
+        l => l,
+    };
+    // Descriptor dwords spilled beside other SGPRs (see
+    // `resource::Resources::descriptor_spills`): a last retry, so programs
+    // that lower without it keep their form.
+    let l = match full() {
+        Err(first @ ShaderError::Unsupported { .. }) if !res.descriptor_spills.is_empty() => {
+            lower::with_descriptor_spills(full).map_err(|_| first)?
         }
         l => l?,
     };
