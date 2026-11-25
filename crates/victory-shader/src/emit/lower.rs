@@ -1315,6 +1315,12 @@ impl<'a> Lower<'a> {
                 let (_, half) = self.console_lane();
                 let zero = self.s.m.i32(0);
                 let upper = self.s.m.cmp(c, pred::NE, half, zero);
+                if !float {
+                    // (Integers keep fork's form: the same value, the same
+                    // DXIL as before floats crossed the halves.)
+                    let carry = self.s.m.select(c, upper, lo, zero);
+                    return Ok(self.s.m.bin(c, Bin::Add, r, carry));
+                }
                 // (A select of the sums, not of the carry: adding 0.0 would
                 // turn a lower half's -0.0 into 0.0.)
                 let carried = self.s.m.bin(c, Bin::Add, r, lo);
