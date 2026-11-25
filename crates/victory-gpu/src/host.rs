@@ -550,6 +550,9 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // `VICTORY_PIX_CAPTURE`: PIX's capturer has to be there before the device.
+    #[cfg(feature = "diagnostics")]
+    crate::pix::load();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
