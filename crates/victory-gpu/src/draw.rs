@@ -802,10 +802,16 @@ impl State {
         let address = view.as_ref().map_or(0, |view| {
             crate::descriptor::host::buffer_range(view)
                 .map(|range| range.0)
-                .or_else(|| crate::descriptor::host::acceleration_structure(view))
+                .or_else(|| crate::descriptor::host::structure_address(view))
                 .unwrap_or(0)
         });
-        if address == 0 {
+        let structure = view
+            .as_ref()
+            .and_then(crate::descriptor::host::acceleration_structure)
+            .is_some();
+        // (A structure's address held back so that every ray misses is 0 on
+        // purpose: `bvh_build::rt_miss`.)
+        if address == 0 && !(structure && crate::bvh_build::rt_miss()) {
             once!(slot, dword, view = ?view, "a shader takes the address of a buffer view that is not there: it reads 0");
         }
         // The first few distinct answers, for the log: which table place
@@ -815,10 +821,6 @@ impl State {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
             if seen.len() < 24 && !seen.contains(&(slot, dword, address)) {
                 seen.push((slot, dword, address));
-                let structure = view
-                    .as_ref()
-                    .and_then(crate::descriptor::host::acceleration_structure)
-                    .is_some();
                 tracing::info!(
                     slot,
                     dword,

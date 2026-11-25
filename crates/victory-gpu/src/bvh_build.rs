@@ -50,6 +50,35 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_BVH_BUILD").map_or(true, |v| v != "0"))
 }
 
+/// Whether every ray of the title's ray-traced passes is to miss: a
+/// ray-tracing view then gives the trace programs no structure address
+/// (`descriptor::host::structure_address`), they start at address 0 where no
+/// title memory is, and each traversal ends at its first node test. Shadow
+/// rays see nothing in the way and bounce rays reach the sky.
+///
+/// On while the builder is off (the memory a top level names is then not a
+/// scene a traversal can walk), and with `VICTORY_RT_MISS=1` whatever the
+/// builder does; `VICTORY_RT_MISS=0` hands out the address in both cases.
+///
+/// The switch, and the rule "miss unless the structures are built", are from
+/// GromX0/victory-fork 429e3e5a and df9ac61a (recipe from Xeltax/VIcky
+/// 3fb7f967, after LooperSalty, upstream #841). There each node test answers
+/// "no child" in the translated program; here the address does it, on the
+/// host, so the shader cache stays valid.
+pub fn rt_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| miss(std::env::var("VICTORY_RT_MISS").ok().as_deref(), enabled()))
+}
+
+/// [`rt_miss`] from the switch's value and whether the builder is on.
+fn miss(switch: Option<&str>, builder: bool) -> bool {
+    match switch {
+        Some("1") => true,
+        Some("0") => false,
+        _ => !builder,
+    }
+}
+
 /// Counters: what the builder did, for the log.
 #[derive(Clone, Copy)]
 enum C {
@@ -895,6 +924,17 @@ pub fn copy(list: *mut u8, dst: u64, src: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rays miss while the builder is off; the switch decides either way.
+    #[test]
+    fn rays_miss_unless_the_structures_are_built() {
+        assert!(!miss(None, true));
+        assert!(miss(None, false));
+        assert!(miss(Some("1"), true));
+        assert!(!miss(Some("0"), false));
+        assert!(!miss(Some(""), true));
+        assert!(miss(Some("yes"), false));
+    }
 
     /// The reuse key changes with any vertex, the geometry or the flags.
     #[test]

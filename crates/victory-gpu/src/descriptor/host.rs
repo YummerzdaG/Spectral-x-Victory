@@ -1803,7 +1803,7 @@ impl HostHeap {
             // (A ray-tracing view: its structure's address, as `host_word`
             // gives for one read from a table.)
             let address = view
-                .and_then(|v| buffer_range(v).map(|range| range.0).or_else(|| acceleration_structure(v)))
+                .and_then(|v| buffer_range(v).map(|range| range.0).or_else(|| structure_address(v)))
                 .unwrap_or(0);
             // SAFETY: as above, two dwords inside the mapping.
             unsafe {
@@ -2195,6 +2195,24 @@ pub(crate) fn acceleration_structure(view: &View) -> Option<u64> {
     // SAFETY: the union member of that dimension.
     let location = unsafe { desc.Anonymous.RaytracingAccelerationStructure.Location };
     (location != 0).then_some(location)
+}
+
+/// [`acceleration_structure`] as the trace programs get it: none while every
+/// ray is to miss ([`crate::bvh_build::rt_miss`]). The programs then read
+/// address 0, where no title memory is, and each traversal ends at its first
+/// node test.
+pub(crate) fn structure_address(view: &View) -> Option<u64> {
+    let address = acceleration_structure(view)?;
+    if crate::bvh_build::rt_miss() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "ray-tracing views give the trace programs no structure: every ray misses (VICTORY_RT_MISS=1, or the structure builder is off)"
+            );
+        });
+        return None;
+    }
+    Some(address)
 }
 
 /// The title memory a buffer shader or unordered access view reads: its
