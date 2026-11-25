@@ -1279,6 +1279,52 @@ fn timing() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_TIMING").is_some())
 }
 
+/// Whose work a timed group is (timing runs): the title's list, a prelude
+/// of ours before it, our compare of copies in the card's memory after the
+/// last list, and our list that sends copies' changed ranges up and hashes
+/// them (`Host::card_before`).
+#[cfg(feature = "diagnostics")]
+const OWNER_TITLE: usize = 0;
+#[cfg(feature = "diagnostics")]
+const OWNER_PRELUDE: usize = 1;
+#[cfg(feature = "diagnostics")]
+const OWNER_COMPARE: usize = 2;
+#[cfg(feature = "diagnostics")]
+const OWNER_UP: usize = 3;
+
+/// With `VICTORY_GPU_TIMING`: microseconds the card was waited for, since
+/// the last frame line, by [`OWNER_TITLE`] and the others.
+#[cfg(feature = "diagnostics")]
+static OWNER_US: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With `VICTORY_GPU_TIMING`: waits for the card to run what is on the
+/// queue (our list that `Host::card_before` just sent), on a fence of its
+/// own, and counts the wait as [`OWNER_UP`].
+#[cfg(feature = "diagnostics")]
+fn timed_idle(host: &Host) {
+    use std::sync::atomic::AtomicU64;
+    static FENCE: OnceLock<Option<(ID3D12Fence, usize)>> = OnceLock::new();
+    static VALUE: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: a fence and an event of our own, waited on only here, under
+    // the submission lock.
+    unsafe {
+        let Some((fence, event)) = FENCE.get_or_init(|| {
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+            let event = CreateEventW(None, false, false, None).ok()?;
+            Some((fence, event.0 as usize))
+        }) else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let value = VALUE.fetch_add(1, Ordering::Relaxed) + 1;
+        let event = HANDLE(*event as *mut _);
+        if host.queue.Signal(fence, value).is_ok() && fence.SetEventOnCompletion(value, event).is_ok() {
+            WaitForSingleObject(event, INFINITE);
+            OWNER_US[OWNER_UP].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Names a host object for the device-removed report, which names the
 /// allocations a page fault hit (only with device-removed data on).
 pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
@@ -1542,6 +1588,82 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 }
 "#;
+
+/// [`CARD_COMPARE`] with a group of 64 threads per piece
+/// (`VICTORY_CARD_HASH_WIDE=1`, [`wide_hash`]): each thread hashes 1 KiB
+/// of the piece (64 steps of 16 bytes, where the narrow shader's one
+/// thread takes 4,096; the last thread also the 16 bytes a piece has more
+/// when the copy's skew is not a multiple of 16), and the group's first
+/// thread folds the 64 lane hashes in lane order into the piece's hash. Another hash function than
+/// the narrow one's: the store and the compare of a run use the same one.
+pub(crate) const CARD_COMPARE_WIDE: &str = r#"
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint compare;
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 lanes[64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint id = group.x;
+    uint piece = first + id;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    uint from = lo + lane * 1024u;
+    // The last lane takes the span's end too: a copy that does not start
+    // on 16 bytes has 16 more bytes per piece than 64 lanes of 1 KiB.
+    uint to = lane == 63u ? hi : min(from + 1024u, hi);
+    uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ lane;
+    [loop]
+    for (uint at = from; at < to; at += 16u) {
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+    lanes[lane] = h;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane != 0u || id >= pieces) return;
+    uint4 f = uint4(0x27D4EB2Fu, 0xC2B2AE35u, 0x85EBCA6Bu, 0x9E3779B9u);
+    [loop]
+    for (uint l = 0u; l < 64u; l++) {
+        f = (f ^ lanes[l]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        f = f.yzwx ^ (f >> 15);
+    }
+    if (compare != 0u) {
+        differs.Store(out_at + id * 4u, any(f != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        if (compare == 2u) hashes.Store4(piece * 16u, f);
+    } else {
+        hashes.Store4(piece * 16u, f);
+    }
+}
+"#;
+
+/// Whether the hash and compare passes over copies in the card's memory
+/// run a group of 64 threads per 64 KiB piece ([`CARD_COMPARE_WIDE`],
+/// `VICTORY_CARD_HASH_WIDE=1`; off by default) instead of one thread per
+/// piece. A timing run (t3, fps-next 11-25) put our list that sends ranges
+/// up and hashes them at ~60 ms of card time a frame and the compare after
+/// the lists at ~19 ms for ~350 and ~100 passes: each narrow pass takes the
+/// time of one thread walking 64 KiB, however few its pieces.
+pub(crate) fn wide_hash() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_WIDE").is_some_and(|v| v == "1"))
+}
+
+/// The thread groups a hash or compare pass over `pieces` pieces takes.
+pub(crate) fn hash_groups(pieces: u32) -> u32 {
+    if wide_hash() { pieces } else { pieces.div_ceil(64) }
+}
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
@@ -2505,6 +2627,13 @@ fn relay_hand_back(back: &[Declared]) {
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
 fn late_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    if timing() {
+        let [title, prelude, compare, up] = OWNER_US.each_ref().map(|u| u.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+        tracing::info!(
+            "the card's time by owner per frame (timing run): the title's lists {title:.1} ms; ours: preludes {prelude:.1} ms, copies sent up and hashed {up:.1} ms, compare of copies after the last list {compare:.1} ms (each waited for alone)"
+        );
+    }
     if !late() {
         return;
     }
@@ -3022,9 +3151,10 @@ impl Host {
         // SAFETY: the source and names live through the call; the out
         // pointer is ours.
         unsafe {
+            let source = if wide_hash() { CARD_COMPARE_WIDE } else { CARD_COMPARE };
             D3DCompile(
-                CARD_COMPARE.as_ptr().cast(),
-                CARD_COMPARE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 windows::core::s!("card compare"),
                 None,
                 None,
@@ -3190,11 +3320,15 @@ impl Host {
                         for run in runs {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                            list.Dispatch(hash_groups(run.pieces), 1, 1);
                         }
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    #[cfg(feature = "diagnostics")]
+                    if timing() {
+                        timed_idle(self);
+                    }
                     Ok(())
                 })()
             };
@@ -3275,7 +3409,7 @@ impl Host {
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
+                        list.Dispatch(hash_groups(r.span.pieces), 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     list.Close()?;
@@ -4064,10 +4198,15 @@ impl Host {
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
         }
+        // Which runs have a prelude of ours before their list (timing
+        // runs time it on its own).
+        let mut preluded = Vec::with_capacity(runs.len());
         for list in runs {
             list.run_deferred(&mut batch);
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            let prelude = list.prelude();
+            preluded.push(prelude.is_some());
+            if let Some(prelude) = prelude {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -4124,21 +4263,31 @@ impl Host {
             working(was_working);
             return Some((submitted, sent));
         }
-        // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`).
+        // Diagnostics: each list on its own, timed (`VICTORY_GPU_TIMING`):
+        // a run's prelude of ours, its title list, and the compare of copies
+        // in the card's memory (ours, after the last list) each as a group,
+        // so that the card's time splits into ours and the title's.
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing() {
-            firsts
-                .iter()
-                .zip(firsts.iter().skip(1).chain([&lists.len()]))
-                .map(|(&a, &b)| &lists[a..b])
-                .collect()
+        let groups: Vec<(usize, usize, &[Option<ID3D12CommandList>])> = if timing() {
+            let mut groups = Vec::with_capacity(2 * runs.len() + 1);
+            for (i, (&a, &b)) in firsts.iter().zip(firsts.iter().skip(1).chain([&lists.len()])).enumerate() {
+                let at = a + usize::from(preluded[i]);
+                if preluded[i] {
+                    groups.push((OWNER_PRELUDE, i, &lists[a..at]));
+                }
+                groups.push((OWNER_TITLE, i, &lists[at..at + 1]));
+                if at + 1 < b {
+                    groups.push((OWNER_COMPARE, i, &lists[at + 1..b]));
+                }
+            }
+            groups
         } else {
-            vec![&lists[..]]
+            vec![(OWNER_TITLE, 0, &lists[..])]
         };
         #[cfg(not(feature = "diagnostics"))]
-        let groups = [&lists[..]];
+        let groups = [(0usize, 0usize, &lists[..])];
         submitting(2, runs.len());
-        for (i, group) in groups.iter().enumerate() {
+        for &(owner, i, group) in groups.iter() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
@@ -4159,11 +4308,14 @@ impl Host {
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
             }
-            // With timing on each group is one of `runs` (and the compare
-            // of copies in the card's memory, with the last): every
-            // command's time on the card goes to the sums by pipeline.
             #[cfg(feature = "diagnostics")]
             if timing() {
+                OWNER_US[owner].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            // With timing on each title group is one of `runs`: every
+            // command's time on the card goes to the sums by pipeline.
+            #[cfg(feature = "diagnostics")]
+            if timing() && owner == OWNER_TITLE {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
@@ -4174,7 +4326,7 @@ impl Host {
             // > 1` was the test): the two 50 ms lists of the gameplay
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
-            if timing() && started.elapsed() > std::time::Duration::from_millis(50) {
+            if timing() && owner == OWNER_TITLE && started.elapsed() > std::time::Duration::from_millis(50) {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
@@ -4183,7 +4335,7 @@ impl Host {
                     tracing::warn!("slow list command, {ms:.1} ms: {op}");
                 }
             }
-            let _ = (i, started);
+            let _ = (owner, i, started);
         }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
