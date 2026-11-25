@@ -652,6 +652,17 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// [`XMemMapPhysicalPages`] with both locks held by the caller.
 fn map_pages(physical: &mut Physical, address: *mut c_void, n: usize, pages: *const usize) -> *mut c_void {
     let base = address as usize;
+    if remap_lean() && !pages.is_null() && n > 0 {
+        // SAFETY: the title passes `n` page numbers.
+        let asked = unsafe { std::slice::from_raw_parts(pages, n) };
+        let as_it_is = asked.iter().enumerate().all(|(k, page)| {
+            physical.pages.get(page).is_some_and(|s| shown_at(physical, base + k * PAGE) == Some(s.key(0)))
+        });
+        if as_it_is {
+            victory_gpu::remap_part(20, n as u64);
+            return address;
+        }
+    }
     unmap(physical, base, n * PAGE);
     if pages.is_null() {
         return address;
@@ -680,6 +691,29 @@ fn map_pages(physical: &mut Physical, address: *mut c_void, n: usize, pages: *co
         i += run;
     }
     address
+}
+
+/// `VICTORY_REMAP_LEAN=1` (off by default): less work for the system per
+/// remapping. A page asked for at an address that already shows it is left
+/// as it is (no unmapping, no mapping), and the placeholder is split only
+/// when mapping into it fails (after one page's view is unmapped the
+/// placeholder left is that page's, and the split call does nothing but
+/// cost a call). While the title streams it remaps 1,000 to 8,000 pages a
+/// frame, and each unmapping or mapping costs 0.05 to 0.56 ms in the system
+/// (lod-streaming 11-25: 400 to 2,100 ms a frame in the club cutscene).
+fn remap_lean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_LEAN").is_some_and(|v| v == "1"))
+}
+
+/// The page `address` shows now, as [`Physical::shown`] names it.
+fn shown_at(physical: &Physical, address: usize) -> Option<(usize, usize)> {
+    physical
+        .views
+        .range(..=address)
+        .next_back()
+        .filter(|(base, (size, _))| address < **base + *size)
+        .map(|(base, (_, slice))| slice.key((address - base) / PAGE))
 }
 
 /// `VICTORY_SCATTER_ONE_LOCK=1` (off by default): a scatter call takes the
@@ -738,7 +772,10 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
     victory_gpu::remap_part(19, 1);
-    unmap(&mut physical, to, len);
+    let lean = remap_lean() && from != 0;
+    if !lean {
+        unmap(&mut physical, to, len);
+    }
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
             break;
@@ -754,8 +791,20 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
                 section: s.section.clone(),
             })
         else {
+            if lean {
+                // As without the switch: nothing of the range stays mapped
+                // past a page that has no source.
+                unmap(&mut physical, to + k, len - k);
+            }
             return false;
         };
+        if lean {
+            if shown_at(&physical, to + k) == Some(slice.key(0)) {
+                victory_gpu::remap_part(20, 1);
+                continue;
+            }
+            unmap(&mut physical, to + k, PAGE);
+        }
         if !map(&mut physical, to + k, PAGE, slice) {
             return false;
         }
@@ -770,23 +819,49 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // when the range is the whole placeholder), then maps the section
     // there; both act only on placeholders.
     let mapping = std::time::Instant::now();
-    let view = unsafe {
-        VirtualFree(
-            base as *mut c_void,
-            len,
-            MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        );
-        MapViewOfFile3(
-            slice.section.0,
-            GetCurrentProcess(),
-            base as *const c_void,
-            (slice.index * PAGE) as u64,
-            len,
-            MEM_REPLACE_PLACEHOLDER,
-            PAGE_READWRITE,
-            std::ptr::null_mut(),
-            0,
-        )
+    let split = || {
+        let splitting = std::time::Instant::now();
+        // SAFETY: acts only on a placeholder; fails harmlessly when the
+        // range is the whole placeholder.
+        unsafe {
+            VirtualFree(
+                base as *mut c_void,
+                len,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            )
+        };
+        victory_gpu::remap_part(21, splitting.elapsed().as_nanos() as u64);
+        victory_gpu::remap_part(22, 1);
+    };
+    let map_view = || {
+        // SAFETY: maps the section into a placeholder of exactly the range.
+        unsafe {
+            MapViewOfFile3(
+                slice.section.0,
+                GetCurrentProcess(),
+                base as *const c_void,
+                (slice.index * PAGE) as u64,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        }
+    };
+    let view = if remap_lean() {
+        // The placeholder is often the range already (a view of the same
+        // size was unmapped there): split only if mapping fails.
+        let view = map_view();
+        if view.Value as usize == base {
+            view
+        } else {
+            split();
+            map_view()
+        }
+    } else {
+        split();
+        map_view()
     };
     victory_gpu::remap_part(2, mapping.elapsed().as_nanos() as u64);
     victory_gpu::remap_part(15, 1);

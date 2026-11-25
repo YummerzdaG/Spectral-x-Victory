@@ -802,8 +802,10 @@ impl Drop for Remapping {
 /// views' guards opened; 12 views unmapped, 13 their bytes, 14 those larger
 /// than the range asked for (mapped again around it), 15 views mapped, 16
 /// their bytes, 17 calls that map a run of pages, 18 scatter calls, 19
-/// page-mapping copies of the card's.
-pub static REMAP_PARTS: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+/// page-mapping copies of the card's, 20 pages asked for where they
+/// already were shown, 21 splitting the placeholder alone (part of 2), 22
+/// placeholder splits asked for.
+pub static REMAP_PARTS: [std::sync::atomic::AtomicU64; 24] = [const { std::sync::atomic::AtomicU64::new(0) }; 24];
 
 /// Adds `n` to part `i` of the remapping account ([`REMAP_PARTS`]).
 pub fn remap_part(i: usize, n: u64) {

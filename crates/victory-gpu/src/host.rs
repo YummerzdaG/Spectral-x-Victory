@@ -5859,7 +5859,8 @@ impl Meter {
                      ({:.1} MB, {:.0} of them larger than the range and mapped again around it), {:.0} views mapped ({:.1} MB); \
                      ms: page table wait {:.1}, unmapping {:.1}, placeholder + mapping {:.1}, committing {:.1}, remapped() {:.1} \
                      (texture slots {:.1}, views forgotten {:.1}, in place let go {:.1}, guards wait {:.1}, guards work {:.1}), \
-                     view told {:.1} (other guards {:.1})",
+                     view told {:.1} (other guards {:.1}); {:.0} pages asked for where they already were shown; {:.0} placeholder \
+                     splits asked for ({:.1} ms of the mapping)",
                     p[17],
                     p[18],
                     p[19],
@@ -5879,7 +5880,10 @@ impl Meter {
                     ms(8),
                     ms(9),
                     ms(10),
-                    ms(11)
+                    ms(11),
+                    p[20],
+                    p[22],
+                    ms(21)
                 );
             }
             let [through, left] = [0, 1].map(|i| crate::texture::UNLOCKED[i].swap(0, Ordering::Relaxed) as f64 / frames);
