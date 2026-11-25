@@ -2638,6 +2638,30 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 /// card, by why they settled (the `WHY_` places).
 static LATE_WAITED: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
 
+/// A fill of upload memory (a constant buffer view's copy, a root view
+/// not 256-byte aligned, a texture's source footprint) that reads title
+/// memory flights' shaders may write, so the submission settles: the first
+/// time each source is seen (32 at most), its address, size and the
+/// written range it touches, to find what the title reads back each frame.
+fn fill_blocked(written: &[(usize, usize)], src: usize, len: usize) {
+    static SEEN: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() >= 32 || seen.contains(&(src, len)) {
+        return;
+    }
+    seen.push((src, len));
+    let at = written.partition_point(|r| r.1 <= src);
+    let (wfrom, wto) = written.get(at).copied().unwrap_or((0, 0));
+    let shadow = crate::shadow::find(src as u64, 1).map(|s| (s.title_start(), s.left(src as u64)));
+    tracing::warn!(
+        src = format_args!("{src:#x}"),
+        len,
+        written = format_args!("{wfrom:#x}..{wto:#x}"),
+        copy = ?shadow.map(|(a, left)| format!("starts {a:#x}, {left:#x} left from src")),
+        "a fill of upload memory reads title memory flights' shaders may write: the submission waits for them"
+    );
+}
+
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     if from >= to {
@@ -2734,6 +2758,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             fill_check::blocked(written, src, len);
+                            fill_blocked(written, src, len);
                         }
                         return Some(WHY_READ);
                     }
