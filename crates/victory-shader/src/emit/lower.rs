@@ -5616,7 +5616,48 @@ impl<'a> Lower<'a> {
                 .filter(|(s, b)| *s != site && *b == a && same(*s))
                 .find_map(|(s, _)| use_of(*s))
         };
-        let use_at = use_of(site).or_else(twin);
+        // A texture of the heap that the code only measures, beside textures it reads: the
+        // indices come from one record and the first texture's size scales the coordinates
+        // the others are sampled at (the puddle maps). Nothing uses this load's descriptor
+        // and no other load reads its address, so the loads of the same heap in the same
+        // block tell its kind, when every one of them that is read is read as an image of
+        // one dimension and none is written. The handle is this load's own, as for a twin.
+        let sibling = || {
+            let a = address?;
+            a.dynamic?;
+            if count != 8 {
+                return None;
+            }
+            let mut found: Option<((Site, u8), u8)> = None;
+            for (s, b) in &x.res.scalar {
+                if *s == site
+                    || s.0 != site.0
+                    || b.param != a.param
+                    || b.offset != a.offset
+                    || b.dynamic.is_none()
+                    || x.p.blocks[s.0].insts[s.1].name() != inst.name()
+                {
+                    continue;
+                }
+                for u in uses(*s) {
+                    let ui = &x.p.blocks[u.0.0].insts[u.0.1];
+                    let Fields::Image { dim, .. } = ui.fields else {
+                        return None;
+                    };
+                    let un = ui.name();
+                    if un.contains("store") || un.contains("atomic") || un.starts_with("image_bvh") {
+                        return None;
+                    }
+                    match found {
+                        None => found = Some((u, dim)),
+                        Some((_, d)) if d != dim => return None,
+                        Some(_) => {}
+                    }
+                }
+            }
+            found.map(|(u, _)| u)
+        };
+        let use_at = use_of(site).or_else(twin).or_else(sibling);
         let Some((at, first)) = use_at else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
             // copies its dwords and compares them, lane against first lane, and every load
