@@ -3972,6 +3972,10 @@ impl Shadow {
             if page_stale(*at, write) {
                 // (The time the copy took the page, without our echo mark.)
                 let taken = *at & !ECHO_BIT;
+                #[cfg(feature = "diagnostics")]
+                if taken != 0 && census() {
+                    self.census_again(page, from, to);
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4826,14 +4830,54 @@ thread_local! {
 /// The census's counts by copy ([`Shadow::id`]) since the last line: 0 refreshes; 1 the bytes of title memory they
 /// asked about; 2 the bytes they (and the merge under flights) brought into the copy, whole 64 KiB pages for a
 /// refresh; 3 bytes sent to the card's side; 4 ranges declared as written by shaders; 5 their bytes; 6 pieces
-/// fetched back from the card (or ranges compared on the CPU); 7 their bytes.
+/// fetched back from the card (or ranges compared on the CPU); 7 their bytes; 8 pages a refresh brought in that the
+/// copy had taken before; 9 those of them where title memory held just what the copy already had; 10 those of 9 with
+/// a 4 KiB page of zeros; 11 the bytes of 9 ([`Shadow::census_again`]).
 #[cfg(feature = "diagnostics")]
-static CENSUS: Mutex<BTreeMap<u64, [u64; 8]>> = Mutex::new(BTreeMap::new());
+static CENSUS: Mutex<BTreeMap<u64, [u64; 12]>> = Mutex::new(BTreeMap::new());
 
 /// For the census: title buffers by (start, resource) that the title made with unordered access (true) or without,
 /// told by `crate::resource` when it registers one.
 #[cfg(feature = "diagnostics")]
 static CENSUS_MADE: Mutex<BTreeMap<(u64, usize), bool>> = Mutex::new(BTreeMap::new());
+
+#[cfg(feature = "diagnostics")]
+impl Shadow {
+    /// The census ([`census`]): a refresh of `[from, to)` brings in page `page`, which the copy had taken before.
+    /// Counted, with whether title memory there holds just what the copy already has (the page is then copied for
+    /// nothing), and if so whether one of its 4 KiB pages is all zeros. That is what a page made by the refresh's
+    /// own read looks like: a 4 KiB page nothing ever touched is created by the first read of it, and the kernel's
+    /// write watch then has it as written at the next asking, which brings its 64 KiB page in once more.
+    ///
+    /// Read without the lock of the copy's CPU side (the caller holds the lock of the copy's notes): a landing may
+    /// write the copy meanwhile, and such a page then counts as changed. A copy in a GPU upload heap is not read
+    /// (that runs at tens of MB a second): its pages are only counted.
+    fn census_again(&self, page: usize, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (a, b) = ((page * PAGE).max(from).max(start), ((page + 1) * PAGE).min(to).min(end));
+        if a >= b {
+            return;
+        }
+        census_add(self.id, 8, 1);
+        if self.uploaded != 0 || self.place.is_some() {
+            return;
+        }
+        let mut title = vec![0u8; b - a];
+        if !crate::host::read_into(a as *const u8, &mut title) {
+            return;
+        }
+        // SAFETY: inside the copy's mapping, read only.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(a - start), b - a) };
+        if title[..] != *held {
+            return;
+        }
+        census_add(self.id, 9, 1);
+        census_add(self.id, 11, (b - a) as u64);
+        if title.chunks(4096).any(|piece| piece.iter().all(|&byte| byte == 0)) {
+            census_add(self.id, 10, 1);
+        }
+    }
+}
 
 /// `n` more of count `what` of [`CENSUS`] for the copy numbered `id`.
 #[cfg(feature = "diagnostics")]
@@ -4855,7 +4899,7 @@ pub(crate) fn census_made(resource: usize, start: u64, unordered: bool) {
 /// buffers, 2 in the card's memory, 4 in a GPU upload heap, 8 in place, 16 a buffer made with unordered access, 32
 /// one made without) and its counts ([`CENSUS`]).
 #[cfg(feature = "diagnostics")]
-fn census_rows() -> Vec<(u64, u64, u32, [u64; 8])> {
+fn census_rows() -> Vec<(u64, u64, u32, [u64; 12])> {
     let counts = std::mem::take(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
     let made = CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let row = |shadow: &Arc<Shadow>, unordered: Option<bool>| {
@@ -4888,14 +4932,14 @@ pub(crate) fn census_line(frames: f64) {
     let mut rows = census_rows();
     let mb = |n: u64| n as f64 / (1 << 20) as f64 / frames;
     let per = |n: u64| n as f64 / frames;
-    let mut all = [0u64; 8];
+    let mut all = [0u64; 12];
     for row in &rows {
         for (sum, n) in all.iter_mut().zip(row.3) {
             *sum += n;
         }
     }
     // The bytes brought in, by what their copy is.
-    let brought = |of: &dyn Fn(u32, &[u64; 8]) -> bool| rows.iter().filter(|r| of(r.2, &r.3)).map(|r| r.3[2]).sum::<u64>();
+    let brought = |of: &dyn Fn(u32, &[u64; 12]) -> bool| rows.iter().filter(|r| of(r.2, &r.3)).map(|r| r.3[2]).sum::<u64>();
     let share = |n: u64| if all[2] > 0 { 100.0 * n as f64 / all[2] as f64 } else { 0.0 };
     let unwritten = brought(&|_, c| c[4] == 0 && c[6] == 0);
     let without = brought(&|kind, _| kind & 32 != 0);
@@ -4906,7 +4950,9 @@ pub(crate) fn census_line(frames: f64) {
          windows; {:.0} refreshes asked about {:.0} MB and brought in {:.1} MB (whole 64 KiB pages), {:.1} MB sent up; shader \
          writes declared {:.0} times, {:.0} pieces fetched back ({:.1} MB). Of the bytes brought in: {:.1} MB ({:.0} %) in copies \
          with no shader write declared and nothing fetched in these frames; by how the title made the buffer, {:.1} MB ({:.0} %) \
-         without unordered access, {:.1} MB ({:.0} %) with it, {:.1} MB ({:.0} %) in windows outside buffers",
+         without unordered access, {:.1} MB ({:.0} %) with it, {:.1} MB ({:.0} %) in windows outside buffers. Pages \
+         brought in that their copy had taken before: {:.0} a frame; {:.0} of them ({:.2} MB) held just what the copy \
+         already had, {:.0} of those with a 4 KiB page of zeros (what a page made by the refresh's own read looks like)",
         rows.len(),
         rows.iter().filter(|r| r.2 & 2 != 0).count(),
         rows.iter().filter(|r| r.2 & 1 != 0).count(),
@@ -4925,12 +4971,17 @@ pub(crate) fn census_line(frames: f64) {
         share(with),
         mb(windows),
         share(windows),
+        per(all[8]),
+        per(all[9]),
+        mb(all[11]),
+        per(all[10]),
     );
     rows.sort_by(|a, b| b.3[2].cmp(&a.3[2]).then(b.3[3].cmp(&a.3[3])).then(a.0.cmp(&b.0)));
     for (start, len, kind, c) in rows.iter().take(30).filter(|r| r.3.iter().any(|&n| n != 0)) {
         tracing::info!(
             "  census {start:#x}+{len:#x} ({}{}{}): brought in {:.2} MB in {:.1} refreshes of {:.0} MB, sent up {:.2} MB; shader \
-             writes declared {:.1} times ({:.0} MB), {:.1} pieces fetched back ({:.2} MB)",
+             writes declared {:.1} times ({:.0} MB), {:.1} pieces fetched back ({:.2} MB); {:.1} pages brought in again, \
+             {:.1} of them with nothing new ({:.1} with a 4 KiB page of zeros)",
             if kind & 1 != 0 { "a window" } else { "a buffer" },
             if kind & 8 != 0 {
                 ", in place"
@@ -4956,6 +5007,9 @@ pub(crate) fn census_line(frames: f64) {
             mb(c[5]),
             per(c[6]),
             mb(c[7]),
+            per(c[8]),
+            per(c[9]),
+            per(c[10]),
         );
     }
 }
@@ -4988,7 +5042,7 @@ mod census_tests {
         register(p, p as u64, len as u64);
         census_made(p, p as u64, false);
         let shadow = find(p as u64, len as u64).expect("a host copy");
-        let mine = |rows: Vec<(u64, u64, u32, [u64; 8])>| rows.into_iter().find(|r| r.0 == p as u64).expect("the copy's row");
+        let mine = |rows: Vec<(u64, u64, u32, [u64; 12])>| rows.into_iter().find(|r| r.0 == p as u64).expect("the copy's row");
         // (Whatever other tests' copies counted before is taken here.)
         census_rows();
         assert_eq!(shadow.update(p, len), len);
@@ -5006,7 +5060,36 @@ mod census_tests {
         assert_eq!(row.3[1], (2 * len + PAGE) as u64, "bytes asked about");
         assert_eq!(row.3[2], (len + PAGE) as u64, "bytes brought in");
         assert_eq!((row.3[4], row.3[5]), (1, PAGE as u64), "a range declared once, however often it is named");
-        assert_eq!(mine(census_rows()).3, [0; 8], "taken by the line before");
+        assert_eq!((row.3[8], row.3[9], row.3[10]), (1, 0, 0), "one page brought in again, with new bytes");
+        assert_eq!(mine(census_rows()).3, [0; 12], "taken by the line before");
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        // The case the last three counts are for: memory of which only one byte in each 64 KiB page was ever
+        // written. The first refresh's read makes the other 4 KiB pages, the write watch then has them as written,
+        // and the next refresh brings every page in again, with nothing new in any.
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        for page in 0..4 {
+            // SAFETY: committed memory of ours.
+            unsafe { ((p + page * PAGE) as *mut u8).write(7) };
+        }
+        register(p, p as u64, len as u64);
+        let shadow = find(p as u64, len as u64).expect("a host copy");
+        let mine = |rows: Vec<(u64, u64, u32, [u64; 12])>| rows.into_iter().find(|r| r.0 == p as u64).expect("the copy's row");
+        assert_eq!(shadow.update(p, len), len);
+        assert_eq!(mine(census_rows()).3[8], 0, "the first taking is not a second one");
+        let again = shadow.update(p, len);
+        let row = mine(census_rows());
+        // (Counted as it is found: if a Windows to come no longer has such pages as written, nothing is brought in.)
+        assert_eq!(row.3[8] as usize * PAGE, again, "every page brought in again is counted");
+        assert_eq!((row.3[9], row.3[10], row.3[11] as usize), (row.3[8], row.3[8], again), "all with nothing new, and zeros in each");
+        eprintln!("pages made by the refresh's own read and brought in again: {} of 4", row.3[8]);
+        assert_eq!(shadow.update(p, len), 0, "once only");
         TEST_CENSUS.set(None);
         drop(shadow);
         unregister(p, p as u64);
