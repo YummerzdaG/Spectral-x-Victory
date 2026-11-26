@@ -2294,6 +2294,14 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize)>,
+    /// With [`declare_once`]: ranges declared written by shaders since the list last wrote
+    /// title memory (host copy, address, bytes): declaring them again would change nothing.
+    gpu_written: std::collections::HashSet<(usize, usize, usize)>,
+    /// With [`declare_once`]: scratch memory [`HostList::fill_scratch`] fills since the list
+    /// last wrote title memory (source, bytes): its host address.
+    filled: std::collections::HashMap<(usize, usize), u64>,
+    /// With [`declare_once`]: the pipelines [`HostList::bind_pipeline`] kept, by address.
+    bound: std::collections::HashSet<usize>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -2347,7 +2355,44 @@ impl Deferred {
         self.upload_bytes += size;
         self.uploads.push(buffer);
     }
+
+    /// The steps recorded last write title memory: what was brought up to date or declared
+    /// before them is not any more.
+    fn title_written(&mut self) {
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+    }
 }
+
+/// `VICTORY_DECLARE_ONCE=1` (off by default): a list says a thing once until it next writes
+/// title memory, where it said it at every draw or dispatch: the ranges its shaders write
+/// ([`HostList::defer_gpu_write`]), the scratch fills of a constant buffer bound by address
+/// ([`HostList::fill_scratch`]), the pipelines it keeps ([`HostList::bind_pipeline`]), and
+/// the render targets the host list already has (`crate::draw`'s `set_targets`).
+///
+/// Ported by hand from Neptune VE 2026-11-25l (host.rs `declare_once`, `SAID_ONCE`; draw.rs
+/// `host_targets`), which took it from avatarmanz/VIctory-7900XTX b32fb997, c96525db,
+/// ab86ef7f and ca1d519f (GPL-3.0-or-later), themselves from Belobug/VIctory-Belobug-AMD
+/// dd799aad, 84ea9c12 and 92d353f8 (by romainhedouin) and after FQY55kai/ZJOU-VICTORY
+/// acf478b8; credit to all of them. The dispatches of a frame declare the same few ranges
+/// thousands of times, each a step for the submitting thread (a flush of its copy's
+/// pending refreshes and a snapshot) and a look at every step for the plans made of them.
+pub(crate) fn declare_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DECLARE_ONCE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("lists declare writes, fills, pipelines and targets once (VICTORY_DECLARE_ONCE=1)");
+        }
+        on
+    })
+}
+
+/// Of [`declare_once`], since the start: ranges shaders write declared again and left out,
+/// scratch fills left out, settings of render targets the host list had, pipelines bound
+/// again and not kept again.
+pub(crate) static SAID_ONCE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 impl Drop for Deferred {
     fn drop(&mut self) {
@@ -7283,7 +7328,7 @@ impl HostList {
         deferred
             .copies
             .push(Step::Copy(dst as usize, src as usize, len));
-        deferred.refreshed.clear();
+        deferred.title_written();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -7320,9 +7365,54 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
+        let mut deferred = self.deferred();
+        if declare_once() {
+            // Declared once until the list next writes title memory.
+            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+            if !deferred.gpu_written.insert(key) {
+                SAID_ONCE[0].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+        deferred
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
+    }
+
+    /// The host address of `len` bytes of scratch memory that hold the title memory at
+    /// `src` as of the list's submission (a constant buffer bound by its address): with
+    /// [`declare_once`], one fill for every ask until the list next writes title memory.
+    pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
+        let once = declare_once();
+        let key = (src as usize, len as usize);
+        if once && let Some(known) = self.deferred().filled.get(&key).copied() {
+            SAID_ONCE[1].fetch_add(1, Ordering::Relaxed);
+            return Some(known);
+        }
+        let (gpu, to) = self.scratch(len)?;
+        self.defer_fill(to, src, len as usize);
+        if once {
+            self.deferred().filled.insert(key, gpu);
+        }
+        Some(gpu)
+    }
+
+    /// The list binds a pipeline: it and its root signature are kept until the list is
+    /// reset, and its name noted; with [`declare_once`] the first time only (a kept
+    /// pipeline's address names no other).
+    pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
+        if declare_once() && !self.deferred().bound.insert(pso.as_raw() as usize) {
+            SAID_ONCE[3].fetch_add(1, Ordering::Relaxed);
+            // Its name is noted already; the card meter's spans go on per bind.
+            if crate::cardmeter::pipelines() {
+                self.used_pipeline(name);
+            }
+            return;
+        }
+        self.used_pipeline(name);
+        // The title may release the pipeline before it submits the list.
+        self.keep(pso);
+        self.keep(root);
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -7650,8 +7740,9 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Run(Box::new(work)));
-        self.deferred().refreshed.clear();
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.title_written();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
