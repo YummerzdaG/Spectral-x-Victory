@@ -9751,19 +9751,25 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn vram_idle_ms_scales_with_pressure() {
         use super::vram_idle_ms;
         let gib = 1024 * 1024 * 1024;
+        // The times in force: 5000 / 2500 / 1000 unless VICTORY_VRAM_IDLE_MS gives others
+        // (a test run with the launcher's switches set).
+        let [normal, moderate, high] = super::vram_idle_times([5_000, 2_500, 1_000]);
+        if std::env::var_os("VICTORY_VRAM_IDLE_MS").is_none() {
+            assert_eq!([normal, moderate, high], [5_000, 2_500, 1_000]);
+        }
         // Normal (< 75%)
-        assert_eq!(vram_idle_ms(Some([10 * gib, 0, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([10 * gib, 7 * gib, 0, 0])), 5_000);
-        assert_eq!(vram_idle_ms(Some([100, 74, 0, 0])), 5_000);
+        assert_eq!(vram_idle_ms(Some([10 * gib, 0, 0, 0])), normal);
+        assert_eq!(vram_idle_ms(Some([10 * gib, 7 * gib, 0, 0])), normal);
+        assert_eq!(vram_idle_ms(Some([100, 74, 0, 0])), normal);
         // Moderate (75%..85%)
-        assert_eq!(vram_idle_ms(Some([100, 75, 0, 0])), 2_500);
-        assert_eq!(vram_idle_ms(Some([100, 84, 0, 0])), 2_500);
+        assert_eq!(vram_idle_ms(Some([100, 75, 0, 0])), moderate);
+        assert_eq!(vram_idle_ms(Some([100, 84, 0, 0])), moderate);
         // High (>= 85%, including over-budget)
-        assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), 1_000);
-        assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), 1_000);
+        assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), high);
+        assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), high);
         // Missing or zero budget falls back to normal
-        assert_eq!(vram_idle_ms(None), 5_000);
-        assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), 5_000);
+        assert_eq!(vram_idle_ms(None), normal);
+        assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), normal);
     }
 
     #[test]
