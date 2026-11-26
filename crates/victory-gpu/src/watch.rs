@@ -715,12 +715,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) && {
         let g = guards();
         let first = start / BLOCK;
-        g.protected.contains(&first) || g.absent.contains(&first) || (view_known() && g.viewed.contains(&first))
+        g.protected.contains(&first)
+            || g.absent.contains(&first)
+            || (view_known() && g.viewed.contains(&first))
+            || (guard_rest() > 0 && resting(first, guard_rest()))
     };
     if !known && !is_view(start, end) {
         return None;
     }
     install();
+    let rest = guard_rest();
     let mut g = guards();
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
@@ -759,6 +763,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
+            } else if rest > 0 && resting(block, rest) {
+                // It rests (`guard_rest`): written, and not guarded yet.
+                RESTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 run.get_or_insert(block);
                 continue;
@@ -769,6 +776,96 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
     }
     Some(written)
+}
+
+/// How long a block the title has just opened by a write is left open by the guards
+/// (`VICTORY_GUARD_REST=<microseconds>`; unset or `0`: guarded again at the next asking,
+/// as before).
+///
+/// Ported by hand from avatarmanz/VIctory-7900XTX 7bc7c074 (GPL-3.0-or-later), as Neptune VE
+/// 2026-11-25l carries it (watch.rs `guard_rest`, on there at 3,000), credit to both.
+///
+/// A refresh takes a block and makes it read-only while the title is still writing it: the
+/// next write faults, opens it, and the next refresh guards it again, each a change of
+/// protection behind the guards' one lock, where the recording threads stood a tenth of their
+/// time (their run ve165). A block that rests counts as written at each asking, so nothing is
+/// missed; it is guarded at the first asking after its rest. Not a block shown in other views
+/// too: a write through this one would not open theirs.
+fn guard_rest() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let us = std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if us > 0 {
+            tracing::info!(us, "a block just written rests before it is guarded again (VICTORY_GUARD_REST)");
+        }
+        us
+    })
+}
+
+/// Blocks to a part of [`REST`]: 4 GiB of addresses.
+const REST_PART: usize = 1 << 16;
+
+/// Block number -> when a write fault last opened it ([`now_us`]; 0: never), one part.
+struct RestPart([std::sync::atomic::AtomicU64; REST_PART]);
+
+/// The parts by `block / REST_PART`, made when a block of theirs first rests and kept for
+/// good (after Neptune VE's `part_of`, read without the guards' lock).
+static REST: [std::sync::atomic::AtomicPtr<RestPart>; 1 << 16] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; 1 << 16];
+
+fn rest_part(block: usize, make: bool) -> Option<&'static RestPart> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let slot = REST.get(block / REST_PART)?;
+    let mut at = slot.load(Acquire);
+    if at.is_null() {
+        if !make {
+            return None;
+        }
+        let layout = std::alloc::Layout::new::<RestPart>();
+        // SAFETY: a layout of non-zero size; zeroed memory is a valid `RestPart`.
+        let fresh = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<RestPart>();
+        if fresh.is_null() {
+            return None;
+        }
+        match slot.compare_exchange(std::ptr::null_mut(), fresh, AcqRel, Acquire) {
+            Ok(_) => at = fresh,
+            Err(other) => {
+                // SAFETY: ours alone, allocated with this layout just above.
+                unsafe { std::alloc::dealloc(fresh.cast(), layout) };
+                at = other;
+            }
+        }
+    }
+    // SAFETY: a part once made is never freed.
+    Some(unsafe { &*at })
+}
+
+/// Microseconds since the first call, and never 0.
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// A write fault opened `block`, which no other view shows.
+fn rest_note(block: usize) {
+    if let Some(part) = rest_part(block, true) {
+        part.0[block % REST_PART].store(now_us(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether `block` was opened by a write fault within the last `rest` microseconds.
+fn resting(block: usize, rest: u64) -> bool {
+    let at = rest_part(block, false).map_or(0, |part| part.0[block % REST_PART].load(std::sync::atomic::Ordering::Acquire));
+    at != 0 && now_us().wrapping_sub(at) <= rest
+}
+
+/// Blocks found written and left open as they rest, since the start.
+static RESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`RESTED`] (for tests and the log).
+#[allow(dead_code)]
+pub(crate) fn rested() -> u64 {
+    RESTED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -1242,6 +1339,14 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let mut g = remap_timed(8, guards);
     let working = std::time::Instant::now();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    if guard_rest() > 0 {
+        // What is mapped there next does not rest.
+        for block in range.clone() {
+            if let Some(part) = rest_part(block, false) {
+                part.0[block % REST_PART].store(0, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
@@ -1305,7 +1410,12 @@ fn install() {
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
+        // (Before the opening, which forgets the other views.)
+        let alone = !g.aliased.contains(&(at / BLOCK));
         if open(&mut g, at, at + 1) {
+            if alone && guard_rest() > 0 {
+                rest_note(at / BLOCK);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
