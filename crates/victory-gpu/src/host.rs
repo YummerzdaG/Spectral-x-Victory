@@ -946,6 +946,9 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     }
 }
 
+/// The card kept busy between submissions (`VICTORY_CARD_AWAKE=1`).
+pub(crate) mod awake;
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -6092,6 +6095,8 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             self.card_sent();
+            // `VICTORY_CARD_AWAKE=1`: the card's clocks kept up between submissions.
+            awake::sent(&self.device);
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
