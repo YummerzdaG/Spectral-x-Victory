@@ -1572,6 +1572,34 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// A title copy into a committed read-only page stops cleanly: no fault,
+    /// nothing written (upstream VIctory #3358, reeledMarek; its test in our
+    /// terms).
+    #[cfg(windows)]
+    #[test]
+    fn a_title_copy_into_read_only_memory_does_not_fault() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        const BLOCK: usize = 64 << 10;
+        let from = vec![0x5au8; 3 * BLOCK];
+        // SAFETY: a fresh reservation of ours.
+        let to = unsafe { VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!to.is_null());
+        // SAFETY: ours, 3 blocks.
+        unsafe { to.write_bytes(0xee, 3 * BLOCK) };
+        let mut old = 0;
+        // SAFETY: the middle block, ours.
+        assert_ne!(unsafe { VirtualProtect(to.add(BLOCK).cast(), BLOCK, PAGE_READONLY, &mut old) }, 0);
+        // SAFETY: the middle block.
+        copy_mapped(unsafe { to.add(BLOCK) }, from.as_ptr(), BLOCK, true);
+        // SAFETY: readable, ours.
+        let middle = unsafe { std::slice::from_raw_parts(to.add(BLOCK), BLOCK) };
+        assert!(middle.iter().all(|&b| b == 0xee), "a read-only title destination was written");
+        // SAFETY: ours.
+        unsafe { VirtualFree(to.cast(), 0, MEM_RELEASE) };
+    }
+
     /// Run once with VICTORY_CARD_SYNC_BATCH=0 and once with it set to 1.
     #[test]
     #[ignore = "requires a D3D12 adapter and the card hash pipeline; run alone"]
@@ -10062,7 +10090,10 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
-    if title_dst && !ask_first && !crate::texture::committed(dst, len) {
+    // (Not writable, upstream VIctory #3358, reeledMarek: a committed read-only
+    // or execute-only page would fault at the zeros below. Asked only now,
+    // after the copy failed.)
+    if title_dst && !writable(dst, len) {
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -10072,7 +10103,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if !title_dst && len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
-        read_pieces(src, dst, len);
+        read_pieces(src, dst, len, title_dst);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
@@ -10095,7 +10126,7 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
             .saturating_sub(at as usize).min(remaining);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
+            read_pieces(at, to, remaining, false);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
@@ -10105,13 +10136,14 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             unsafe { to.write_bytes(0, n) };
         } else if !read(at, to, n) {
             // A mapping may change between query and read.
-            read_pieces(at, to, n);
+            read_pieces(at, to, n, false);
         }
         offset += n;
     }
 }
 
-fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
+fn read_pieces(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
+    static ZERO_4K: [u8; 4 << 10] = [0; 4 << 10];
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
@@ -10122,12 +10154,50 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
                 if !read(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
-                    // SAFETY: inside the destination, which is mapped.
-                    unsafe { to.write_bytes(0, n) };
+                    if title_dst {
+                        // Through the kernel, as the copy itself (upstream #3358).
+                        read(ZERO_4K.as_ptr(), to, n);
+                    } else {
+                        // SAFETY: inside the host destination, which is mapped and writable.
+                        unsafe { to.write_bytes(0, n) };
+                    }
                 }
             });
         }
     });
+}
+
+/// Whether `[at, at + len)` is committed, writable memory: a title
+/// destination with read-only or unmapped pages stops [`copy_mapped`]
+/// instead of falling back to zero-filling it (upstream VIctory #3358,
+/// reeledMarek). Asked only after a failed copy (`VirtualQuery` walks the
+/// page tables).
+fn writable(at: *const u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+        PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    let mut p = at as usize;
+    let Some(end) = p.checked_add(len) else {
+        return false;
+    };
+    while p < end {
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
+        let base = info.Protect & 0xff;
+        let can_write = matches!(base, PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY);
+        if n == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 || !can_write {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= p {
+            return false;
+        }
+        p = next;
+    }
+    true
 }
 
 /// Reads title memory at `src` into `dst`; false if a page of it is not
