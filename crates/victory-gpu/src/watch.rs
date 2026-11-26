@@ -72,6 +72,12 @@ struct Journal {
     /// `k * 4096..(k + 1) * 4096` of the page). Only where the kernel's write watch answered: a page noted written
     /// any other way (the guards, our own writes) has no entry, and counts as written whole.
     sub: BTreeMap<usize, (u64, u64, u16)>,
+    /// `written` once more, as tables, for the runs of pages a reader has asked about with `VICTORY_JOURNAL_TABLES`
+    /// ([`journal_tables`]): the number of a run of [`FLAT_LEAF`] pages → for each page of the run the asking that
+    /// last found it written (0: never). A run's table is made from `written` the first time a reader wants it
+    /// ([`table`]) and kept in step by every note from then on ([`note`]): a table that is there says what `written`
+    /// says, whoever noted.
+    flat: BTreeMap<usize, Box<[u64; FLAT_LEAF]>>,
     /// Room for the kernel's answer.
     found: Vec<usize>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
@@ -90,6 +96,7 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     resets: 0,
     written: BTreeMap::new(),
     sub: BTreeMap::new(),
+    flat: BTreeMap::new(),
     found: Vec::new(),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -295,7 +302,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // (fxceless/victory-fork#410).
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        note(&mut j, page, now);
         j.sub.remove(&page);
     }
 }
@@ -339,7 +346,7 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     let now = j.asked;
     let found: Vec<usize> = j.found[..count].to_vec();
     for &at in &found {
-        j.written.insert(at / PAGE, now);
+        note(j, at / PAGE, now);
     }
     Some((now, j.resets, found))
 }
@@ -368,11 +375,11 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = j.written.insert(page, now).unwrap_or(0);
+    let before = note(j, page, now).unwrap_or(0);
     j.sub.remove(&page);
     for &other in others {
         if other != page {
-            j.written.insert(other, now);
+            note(j, other, now);
             j.sub.remove(&other);
         }
     }
@@ -446,11 +453,11 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 }
 
 /// Notes in the journal that the kernel's asking `now` found the 4 KiB page at `at` written: its 64 KiB page as
-/// written at `now`, and with [`dirty4k_kept`] which of its 4 KiB pages the asking found ([`Journal::sub`]).
+/// written at `now`, and with [`pieces_kept`] which of its 4 KiB pages the asking found ([`Journal::sub`]).
 fn note_kernel(j: &mut Journal, at: usize, now: u64) {
     let page = at / PAGE;
-    let before = j.written.insert(page, now).unwrap_or(0);
-    if !dirty4k_kept() {
+    let before = note(j, page, now).unwrap_or(0);
+    if !pieces_kept() {
         return;
     }
     let bit = 1u16 << ((at % PAGE) / KERNEL_PAGE);
@@ -514,6 +521,289 @@ pub(crate) fn dirty4k_kept() -> bool {
     dirty4k_mode() != 0
 }
 
+/// Whether the look for the title's bytes under flights' shader writes (`Shadow::merge_under_writes`) reads and
+/// compares only the 4 KiB pages the kernel found written (`VICTORY_MERGE_PIECES=1`; off by default).
+///
+/// That look read every stale 64 KiB page whole and compared it byte by byte with what the copy held: 250 to 330
+/// pages a frame (about 19 MB) for the 3 to 6 MB the title changed, 7.4 ms of the submitting thread a frame (pf32,
+/// c32, the cell). With the switch it asks the journal which 4 KiB pages hold everything written since the copy took
+/// the page ([`written_pieces`]) and looks at those alone. The record is [`Journal::sub`], the one `VICTORY_DIRTY_4K`
+/// keeps for the refreshes, read by the same rule; the journal keeps it with either switch ([`pieces_kept`]).
+///
+/// `VICTORY_MERGE_PIECES=check` ([`merge_pieces_check`]) changes nothing the card reads: the journal keeps the record
+/// and this is true, but the look stays whole and only holds what it finds against the record.
+pub(crate) fn merge_pieces() -> bool {
+    merge_pieces_mode() != 0
+}
+
+/// `VICTORY_MERGE_PIECES=check`: the look reads every stale page whole, as without the switch, and holds each run of
+/// bytes it finds changed against the 4 KiB pages [`written_pieces`] names for the page. A run outside them that the
+/// kernel does not hold as written since its last asking ([`written_since`]) is a write the switch would have left
+/// behind: counted and said (`Shadow::merge_under_writes`). For a run of the title before `=1` is trusted.
+pub(crate) fn merge_pieces_check() -> bool {
+    merge_pieces_mode() == 2
+}
+
+/// `VICTORY_MERGE_PIECES`: 0 off, 1 on, 2 check.
+fn merge_pieces_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MERGE_PIECES.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_MERGE_PIECES").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!("the look for title bytes under flights' shader writes reads only the 4 KiB pages written (VICTORY_MERGE_PIECES=1)"),
+            2 => tracing::info!(
+                "the look for title bytes under flights' shader writes stays whole and checks that what changed lies in the 4 KiB pages \
+                 the journal names (VICTORY_MERGE_PIECES=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_MERGE_PIECES` (0 off, 1 on, 2 check), for its thread only.
+    pub(crate) static TEST_MERGE_PIECES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the kernel's write watch holds the 4 KiB page at `at` as written since its bits were last asked for and
+/// reset (asked without resetting them). `None`: the memory is not write-watched. For [`merge_pieces_check`]: a
+/// byte that changed after the look's own asking is the next asking's to find, not one the record missed.
+pub(crate) fn written_since(at: usize) -> Option<bool> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let (mut found, mut count, mut granularity) = ([0usize; 1], 1usize, 0u32);
+    // SAFETY: the answer buffer holds `count` entries; nothing is reset.
+    let failed = unsafe {
+        GetWriteWatch(0, (at / KERNEL_PAGE * KERNEL_PAGE) as *const _, KERNEL_PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+    } != 0;
+    (!failed).then_some(count > 0)
+}
+
+/// The pages one table of [`Journal::flat`] holds: 256 (16 MiB of title memory, 2 KiB a table).
+const FLAT_BITS: usize = 8;
+const FLAT_LEAF: usize = 1 << FLAT_BITS;
+
+/// Notes page `page` written at asking `now`; every note of the journal goes through here. `written`, and the
+/// page's table if it has one ([`Journal::flat`]). Returns the asking that had last found the page written.
+fn note(j: &mut Journal, page: usize, now: u64) -> Option<u64> {
+    if let Some(table) = j.flat.get_mut(&(page >> FLAT_BITS)) {
+        table[page & (FLAT_LEAF - 1)] = now;
+    }
+    j.written.insert(page, now)
+}
+
+/// The table of the run of pages numbered `index` ([`Journal::flat`]), made from `written` if it is not there yet.
+fn table(j: &mut Journal, index: usize) -> &[u64; FLAT_LEAF] {
+    let Journal { flat, written, .. } = j;
+    flat.entry(index).or_insert_with(|| {
+        let mut made = Box::new([0u64; FLAT_LEAF]);
+        let first = index << FLAT_BITS;
+        for (&page, &write) in written.range(first..first + FLAT_LEAF) {
+            made[page - first] = write;
+        }
+        made
+    })
+}
+
+/// The journal's last writes of the pages `[first, last)` from its tables, a table's part at a time: `f(page,
+/// writes)` with the askings of the pages from `page` on (0: never written), until `f` says false (then false).
+fn tables_in(j: &mut Journal, first: usize, last: usize, mut f: impl FnMut(usize, &[u64]) -> bool) -> bool {
+    let mut page = first;
+    while page < last {
+        let index = page >> FLAT_BITS;
+        let end = last.min((index + 1) << FLAT_BITS);
+        let run = table(j, index);
+        if !f(page, &run[page & (FLAT_LEAF - 1)..=(end - 1) & (FLAT_LEAF - 1)]) {
+            return false;
+        }
+        page = end;
+    }
+    true
+}
+
+/// Whether refreshes read the journal from its tables (`VICTORY_JOURNAL_TABLES=1`; off by default).
+///
+/// A refresh asks the journal twice: whether anything in its range was written that its copy does not hold
+/// ([`nothing_new`]), and if so which pages ([`writes`]). Both walked `written`, a tree with every page of the range
+/// that was ever written, and the second copied all of them into a list for the refresh to go through: with the
+/// title's large buffers refreshed range by range that is about 5 GB of ranges a frame, 77,000 tree entries walked
+/// and listed for the 1,300 pages that changed (pf35, the cell: 4.7 ms of the submitting thread a frame beside the
+/// kernel's and the guards' own time). With the switch the same askings are also kept in tables ([`Journal::flat`]),
+/// read 256 pages at a stretch beside the copy's own notes: the first question is one pass over two arrays, and the
+/// second gives the refresh only the pages it has to hear of ([`newer`]), its asking made apart ([`asking`]).
+///
+/// `VICTORY_JOURNAL_TABLES=check` ([`journal_tables_check`]) changes nothing a refresh does: the tables are kept and
+/// asked, every answer is held against the tree's under the same lock, and the tree's is the one used.
+pub(crate) fn journal_tables() -> bool {
+    journal_tables_mode() != 0
+}
+
+/// `VICTORY_JOURNAL_TABLES=check`: refreshes go by the tree, as without the switch, and each answer of the tables is
+/// held against it: the "nothing new?" answer, the list a refresh would be given, and for every page of the range
+/// whether the copy would take it. Differences are counted and the first few said ([`tables_differ`]). For a run
+/// of the title before `=1` is trusted.
+pub(crate) fn journal_tables_check() -> bool {
+    journal_tables_mode() == 2
+}
+
+/// `VICTORY_JOURNAL_TABLES`: 0 off, 1 on, 2 check.
+fn journal_tables_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_JOURNAL_TABLES.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_JOURNAL_TABLES").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!("refreshes read the journal of written pages from its tables (VICTORY_JOURNAL_TABLES=1)"),
+            2 => tracing::info!(
+                "refreshes go by the journal's tree and hold its tables' answers against it (VICTORY_JOURNAL_TABLES=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_JOURNAL_TABLES` (0 off, 1 on, 2 check), for its thread only.
+    pub(crate) static TEST_JOURNAL_TABLES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// With `VICTORY_JOURNAL_TABLES`, since the last frame-rate line: "nothing new?" questions asked of the tables,
+/// lists given by [`newer`], and their entries. With `=check`, since the start: "nothing new?" answers that
+/// differed from the tree's, pages a copy would have taken by one answer and not by the other, and lists that
+/// differed from the tree's.
+pub(crate) static JOURNAL_TABLES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// `VICTORY_JOURNAL_TABLES=check`: an answer of the tables for the pages `[first, last)` was not the tree's
+/// (`which`: its count in [`JOURNAL_TABLES`]). Counted, and the first few said.
+fn tables_differ(which: usize, first: usize, last: usize) {
+    let n = JOURNAL_TABLES[which].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            "VICTORY_JOURNAL_TABLES=check: the tables' answer for title memory {:#x}..{:#x} is not the tree's ({}; {n} such so far)",
+            first * PAGE,
+            last * PAGE,
+            ["", "", "", "the answer to \"nothing new?\"", "a page the copy would take by one and not by the other", "the list of pages to hear of"][which]
+        );
+    }
+}
+
+/// With [`journal_tables`]: of the journal's last writes of `[start, end)`, the ones a copy has to hear of, as
+/// `(page, asking)` in page order. `copied` is the copy's note of when it took each page, from page `base` on
+/// (as for [`nothing_new`]). Left out: a page the copy took at or after its last write, and a page it never took
+/// (that one is taken whatever the journal says). A page whose note has the echo mark keeps its entry. So
+/// `crate::shadow::page_stale` says the same of every page with this list as with [`writes`]' whole one, a missing
+/// entry counting as "never written" there.
+///
+/// Read after the refresh's [`asking`], under the copy's lock and then the journal's ([`nothing_new`]'s order). An
+/// asking that came between the two may show here already: such a page is taken now and, noted at the refresh's own
+/// asking, once more at the next refresh.
+pub(crate) fn newer(start: usize, end: usize, base: usize, copied: &[u64]) -> Vec<(usize, u64)> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let taken = |page: usize| page.checked_sub(base).and_then(|at| copied.get(at)).copied();
+    let hear = |page: usize, write: u64| match taken(page) {
+        // (Outside the copy's notes: nothing known, the entry is given.)
+        None => true,
+        Some(at) => at & crate::shadow::ECHO_BIT != 0 || (at != 0 && write > at),
+    };
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut list = Vec::new();
+    tables_in(&mut j, first, last, |page, writes| {
+        for (k, &write) in writes.iter().enumerate() {
+            if write != 0 && hear(page + k, write) {
+                list.push((page + k, write));
+            }
+        }
+        true
+    });
+    JOURNAL_TABLES[1].fetch_add(1, Relaxed);
+    JOURNAL_TABLES[2].fetch_add(list.len() as u64, Relaxed);
+    if journal_tables_check() {
+        // The tree's whole list, as `writes` gives it, at this same moment: the entries to hear of must be the
+        // list's, and every page must be taken or left by both.
+        let whole: Vec<(usize, u64)> = j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+        if !whole.iter().copied().filter(|&(p, w)| hear(p, w)).eq(list.iter().copied()) {
+            tables_differ(5, first, last);
+        }
+        let write_in = |from: &[(usize, u64)], page: usize| from.binary_search_by_key(&page, |&(p, _)| p).map_or(0, |i| from[i].1);
+        for page in first..last {
+            if let Some(at) = taken(page)
+                && crate::shadow::page_stale(at, write_in(&whole, page)) != crate::shadow::page_stale(at, write_in(&list, page))
+            {
+                tables_differ(4, page, page + 1);
+            }
+        }
+    }
+    list
+}
+
+/// With the frame-rate lines: what the journal's tables answered per frame over `frames`, and what `=check` found.
+pub(crate) fn journal_tables_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !journal_tables() {
+        return;
+    }
+    let [asked, lists, entries] = [0, 1, 2].map(|i| JOURNAL_TABLES[i].swap(0, Relaxed) as f64 / frames);
+    let [answers, pages, differing] = [3, 4, 5].map(|i| JOURNAL_TABLES[i].load(Relaxed));
+    let tables = JOURNAL.lock().unwrap_or_else(|e| e.into_inner()).flat.len();
+    if journal_tables_check() {
+        tracing::info!(
+            "the journal's tables held against its tree per frame (VICTORY_JOURNAL_TABLES=check): {asked:.0} \"nothing new?\" \
+             questions, {lists:.0} lists of {entries:.0} entries in all; differences since the start (each must be 0): {answers} \
+             answers, {pages} pages taken by one and not the other, {differing} lists; {tables} tables ({:.1} MB)",
+            tables as f64 * (FLAT_LEAF * 8) as f64 / 1e6
+        );
+    } else {
+        tracing::info!(
+            "refreshes by the journal's tables per frame (VICTORY_JOURNAL_TABLES=1): {asked:.0} \"nothing new?\" questions, \
+             {lists:.0} lists of {entries:.0} entries in all (the tree gave every written page of the range); {tables} tables \
+             ({:.1} MB)",
+            tables as f64 * (FLAT_LEAF * 8) as f64 / 1e6
+        );
+    }
+}
+
+/// Whether the journal keeps the 4 KiB pages its kernel askings find ([`Journal::sub`]): for the refreshes
+/// ([`dirty4k_kept`]) or for the merge under flights' writes ([`merge_pieces`]).
+fn pieces_kept() -> bool {
+    dirty4k_kept() || merge_pieces()
+}
+
+/// With [`merge_pieces`]: the 4 KiB pages of the 64 KiB page numbered `page` that hold everything written to it since
+/// a host copy took it at asking `taken` (bit k: bytes `k * 4096..(k + 1) * 4096` of the page), if the journal can
+/// say so. It can when the page's last asking was the kernel's write watch ([`Journal::sub`] holds that asking's
+/// entry) and the asking before it that found the page written came no later than the copy's taking: a write after
+/// the taking was then found by that last asking (an asking between the two would be "the asking before"), and the
+/// other 4 KiB pages are as the copy took them ([`dirty4k`]'s rule, for one page). `None`: the whole page counts
+/// (written another way, taken before the earlier asking or never, or not written since the taking).
+pub(crate) fn written_pieces(page: usize, taken: u64) -> Option<u16> {
+    if !merge_pieces() || taken == 0 {
+        return None;
+    }
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let &(asked, before, bits) = j.sub.get(&page)?;
+    let last = *j.written.get(&page)?;
+    (asked == last && before <= taken && taken < asked && bits != 0).then_some(bits)
+}
+
 /// With [`dirty4k_kept`]: the entries of [`Journal::sub`] for the pages of `[start, end)`, in page order, as `(page,
 /// asking, the asking before, 4 KiB pages found)`. Empty without the switch. Read once the refresh's asking is done;
 /// an entry whose asking is not the one the refresh was given for its page (a later asking came between) is not used.
@@ -573,6 +863,22 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_as(start, end, guarded, light_for(guarded))
+}
+
+/// [`writes`] without its list: the asking alone, with whatever it had to ask of the kernel or the guards noted in
+/// the journal. For a refresh that then reads only what its copy has to hear of ([`newer`],
+/// `VICTORY_JOURNAL_TABLES`).
+pub(crate) fn asking(start: usize, end: usize, guarded: bool) -> Option<u64> {
+    let light = light_for(guarded);
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    asking_in(&mut j, first, last, guarded, light)
+}
+
+/// How an asking of [`writes`] or [`asking`] takes the light refresh ([`writes_as`]'s `light`); `guarded`: the
+/// asking allows for view memory.
+fn light_for(guarded: bool) -> u8 {
     // The light refresh: its bits kept, and asked or not, as the switch
     // says now.
     let light = if light_kept() { 1 + u8::from(light()) } else { 0 };
@@ -587,7 +893,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             );
         }
     }
-    writes_as(start, end, guarded, light)
+    light
 }
 
 /// [`writes`] with the light refresh as `light` says ([`light`]): 0, as
@@ -596,20 +902,21 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// without); 2, a range whose blocks all have their bit is answered from
 /// the journal.
 fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64, Vec<(usize, u64)>)> {
-    use windows_sys::Win32::System::Memory::GetWriteWatch;
-    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
+    let now = asking_in(j, first, last, guarded, light)?;
+    Some((now, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+}
+
+/// [`writes_as`]'s asking, under the journal's lock: the number of the asking that stands for the pages `[first,
+/// last)`, with whatever had to be asked of the kernel or the guards noted in the journal first. `None` as there.
+fn asking_in(j: &mut Journal, first: usize, last: usize, guarded: bool, light: u8) -> Option<u64> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    const WRITE_WATCH_FLAG_RESET: u32 = 1;
     // Asked ahead with the submission's other ranges: the journal has it.
     if j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return Some((
-            j.ahead_asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        return Some(j.ahead_asked);
     }
     // The light refresh: every block of the range is read-only by our hand
     // and unwritten since an asking noted it, or a hole noted for good
@@ -619,13 +926,7 @@ fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64,
     if guarded && light == 2 && published(j, first * PAGE, last * PAGE) {
         LIGHT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         j.asked += 1;
-        return Some((
-            j.asked,
-            j.written
-                .range(first..last)
-                .map(|(&p, &w)| (p, w))
-                .collect(),
-        ));
+        return Some(j.asked);
     }
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
@@ -701,7 +1002,7 @@ fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64,
         note_kernel(j, at, now);
     }
     for &page in &pages[count..] {
-        j.written.insert(page, now);
+        note(j, page, now);
         j.sub.remove(&page);
     }
     // The light refresh: the guards were asked, and what they found is
@@ -711,13 +1012,7 @@ fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64,
         LIGHT_ASKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         publish(j, &pages, first * PAGE, last * PAGE, told());
     }
-    Some((
-        now,
-        j.written
-            .range(first..last)
-            .map(|(&p, &w)| (p, w))
-            .collect(),
-    ))
+    Some(now)
 }
 
 /// Diagnostics: one in 2,048 of the askings the kernel's write watch
@@ -1317,13 +1612,32 @@ fn nothing_noted(start: usize, end: usize, base: usize, copied: &[u64]) -> bool 
     if taken.contains(&0) {
         return false;
     }
-    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     // The bits first, then the journal, both under its lock ([`published`]).
     let by_bits = !j.ahead.iter().any(|&(a, b)| a <= first && last <= b);
     if by_bits && !published(&j, first * PAGE, last * PAGE) {
         return false;
     }
-    let same = j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first]);
+    let by_map = |j: &Journal| j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first]);
+    let same = match journal_tables_mode() {
+        0 => by_map(&*j),
+        mode => {
+            // The same question, of the tables: no page's last write is after the copy took it.
+            let by_tables = tables_in(&mut j, first, last, |page, writes| {
+                writes.iter().zip(&taken[page - first..]).all(|(&write, &at)| write <= at)
+            });
+            JOURNAL_TABLES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if mode == 2 {
+                let by_map = by_map(&*j);
+                if by_map != by_tables {
+                    tables_differ(3, first, last);
+                }
+                by_map
+            } else {
+                by_tables
+            }
+        }
+    };
     if same && by_bits {
         LIGHT_ASKS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2258,6 +2572,71 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// `VICTORY_MERGE_PIECES`: the journal names a page's written 4 KiB pages only where they are everything
+    /// written since a copy took the page: the kernel's last asking found them, and nothing found the page written
+    /// between the copy's taking and that asking.
+    #[test]
+    fn written_pieces_are_given_only_where_they_are_all_that_was_written() {
+        TEST_MERGE_PIECES.set(Some(1));
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end, page) = (p, p + 2 * PAGE, p / PAGE);
+        // SAFETY: committed pages of ours.
+        let write = |piece: usize| unsafe { ((p + piece * KERNEL_PAGE + 8) as *mut u8).write(1) };
+        // A copy takes the page at this asking: nothing of it is written after.
+        let (taken, _) = writes(start, end, false).expect("watched");
+        assert_eq!(written_pieces(page, taken), None, "not written since the taking");
+        // The title writes the page's 4 KiB pages 3 and 5; the next asking finds both.
+        write(3);
+        write(5);
+        let (first, found) = writes(start, end, false).expect("watched");
+        assert!(found.contains(&(page, first)));
+        assert_eq!(written_pieces(page, taken), Some(1 << 3 | 1 << 5));
+        // A copy that never took the page takes it whole; one that took it at that asking has nothing to take.
+        assert_eq!(written_pieces(page, 0), None);
+        assert_eq!(written_pieces(page, first), None);
+        // 4 KiB page 9 is written and found by a later asking: a copy taken between the two askings has that one to
+        // take; a copy taken before both takes the whole page (the journal no longer says what the first found).
+        write(9);
+        let (second, _) = writes(start, end, false).expect("watched");
+        assert_eq!(written_pieces(page, first), Some(1 << 9));
+        assert_eq!(written_pieces(page, taken), None);
+        // A write the journal hears of by the page alone (ours, through a view of our own): the whole page.
+        let (_, own) = wrote_own(page, &[]);
+        assert_eq!(written_pieces(page, second), None);
+        // After it the kernel finds 4 KiB page 1: a copy that took the page at our own write has that one to take,
+        // an older copy the whole page (our write came between).
+        write(1);
+        let (third, _) = writes(start, end, false).expect("watched");
+        assert!(third > own);
+        assert_eq!(written_pieces(page, own), Some(1 << 1));
+        assert_eq!(written_pieces(page, second), None);
+        // The second 64 KiB page was never written.
+        assert_eq!(written_pieces(page + 1, taken), None);
+        // `=check`: the journal answers as with `=1` (the look then stays whole and holds what it finds against it).
+        TEST_MERGE_PIECES.set(Some(2));
+        assert!(merge_pieces() && merge_pieces_check());
+        assert_eq!(written_pieces(page, own), Some(1 << 1));
+        // The kernel holds a 4 KiB page as written from its write until the next asking, and says so without a reset.
+        assert_eq!(written_since(p + 2 * KERNEL_PAGE), Some(false));
+        write(2);
+        assert_eq!(written_since(p + 2 * KERNEL_PAGE + 100), Some(true));
+        assert_eq!(written_since(p + 2 * KERNEL_PAGE + 100), Some(true), "asked without a reset");
+        assert_eq!(written_since(p + 6 * KERNEL_PAGE), Some(false));
+        let plain = vec![0u8; PAGE];
+        assert_eq!(written_since(plain.as_ptr() as usize), None, "memory that is not write-watched");
+        // Without the switch: never.
+        TEST_MERGE_PIECES.set(Some(0));
+        assert!(!merge_pieces() && !merge_pieces_check());
+        assert_eq!(written_pieces(page, own), None);
+        TEST_MERGE_PIECES.set(None);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
     /// A kernel read into a guarded view block fails; opened first, it
     /// lands and the block counts as written.
     #[test]
@@ -3097,6 +3476,119 @@ mod tests {
         assert!(!nothing_noted(one, one + SIZE, base, &[first, first]), "the journal has the write");
         assert!(nothing_noted(one, one + SIZE, base, &[first, second]));
         drop_views(section, &[one, two], SIZE);
+    }
+
+    /// `VICTORY_JOURNAL_TABLES`: the "nothing new?" answer is the same from the journal's tables as from its tree,
+    /// for tables made from the tree when first asked for and kept in step by notes made with the switch off.
+    #[test]
+    fn nothing_new_is_answered_the_same_from_the_tables() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _turn = light_turn();
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        let base = one / PAGE;
+        let differences = || [3, 4, 5].map(|i| JOURNAL_TABLES[i].load(Relaxed));
+        let before = differences();
+        // Noted with the switch off: the tree alone has it.
+        TEST_JOURNAL_TABLES.set(Some(0));
+        let (first, _) = writes_as(one, one + SIZE, true, 2).expect("a view");
+        for mode in [1, 2] {
+            TEST_JOURNAL_TABLES.set(Some(mode));
+            assert!(nothing_noted(one, one + SIZE, base, &[first, first]), "mode {mode}: both pages taken at the asking that found them");
+            assert!(!nothing_noted(one, one + SIZE, base, &[first, first - 1]), "mode {mode}: a page taken before its write was found");
+            assert!(!nothing_noted(one, one + SIZE, base, &[first, 0]), "mode {mode}: a page never taken");
+        }
+        // A write found with the switch off again: the tables follow.
+        TEST_JOURNAL_TABLES.set(Some(0));
+        // SAFETY: the first view, read-write once the handler has opened it.
+        unsafe { ((one + BLOCK + 8) as *mut u8).write_volatile(1) };
+        let (second, _) = writes_as(one, one + SIZE, true, 2).expect("a view");
+        for mode in [1, 2] {
+            TEST_JOURNAL_TABLES.set(Some(mode));
+            assert!(!nothing_noted(one, one + SIZE, base, &[first, first]), "mode {mode}: the journal has the write");
+            assert!(nothing_noted(one, one + SIZE, base, &[first, second]), "mode {mode}");
+        }
+        assert_eq!(differences(), before, "the tables' answers were the tree's");
+        TEST_JOURNAL_TABLES.set(None);
+        drop_views(section, &[one, two], SIZE);
+    }
+
+    /// `VICTORY_JOURNAL_TABLES`: a refresh is given the pages its copy has to hear of and no others, across tables
+    /// and from tables made late, and the copy then takes the same pages as with the tree's whole list.
+    #[test]
+    fn the_tables_give_a_copy_the_pages_it_has_to_hear_of() {
+        use crate::shadow::{ECHO_BIT, page_stale};
+        use std::sync::atomic::Ordering::Relaxed;
+        const PAGES: usize = 600;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGES * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end, base) = (p, p + PAGES * PAGE, p / PAGE);
+        // SAFETY: committed pages of ours.
+        let write = |page: usize| unsafe { ((p + page * PAGE + 8) as *mut u8).write(1) };
+        // The pages a copy with the notes `copied` takes, by `crate::shadow`'s rule, given a list of last writes.
+        let takes = |list: &[(usize, u64)], copied: &[u64]| -> Vec<usize> {
+            (0..PAGES)
+                .filter(|&k| {
+                    let write = list.binary_search_by_key(&(base + k), |&(q, _)| q).map_or(0, |i| list[i].1);
+                    page_stale(copied[k], write)
+                })
+                .collect()
+        };
+        let differences = || [3, 4, 5].map(|i| JOURNAL_TABLES[i].load(Relaxed));
+        let before = differences();
+        // With the switch off, so that the tree alone has them: an asking, then five pages written and found.
+        TEST_JOURNAL_TABLES.set(Some(0));
+        let (a0, _) = writes(start, end, false).expect("watched");
+        for page in [0, 255, 256, 300, 599] {
+            write(page);
+        }
+        let (a1, whole) = writes(start, end, false).expect("watched");
+        // A copy that took every page at the first asking, but page 300 never, and page 599 by an echo of the second.
+        let mut copied = vec![a0; PAGES];
+        copied[300] = 0;
+        copied[599] = a1 | ECHO_BIT;
+        for mode in [1, 2] {
+            TEST_JOURNAL_TABLES.set(Some(mode));
+            let list = newer(start, end, base, &copied);
+            assert_eq!(list, [(base, a1), (base + 255, a1), (base + 256, a1), (base + 599, a1)], "mode {mode}");
+            assert_eq!(takes(&list, &copied), [0, 255, 256, 300], "mode {mode}");
+            assert_eq!(takes(&list, &copied), takes(&whole, &copied), "mode {mode}");
+        }
+        // The copy takes them. With the switch off again page 7 is written and found: the tables follow.
+        for k in [0, 255, 256, 300] {
+            copied[k] = a1;
+        }
+        TEST_JOURNAL_TABLES.set(Some(0));
+        write(7);
+        let (a2, whole) = writes(start, end, false).expect("watched");
+        for mode in [1, 2] {
+            TEST_JOURNAL_TABLES.set(Some(mode));
+            let list = newer(start, end, base, &copied);
+            assert_eq!(list, [(base + 7, a2), (base + 599, a1)], "mode {mode}");
+            assert_eq!(takes(&list, &copied), [7], "mode {mode}");
+            assert_eq!(takes(&list, &copied), takes(&whole, &copied), "mode {mode}");
+            // Parts of the range, starting and ending inside tables.
+            assert_eq!(newer(start + 5 * PAGE, start + 300 * PAGE, base, &copied), [(base + 7, a2)], "mode {mode}");
+            assert!(newer(start + 8 * PAGE, start + 599 * PAGE, base, &copied).is_empty(), "mode {mode}");
+        }
+        // The asking alone finds a write and notes it, in the tree and in the tables.
+        TEST_JOURNAL_TABLES.set(Some(1));
+        write(511);
+        let a3 = asking(start, end, false).expect("watched");
+        assert!(a3 > a2);
+        assert_eq!(newer(start + 500 * PAGE, start + 520 * PAGE, base, &copied), [(base + 511, a3)]);
+        // A write of ours, noted by the page alone, reaches its table too.
+        let (_, own) = wrote_own(base + 400, &[]);
+        assert_eq!(newer(start + 399 * PAGE, start + 402 * PAGE, base, &copied), [(base + 400, own)]);
+        TEST_JOURNAL_TABLES.set(Some(2));
+        assert_eq!(newer(start, end, base, &copied).len(), 4);
+        assert_eq!(differences(), before, "the tables' answers were the tree's");
+        TEST_JOURNAL_TABLES.set(None);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
     /// A range's bits are all of its blocks', whatever lies beside them.

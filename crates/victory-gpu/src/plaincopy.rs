@@ -78,6 +78,67 @@ pub(crate) fn on() -> bool {
 /// [`LEAST`] bytes made in place ([`copy_short`]).
 static COUNT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Whether [`COUNT`] is kept by each thread and added to the shared counts every 512 of its copies
+/// (`VICTORY_COUNTS_BY_THREAD=1`; off by default), and a submission's steps that are never timed read no clock
+/// (`crate::host`, `run_deferred`).
+///
+/// pf35 (the launcher's set, the cell): the submitting thread spends 1.9 ms a frame in the locked add of these counts,
+/// right behind each of its 13,500 copies a frame (the processor ends every store of the copy before a locked
+/// instruction goes on; the thread that lands shader writes counts here too), and 0.7 ms reading the clock at each
+/// of its 20,000 to 40,000 steps, most of them refreshes that are only noted and whose time is never used. Neither
+/// changes what is copied; the line of the copies in place may lag by up to 511 copies a thread.
+pub(crate) fn counts_by_thread() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COUNTS_BY_THREAD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_COUNTS_BY_THREAD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "the copies' counts are kept by thread, and the steps of a submission that are not timed read no clock \
+                 (VICTORY_COUNTS_BY_THREAD=1)"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`counts_by_thread`], for its thread only.
+    static TEST_COUNTS_BY_THREAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// This thread's part of [`COUNT`] not yet added to it, and its counts since it last was ([`count`]).
+    static MINE: std::cell::Cell<([u64; 6], u32)> = const { std::cell::Cell::new(([0; 6], 0)) };
+}
+
+/// `n` more of [`COUNT`]'s count `i`: added there at once, or with [`counts_by_thread`] kept by the thread until
+/// its 512th count since the last time.
+fn count(i: usize, n: u64) {
+    if !counts_by_thread() {
+        COUNT[i].fetch_add(n, Relaxed);
+        return;
+    }
+    MINE.with(|mine| {
+        let (mut counts, mut since) = mine.get();
+        counts[i] += n;
+        since += 1;
+        if since >= 512 {
+            for (shared, own) in COUNT.iter().zip(&mut counts) {
+                if *own != 0 {
+                    shared.fetch_add(std::mem::take(own), Relaxed);
+                }
+            }
+            since = 0;
+        }
+        mine.set((counts, since));
+    });
+}
+
 /// The fewest bytes copied in place. A read of a byte or a word is how the
 /// layer ASKS whether a page is there (a texture's first page, a record):
 /// it is expected to fail, and a failed kernel read costs a microsecond
@@ -190,19 +251,19 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
         return false;
     }
     if len < LEAST {
-        COUNT[4].fetch_add(1, Relaxed);
+        count(4, 1);
         return false;
     }
     if faulted_lately(from as usize, len) {
-        COUNT[3].fetch_add(1, Relaxed);
+        count(3, 1);
         return false;
     }
     let whole = guarded(to, from, len);
     if whole {
-        COUNT[0].fetch_add(1, Relaxed);
-        COUNT[1].fetch_add(len as u64, Relaxed);
+        count(0, 1);
+        count(1, len as u64);
     } else {
-        COUNT[2].fetch_add(1, Relaxed);
+        count(2, 1);
         note_fault(from as usize, len);
     }
     whole
@@ -225,14 +286,14 @@ pub(crate) fn copy_short(to: *mut u8, from: *const u8, len: usize) -> bool {
         return false;
     }
     if faulted_lately(from as usize, len) {
-        COUNT[3].fetch_add(1, Relaxed);
+        count(3, 1);
         return false;
     }
     let whole = guarded(to, from, len);
     if whole {
-        COUNT[5].fetch_add(1, Relaxed);
+        count(5, 1);
     } else {
-        COUNT[2].fetch_add(1, Relaxed);
+        count(2, 1);
         note_fault(from as usize, len);
     }
     whole
@@ -267,6 +328,31 @@ mod tests {
     };
 
     const PAGE: usize = 4096;
+
+    /// With `VICTORY_COUNTS_BY_THREAD` a thread's counts reach the shared ones at its 512th, whole.
+    #[test]
+    fn a_threads_counts_are_added_every_512() {
+        // (Nothing else moves these counts in tests: the copies in place are off, and the tests below call
+        // `guarded` itself.)
+        TEST_COUNTS_BY_THREAD.set(Some(true));
+        let shared = || [COUNT[1].load(Relaxed), COUNT[4].load(Relaxed)];
+        let before = shared();
+        for _ in 0..255 {
+            count(4, 1);
+            count(1, 1000);
+        }
+        count(4, 1);
+        assert_eq!(shared(), before, "511 counts: still the thread's own");
+        count(1, 1000);
+        assert_eq!(shared(), [before[0] + 256_000, before[1] + 256], "the 512th: all of them");
+        count(4, 1);
+        assert_eq!(shared(), [before[0] + 256_000, before[1] + 256]);
+        // Without the switch: at once.
+        TEST_COUNTS_BY_THREAD.set(Some(false));
+        count(4, 1);
+        assert_eq!(shared()[1], before[1] + 257);
+        TEST_COUNTS_BY_THREAD.set(None);
+    }
 
     #[test]
     fn memory_that_is_there_is_copied() {
