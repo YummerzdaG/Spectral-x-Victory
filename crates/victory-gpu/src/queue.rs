@@ -136,13 +136,33 @@ fn present_behind() -> bool {
 /// the queue `this` holds. False if it has to run the old way.
 #[cfg(windows)]
 fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool {
-    if this.is_null() || planes == 0 || PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
+    if this.is_null() || planes == 0 {
         return false;
+    }
+    if PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
+        if !present_waits_prev() {
+            REFUSED_HELD.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        // Nothing of ours is locked here: our thread is free to run the
+        // line and show the frame before. The texture's state is read
+        // after this, so it is the state at the moment the present is sent.
+        let began = std::time::Instant::now();
+        let shown = wait_for_none(&PREV_SHOWN, &PRESENTS_HELD, PREV_WAIT);
+        let waited = began.elapsed().as_micros() as u64;
+        PREV_WAITS.fetch_add(1, Ordering::Relaxed);
+        PREV_WAIT_US.fetch_add(waited, Ordering::Relaxed);
+        PREV_WAIT_MAX_US.fetch_max(waited, Ordering::Relaxed);
+        if !shown {
+            REFUSED_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
     }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
     // A frame that is saved or listed is read back at once.
     #[cfg(feature = "diagnostics")]
     if crate::capture::wanted(frame) || crate::capture::listed(frame) {
+        REFUSED_CAPTURED.fetch_add(1, Ordering::Relaxed);
         return false;
     }
     // SAFETY: the title passes `planes` plane descriptions.
@@ -170,8 +190,98 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     if sent {
         PRESENTS_BEHIND.fetch_add(1, Ordering::Relaxed);
         wake();
+    } else {
+        REFUSED_EMPTY.fetch_add(1, Ordering::Relaxed);
     }
     sent
+}
+
+/// Presents [`send_behind`] refused because the present before was still
+/// in a line (with [`present_waits_prev`]: none, they wait instead).
+#[cfg(windows)]
+static REFUSED_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// Presents [`send_behind`] refused because their queue's line was empty.
+#[cfg(windows)]
+static REFUSED_EMPTY: AtomicU64 = AtomicU64::new(0);
+
+/// Presents [`send_behind`] refused because the frame is saved or listed
+/// (counted in builds that can save frames only).
+#[cfg(windows)]
+static REFUSED_CAPTURED: AtomicU64 = AtomicU64::new(0);
+
+/// With [`present_waits_prev`]: presents refused because the present
+/// before was not shown within [`PREV_WAIT`].
+#[cfg(windows)]
+static REFUSED_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// With [`present_waits_prev`]: the waits for the present before, those
+/// that timed out too.
+#[cfg(windows)]
+static PREV_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// The time of those waits in microseconds, all of them together.
+#[cfg(windows)]
+static PREV_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// The longest of those waits in microseconds.
+#[cfg(windows)]
+static PREV_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+/// Told when our thread has shown a held present ([`present_waits_prev`]).
+#[cfg(windows)]
+static PREV_SHOWN: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+/// The longest a present waits for the one before it
+/// ([`present_waits_prev`]); then it runs the old way.
+#[cfg(windows)]
+const PREV_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a present that finds the one before it still in a line waits
+/// until our thread has shown that one, and then goes behind the line
+/// itself (`VICTORY_PRESENT_WAIT_PREV=1`; off by default; means something
+/// with [`present_behind`] only).
+///
+/// Without it such a present runs the old way: the lines first, on the
+/// title's thread, then itself. With it the title's thread stands until
+/// the frame before is shown, [`PREV_WAIT`] at most, and after that time
+/// runs the old way as before, so a line that does not move is still
+/// forced.
+#[cfg(windows)]
+fn present_waits_prev() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PRESENT_WAIT_PREV").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a present waits for the one before it to be shown, 250 ms at most, instead of running the old way (VICTORY_PRESENT_WAIT_PREV=1)");
+        }
+        on
+    })
+}
+
+/// Stands until `held` is zero, `limit` at most: whether it is zero.
+/// Whoever lowers `held` tells `told` after it ([`tell_none`]).
+#[cfg(windows)]
+fn wait_for_none(told: &(std::sync::Mutex<()>, std::sync::Condvar), held: &AtomicU64, limit: std::time::Duration) -> bool {
+    let began = std::time::Instant::now();
+    let mut guard = lock(&told.0);
+    loop {
+        if held.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        let Some(left) = limit.checked_sub(began.elapsed()) else {
+            return false;
+        };
+        guard = told.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// Wakes who stands in [`wait_for_none`]. Its lock is taken and given back
+/// first, so a waiter that has just looked at the count is asleep by now.
+#[cfg(windows)]
+fn tell_none(told: &(std::sync::Mutex<()>, std::sync::Condvar)) {
+    drop(lock(&told.0));
+    told.1.notify_all();
 }
 
 /// Presents sent behind their queue's line since the start
@@ -911,6 +1021,9 @@ fn release_held_now(all: bool) {
                             }
                         }
                         PRESENTS_HELD.fetch_sub(1, Ordering::Relaxed);
+                        if present_waits_prev() {
+                            tell_none(&PREV_SHOWN);
+                        }
                     }
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
@@ -1352,6 +1465,26 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             "presents sent behind their queue's line so far (VICTORY_ASYNC_PRESENT=1); the others ran the old way"
         );
     }
+    // Why the others ran the old way, as often as the line above (and
+    // where this present was not sent behind: every 512 frames).
+    #[cfg(windows)]
+    if present_behind()
+        && if sent_behind { PRESENTS_BEHIND.load(Ordering::Relaxed).is_multiple_of(512) } else { frame.is_multiple_of(512) }
+    {
+        let waits = PREV_WAITS.load(Ordering::Relaxed);
+        tracing::info!(
+            frame,
+            behind = PRESENTS_BEHIND.load(Ordering::Relaxed),
+            earlier_still_held = REFUSED_HELD.load(Ordering::Relaxed),
+            line_empty = REFUSED_EMPTY.load(Ordering::Relaxed),
+            saved_or_listed = REFUSED_CAPTURED.load(Ordering::Relaxed),
+            wait_timed_out = REFUSED_TIMED_OUT.load(Ordering::Relaxed),
+            waits,
+            wait_mean_us = PREV_WAIT_US.load(Ordering::Relaxed).checked_div(waits).unwrap_or(0),
+            wait_max_us = PREV_WAIT_MAX_US.load(Ordering::Relaxed),
+            "presents refused behind their queue's line so far, by reason; the waits are for the present before (VICTORY_PRESENT_WAIT_PREV=1)"
+        );
+    }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -1581,6 +1714,28 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wait_for_no_held_present_ends_when_told_or_at_its_limit() {
+        use std::time::Duration;
+        static TOLD: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        assert!(wait_for_none(&TOLD, &HELD, Duration::ZERO), "nothing held: no wait");
+        HELD.store(1, Ordering::Relaxed);
+        let began = std::time::Instant::now();
+        assert!(!wait_for_none(&TOLD, &HELD, Duration::from_millis(30)), "still held at the limit");
+        assert!(began.elapsed() >= Duration::from_millis(30));
+        let shows = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            HELD.fetch_sub(1, Ordering::Relaxed);
+            tell_none(&TOLD);
+        });
+        let began = std::time::Instant::now();
+        assert!(wait_for_none(&TOLD, &HELD, Duration::from_secs(20)), "shown: the wait ends");
+        assert!(began.elapsed() < Duration::from_secs(10), "and at once, not at the limit");
+        shows.join().unwrap();
+    }
 
     #[cfg(windows)]
     #[test]
