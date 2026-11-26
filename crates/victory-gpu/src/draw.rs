@@ -31,7 +31,7 @@ use crate::pipeline::host::HostPipeline;
 /// shader picks by index from it, and descriptor number -> first
 /// declaration. A draw read all of that from the list again for every table
 /// (filters, collects and searches; ~4,800 draws a frame in the cell).
-/// `VICTORY_TABLE_PLAN=0`: as before ([`State::tables`]).
+/// Off in the c27 stack (`VICTORY_TABLE_PLAN=1`: on; else as before, [`State::tables`]).
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
     /// The table entries in declaration order: (group, entry in it).
@@ -91,11 +91,11 @@ impl TableGroup {
     }
 }
 
-/// `VICTORY_TABLE_PLAN=0`: a draw's tables worked out from the used-resource
+/// Unless `VICTORY_TABLE_PLAN=1` (the c27 stack: off by default): a draw's tables worked out from the used-resource
 /// list each time, as before [`TablePlan`].
 fn table_plan_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_PLAN").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_PLAN").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A root argument as the title set it.
@@ -3182,7 +3182,7 @@ impl State {
     }
 
     /// [`State::tables`] from the stage's [`TablePlan`]: the same tables,
-    /// made the same way (`VICTORY_TABLE_PLAN=0`: that one).
+    /// made the same way (`VICTORY_TABLE_PLAN=1`; else that one).
     pub(crate) fn tables_planned(&mut self, list: &HostList, plan: &TablePlan, compute: bool) -> Vec<(u8, u32)> {
         // Tables made afresh: one holding constants, or one reaching past a
         // host heap smaller than the title's (the host's limit, 1,000,000
