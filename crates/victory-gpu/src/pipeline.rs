@@ -844,6 +844,12 @@ pub(crate) mod host;
 #[cfg(windows)]
 mod library;
 
+/// Where the pipeline library and its lists are kept (`crate::sampler_order`).
+#[cfg(windows)]
+pub(crate) fn library_dir() -> Option<&'static std::path::PathBuf> {
+    library::dir()
+}
+
 /// Host pipelines created and loaded from the library since the start
 /// (`crate::framelog`).
 #[cfg(windows)]
