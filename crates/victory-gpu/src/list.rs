@@ -198,6 +198,26 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// The list's submission has run on the card: its dynamic descriptor
+    /// slots are given back now, not when the list is buried
+    /// ([`crate::host`]'s bury lag, 16 submissions on). Sent-ahead flights
+    /// held their slots that long, which can run NVIDIA's pool out in
+    /// heavier scenes than the cell (after codec-d/cool_fox f4b48ad766,
+    /// `VICTORY_TABLES_ON_LAND=1`; off by default).
+    pub(crate) fn release_tables(&mut self) {
+        if tables_on_land() {
+            self._state.tables_done();
+        }
+    }
+}
+
+/// `VICTORY_TABLES_ON_LAND=1`: a landed flight's lists give their
+/// descriptor tables back at once ([`Detached::release_tables`]).
+#[cfg(windows)]
+fn tables_on_land() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLES_ON_LAND").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// A host list that has run and waits to be used again, and the bytes of

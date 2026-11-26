@@ -5462,7 +5462,7 @@ impl Host {
         let mut landed = Vec::new();
         for item in items {
             match item {
-                Late::Run(flight) => {
+                Late::Run(mut flight) => {
                     last = flight.number;
                     if !told {
                         for &i in &flight.order {
@@ -5471,6 +5471,9 @@ impl Host {
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
+                    }
+                    for list in &mut flight.lists {
+                        list.release_tables();
                     }
                     landed.push((flight.lists, flight.order));
                 }
@@ -5910,13 +5913,16 @@ impl Host {
             let mut landed = Vec::new();
             for item in items {
                 match item {
-                    Late::Run(flight) => {
+                    Late::Run(mut flight) => {
                         last = flight.number;
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
+                        }
+                        for list in &mut flight.lists {
+                            list.release_tables();
                         }
                         landed.push((flight.lists, flight.order));
                     }
