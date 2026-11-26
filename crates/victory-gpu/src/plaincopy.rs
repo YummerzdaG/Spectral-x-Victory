@@ -157,6 +157,10 @@ static RECENT: [std::sync::atomic::AtomicUsize; 1024] = [const { std::sync::atom
 static EMPTIED: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
+    // (With `VICTORY_TICK_CLOCK`: by the processor's tick counter. One clock or the other for the whole run.)
+    if let Some(ms) = crate::ticks::millis() {
+        return ms;
+    }
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
