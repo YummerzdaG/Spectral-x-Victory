@@ -114,7 +114,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_max_wave, set_host_max_wave};
+pub use lower::{host_max_wave, plain_floats, set_host_max_wave, with_plain_floats};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_ADDRESSES, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_STRIDES_DWORDS, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS, set_view_heap_limit, view_heap_limit,
@@ -168,6 +168,13 @@ pub fn group_sync() -> u8 {
         Some("1") => 1,
         _ => 2,
     })
+}
+
+/// `VICTORY_WAVE_IDIOM_FIRST=1`: see [`emit`]. Part of the translation: the shader cache
+/// keys on it (`victory-gpu`'s does).
+pub fn wave_idiom_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_IDIOM_FIRST").is_some_and(|v| v == "1"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -380,9 +387,109 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let r = emit_forms(c, native, p, st, io, res);
+    // `VICTORY_WAVE_PAIRS` (`1` or `last`): a console wave64 compute program on a host of
+    // 32-lane waves that no form above gives the host (it still asks for 64-lane waves, or
+    // does not translate): once more in the paired form, each console wave run by one host
+    // wave ([`paired`]).
+    let refused = match &r {
+        Ok((_, wave)) => *wave == Some(64),
+        Err(e) => matches!(e, ShaderError::Unsupported { .. }),
+    };
+    if refused && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 && pairs_mode() != 0 {
+        let again = paired(c, native, p, io, res);
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &again {
+                Ok((_, wave)) => eprintln!("WAVE64-RETRY paired lanes: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-RETRY paired lanes: {e}"),
+            }
+        }
+        if let Ok((shader, _)) = again {
+            return Ok(shader);
+        }
+        // (what the refused attempt left behind)
+        lower::take_needs();
+    }
+    r.map(|(shader, _)| shader)
+}
+
+/// `VICTORY_WAVE_PAIRS`: console wave64 compute programs on a host of 32-lane waves may take the
+/// paired form ([`paired`]): one host wave for each console wave, each thread two of its
+/// lanes; exact, and no barrier stands in a branch.
+/// - `last` (2): only a program no other form gives the host (it asks for 64-lane waves, which
+///   a 32-lane host refuses, or it does not translate): nothing that runs today changes.
+/// - `1`: also in place of an approximate form (each half of a console wave counting, ORing or
+///   electing over its own 32 lanes), where the paired form translates.
+///
+/// Off (0) unless set: it changes how programs that translate today are made. Part of the
+/// translation: the shader cache keys on it (`victory-gpu`'s does). A test can choose for its
+/// own thread. From fxceless/victory-fork #854 (PiloteCode), where it is on unless
+/// `VICTORY_WAVE_PAIRS=0`.
+pub(crate) fn pairs_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_PAIRS.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_WAVE_PAIRS").as_deref() {
+        Ok("1") => 1,
+        Ok("last") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pairs_mode`], for its thread only.
+    pub(crate) static TEST_PAIRS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`emit`] in every form but the paired one tried last, with the wave size the result
+/// requires of the host.
+fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
+    // `VICTORY_WAVE_IDIOM_FIRST=1`: a console wave64 compute program on a host of 32-lane
+    // waves that translates as two host waves which exchange (group barriers and shared
+    // memory at every wave operation), where its wave operations are only the allocation
+    // idiom ([`lower::wave_local`]): each host wave as a wave of its own instead, which
+    // needs no exchange. Off by default: it changes programs that translate today.
+    if wave_idiom_first()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && matches!(&original, Ok((_, wave)) if *wave != Some(64))
+        && match lower::wave_local_alike(p, st, res, native) {
+            Ok(()) => true,
+            Err((offset, what)) => {
+                if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("WAVE64-IDIOM-FIRST: not the allocation idiom at {offset:#x}: {what}");
+                }
+                false
+            }
+        }
+    {
+        let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            match &local {
+                Ok((_, wave)) => eprintln!("WAVE64-IDIOM-FIRST: wave {wave:?}"),
+                Err(e) => eprintln!("WAVE64-IDIOM-FIRST: {e}"),
+            }
+        }
+        if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
+            return local;
+        }
+        // (what the refused attempt left behind)
+        lower::take_needs();
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -439,12 +546,47 @@ pub fn emit(
             ("without early-outs", form(ir::without_early_outs(p))),
             ("without skips", form(ir::without_skips(p, false))),
         ];
+        // `VICTORY_WAVE_IDIOM_FIRST=1`: where the wave operations are the allocation idiom,
+        // each host wave on its own before the forms below, which exchange between the two
+        // host waves through group barriers.
+        if wave_idiom_first() && local_on && !exact_only {
+            // (strictly the idiom: first-lane reads only of what every lane holds alike)
+            let idiom = |p: &ir::Program, st: &structure::Structured, res: &resource::Resources| {
+                match lower::wave_local_alike(p, st, res, native) {
+                    Ok(()) => true,
+                    Err((offset, what)) => {
+                        if why {
+                            eprintln!("WAVE64-RETRY local waves first: not strictly the allocation idiom at {offset:#x}: {what}");
+                        }
+                        false
+                    }
+                }
+            };
+            for (name, f) in &forms {
+                if let Some((p, st, io, res)) = f
+                    && idiom(p, st, res)
+                {
+                    let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                    report(&format!("local waves (idiom) first, {name}"), &local);
+                    if done(&local) {
+                        return local;
+                    }
+                }
+            }
+            if idiom(p, st, res) {
+                let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+                report("local waves (idiom) first", &local);
+                if done(&local) {
+                    return local;
+                }
+            }
+        }
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 report(name, &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -459,6 +601,22 @@ pub fn emit(
         // the programs the approximate forms already take keep their barrier-free form.
         // (Or inside [`with_wave_wide_last`], for this translation alone.)
         let wide_last = wide_last();
+        // `VICTORY_WAVE_PAIRS=1`: where an approximate form below translates the program, the
+        // paired form ([`paired`]) is tried first: it runs each console wave as one host wave
+        // and gives what the console's 64 lanes compute, at no barrier but the entry's; the
+        // approximate form is kept for a program the paired form does not take.
+        let exactly = |approximate: Result<(HostShader, Option<u32>), ShaderError>| {
+            if pairs_mode() == 1 {
+                let again = paired(c, native, p, io, res);
+                report("paired lanes, before an approximate form", &again);
+                if again.is_ok() {
+                    return again;
+                }
+                // (what the refused attempt left behind)
+                lower::take_needs();
+            }
+            approximate
+        };
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -474,7 +632,7 @@ pub fn emit(
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again;
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
@@ -491,7 +649,7 @@ pub fn emit(
                         let again = widen(c, native, base, why);
                         report("wave-wide branches", &again);
                         if done(&again) {
-                            return again.map(|(shader, _)| shader);
+                            return again;
                         }
                     }
                 }
@@ -509,7 +667,7 @@ pub fn emit(
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     report(&format!("local waves ({}), {name}", if exact { "idiom" } else { "APPROXIMATE" }), &local);
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return if exact { local } else { exactly(local) };
                     }
                 }
             }
@@ -517,7 +675,7 @@ pub fn emit(
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 report(if exact { "local waves (idiom)" } else { "local waves (APPROXIMATE)" }, &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return if exact { local } else { exactly(local) };
                 }
             }
         }
@@ -529,14 +687,14 @@ pub fn emit(
                         let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                         report(&format!("local waves (APPROXIMATE, any mask), {name}"), &local);
                         if done(&local) {
-                            return local.map(|(shader, _)| shader);
+                            return exactly(local);
                         }
                     }
                 }
                 let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                 report("local waves (APPROXIMATE, any mask)", &local);
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return exactly(local);
                 }
             }
         }
@@ -560,7 +718,7 @@ pub fn emit(
                 let again = widen(c, native, base, why);
                 report("wave-wide branches (last)", &again);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again;
                 }
             }
         }
@@ -582,7 +740,6 @@ pub fn emit(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -596,7 +753,7 @@ pub fn emit(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    emit_program(c, native, &p, &st, &io, &res).map(|(shader, _)| shader)
+    emit_program(c, native, &p, &st, &io, &res)
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -660,6 +817,57 @@ fn widen(
         }
         wide.extend(more);
     }
+}
+
+/// `p` (a console wave64 compute program on a host of 32-lane waves) in the paired form
+/// ([`lower::with_paired_lanes`]): each console wave run by one host wave of 32 lanes, each
+/// thread two of its lanes, with every per-lane branch taken by the whole wave as the console
+/// takes it ([`structure::structure_wide`]), so that a host wave's threads go the same way and
+/// EXEC stays each lane's guard. The program's barriers are reached by whole host waves where
+/// the console's waves reach them; the only barriers added are on entry, before the program,
+/// where a group of several console waves numbers its waves (`Lower::wave_base`). A thread
+/// group whose console waves are not full would need the lanes past its end kept out of every
+/// effect: refused.
+/// Descriptors and addresses stay those traced on the lanes' own paths (`res`, as for every
+/// other form): the per-lane form rests on a lane that reads a scalar after a join having
+/// come the way the wave did, and knowing less of a lane's way the wave-wide form would miss
+/// some of them (a sampler set in a skip that only a wave with no lane left for it skips).
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes outside compute",
+        });
+    };
+    if cs.threads.iter().product::<u32>() % 64 != 0 {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "paired lanes in a thread group that does not fill its console waves",
+        });
+    }
+    // every per-lane branch the wave's; again while that leaves another branch per lane
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    lower::with_paired_lanes(|| emit_program(c, native, p, &st, io, res))
 }
 
 /// The translated program, and the wave size it requires of the host.

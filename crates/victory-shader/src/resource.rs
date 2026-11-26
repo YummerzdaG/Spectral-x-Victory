@@ -190,6 +190,32 @@ pub struct Waterfall {
     /// Descriptor loads at a table offset among `reads` (the console
     /// compiler's form): each lane loads its own entry.
     pub loads: Vec<Site>,
+    /// Blocks of proven loops inside another proven loop
+    /// (`VICTORY_WATERFALL_NESTED`): no lane takes their way back, which
+    /// the lowering cannot see from the masks alone (the lanes that enter
+    /// are a joined mask there, not every lane that arrives).
+    pub single: Vec<usize>,
+}
+
+/// `VICTORY_WATERFALL_NESTED=1`: a waterfall loop inside another (a per-lane image and a
+/// per-lane sampler of one access, each with its own loop) is proven like a single one
+/// ([`Tracer::waterfall_around`]) and then lowered the same way: one pass, each lane with its
+/// own descriptors. Off (the default): the nested loops are lowered as they stand, with a
+/// first-lane read, a ballot and a pass for every different descriptor in the wave. Part of
+/// the translation: the shader cache keys on it (`victory-gpu`'s does).
+pub fn waterfall_nested() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WATERFALL_NESTED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATERFALL_NESTED").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`waterfall_nested`], for its thread only.
+    pub(crate) static TEST_WATERFALL_NESTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Traces every descriptor and scalar address of `p`, which runs as
@@ -351,16 +377,25 @@ pub fn track(
             })?;
         out.waterfall.compares.extend(proof.compares);
         out.waterfall.reads.extend(proof.reads);
+        out.waterfall.single.extend(proof.single);
     }
     // Unproven, an offset read stays the first lane's (one uniform entry),
     // which is what the hardware reads outside a waterfall loop.
     for (block, (accesses, mut reads, loads)) in offset_at {
         reads.sort_unstable();
         reads.dedup();
-        if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
-            out.waterfall.compares.extend(proof.compares);
-            out.waterfall.reads.extend(proof.reads);
-            out.waterfall.loads.extend(loads);
+        match t.waterfall(block, &accesses, &reads) {
+            Ok(proof) => {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+                out.waterfall.single.extend(proof.single);
+                out.waterfall.loads.extend(loads);
+            }
+            // `VICTORY_WATERFALL_WHY` (any value): why a loop stays as the title has it.
+            Err(why) if std::env::var_os("VICTORY_WATERFALL_WHY").is_some() => {
+                eprintln!("WATERFALL-WHY {:#x}: {why}", t.inst((block, accesses[0])).machine.offset);
+            }
+            Err(_) => {}
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -2022,14 +2057,25 @@ impl<'a> Tracer<'a> {
             lanes.mask_bits(low?, high)
         };
         let exec = |inst: &Inst| mask(inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)));
-        // The reads belong to this loop's own block: a loop around this one
-        // (one per operand, as LLVM nests them for a per-lane image and
-        // sampler) is not followed.
-        if reads
+        // The reads belong to this loop's own block, or to the header of
+        // one loop around it (one per operand, as LLVM nests them for a
+        // per-lane image and sampler): `VICTORY_WATERFALL_NESTED=1` proves
+        // that loop too ([`Self::waterfall_around`]); without it, it is
+        // not followed.
+        let (reads, around): (Vec<Value>, Vec<Value>) = reads
             .iter()
-            .any(|v| self.defs[v.0 as usize].is_none_or(|at| at.0 != b))
-        {
-            return Err(SPLIT);
+            .partition(|v| self.defs[v.0 as usize].is_some_and(|at| at.0 == b));
+        let reads = &reads[..];
+        if !around.is_empty() {
+            if reads.is_empty() || !waterfall_nested() {
+                return Err(SPLIT);
+            }
+            let mut out = self.waterfall(b, accesses, reads)?;
+            let outer = self.waterfall_around(b, &around)?;
+            out.compares.extend(outer.compares);
+            out.reads.extend(outer.reads);
+            out.single.push(b);
+            return Ok(out);
         }
         let selected = exec(&block.insts[access]).ok_or(SELECT)?;
         if accesses
@@ -2048,10 +2094,219 @@ impl<'a> Tracer<'a> {
             return Err(SELECT);
         }
         let reach = (lanes.reach[b], true);
+        // Masks joined at this block's entry that hold what EXEC holds there
+        // ([`Self::exec_twins`]): all set or all clear in a lane.
+        let twins = if waterfall_nested() { self.exec_twins(b, lanes) } else { Vec::new() };
+        let meet = |conditions: &[(Bool, bool)]| {
+            if twins.is_empty() {
+                return self.meet(lanes, conditions);
+            }
+            [true, false].into_iter().any(|set| {
+                let mut all = conditions.to_vec();
+                all.extend(twins.iter().map(|&t| (t, set)));
+                self.meet(lanes, &all)
+            })
+        };
+        let mut out = Waterfall::default();
+        let mut required = vec![(remaining, true)];
+        for (i, matched, xs) in self.first_lane_compares(b, access, reads, lanes) {
+            if meet(&[reach, (selected, true), (matched, false)]) {
+                continue;
+            }
+            required.push((matched, true));
+            out.compares.push((b, i));
+            for x in xs {
+                if !out.reads.contains(&x) {
+                    out.reads.push(x);
+                }
+            }
+        }
+        if reads.iter().any(|v| !out.reads.contains(v))
+            || meet(&[reach, (selected, true), (remaining, false)])
+        {
+            return Err(SELECT);
+        }
+        // The access must take every match.
+        required.extend([reach, (selected, false)]);
+        if meet(&required) {
+            return Err(SELECT);
+        }
+        // The retry must keep exactly the lanes that were eligible but did
+        // not perform the access.
+        if meet(&[reach, (retry, true), (remaining, false)])
+            || meet(&[reach, (retry, true), (selected, true)])
+            || meet(&[reach, (remaining, true), (selected, false), (retry, false)])
+        {
+            return Err(RETRY);
+        }
+        Ok(out)
+    }
+
+    /// Prove the loop around the single-block waterfall `b` (proven by
+    /// [`Self::waterfall`] for its own reads) a waterfall over `reads`,
+    /// the first-lane reads of its header: the header only reads the first
+    /// lane's dwords, compares them with each lane's own and loads with
+    /// them; the lanes that match, and no others, enter `b`; and the block
+    /// after `b` keeps exactly the lanes that did not match and goes back
+    /// to the header while there are any. Each lane then passes `b` once,
+    /// in the pass whose first lane holds its own dwords. Otherwise, why
+    /// not.
+    fn waterfall_around(&self, b: usize, reads: &[Value]) -> Result<Waterfall, &'static str> {
+        const SPLIT: &str = "a waterfall loop nested in another or split over blocks";
+        const SELECT: &str = "a waterfall loop whose compares do not select the access's lanes";
+        const RETRY: &str = "a waterfall loop whose retry does not keep the lanes still waiting";
+        let lanes = self.lanes.ok_or(SPLIT)?;
+        let h = self.defs[reads[0].0 as usize].ok_or(SPLIT)?.0;
+        if h == b || reads.iter().any(|v| self.defs[v.0 as usize].is_none_or(|at| at.0 != h)) {
+            return Err(SPLIT);
+        }
+        let (header, inner) = (&self.p.blocks[h], &self.p.blocks[b]);
+        let Exit::Branch { taken, not_taken: l } = inner.exit else {
+            return Err(SPLIT);
+        };
+        let latch = self.p.blocks.get(l).ok_or(SPLIT)?;
+        let shape = taken == b
+            && l != b
+            && l != h
+            && header.exit == Exit::Jump(b)
+            && inner.preds.len() == 2
+            && inner.preds.contains(&h)
+            && inner.preds.contains(&b)
+            && latch.preds == [b]
+            && matches!(latch.exit, Exit::Branch { taken, not_taken } if taken == h && not_taken != h && not_taken != b && not_taken != l)
+            && latch.insts.last().is_some_and(|i| i.name() == "s_cbranch_execnz")
+            && header.preds.len() == 2
+            && header.preds.contains(&l)
+            && !header.preds.contains(&b);
+        if !shape {
+            return Err(SPLIT);
+        }
+        // Nothing in the header or after the inner loop but the loop's own
+        // steps: work done there would run once for each pass a lane waits
+        // through.
+        let only = |block: &crate::ir::Block, names: &[&str]| {
+            block.insts.iter().all(|i| names.iter().any(|n| i.name().starts_with(n)))
+        };
+        if !only(header, &["v_readfirstlane_b32", "v_cmp_eq_", "v_cmpx_eq_", "s_load_dword", "s_mov_b", "s_waitcnt", "s_nop"])
+            || !only(latch, &["s_mov_b", "s_andn2_wrexec_b", "s_cbranch_execnz", "s_waitcnt", "s_nop"])
+        {
+            return Err(SPLIT);
+        }
+        let mask = |low: Option<Value>, high: Option<Value>| {
+            let high = if self.p.wave64 { Some(high?) } else { None };
+            lanes.mask_bits(low?, high)
+        };
+        let exec = |inst: &Inst| mask(inst.read(Reg::S(EXEC)), inst.read(Reg::S(EXEC + 1)));
+        let first = self.defs[reads[0].0 as usize].ok_or(SPLIT)?;
+        let remaining = exec(self.inst(first)).ok_or(SELECT)?;
+        if reads
+            .iter()
+            .any(|v| self.defs[v.0 as usize].is_none_or(|at| exec(self.inst(at)) != Some(remaining)))
+        {
+            return Err(SELECT);
+        }
+        // The lanes the header leaves in EXEC: those that enter the inner loop.
+        let mut entered = remaining;
+        for inst in &header.insts {
+            if inst.write(Reg::S(EXEC)).is_some() {
+                entered = mask(inst.write(Reg::S(EXEC)), inst.write(Reg::S(EXEC + 1))).ok_or(SELECT)?;
+            }
+        }
+        let reach = (lanes.reach[h], true);
         let meet = |conditions: &[(Bool, bool)]| self.meet(lanes, conditions);
         let mut out = Waterfall::default();
         let mut required = vec![(remaining, true)];
-        for (i, inst) in block.insts[..access].iter().enumerate() {
+        for (i, matched, xs) in self.first_lane_compares(h, header.insts.len(), reads, lanes) {
+            if meet(&[reach, (entered, true), (matched, false)]) {
+                continue;
+            }
+            required.push((matched, true));
+            out.compares.push((h, i));
+            for x in xs {
+                if !out.reads.contains(&x) {
+                    out.reads.push(x);
+                }
+            }
+        }
+        if reads.iter().any(|v| !out.reads.contains(v)) || meet(&[reach, (entered, true), (remaining, false)]) {
+            return Err(SELECT);
+        }
+        // Every match enters.
+        required.extend([reach, (entered, false)]);
+        if meet(&required) {
+            return Err(SELECT);
+        }
+        // The way back keeps exactly the lanes that were waiting and did not match.
+        let retry = latch.insts.last().and_then(exec).ok_or(RETRY)?;
+        let after = (lanes.reach[l], true);
+        if meet(&[after, (retry, true), (remaining, false)])
+            || meet(&[after, (retry, true), (entered, true)])
+            || meet(&[after, (remaining, true), (entered, false), (retry, false)])
+        {
+            return Err(RETRY);
+        }
+        Ok(out)
+    }
+
+    /// EXEC as joined at the entry of block `b`, with the other lane masks joined there that
+    /// hold the same lanes: each a join of its own (the lanes that arrive need not be in it),
+    /// with the very masks coming in over every edge that EXEC's join has, so it starts as
+    /// EXEC does and is rewritten as EXEC is (the saved mask of a waterfall loop inside
+    /// another, `s_andn2_wrexec`'s other result). Empty when EXEC's join has no such twin.
+    fn exec_twins(&self, b: usize, lanes: &Structured) -> Vec<Bool> {
+        use crate::structure::Atom;
+        let phis = &self.p.blocks[b].phis;
+        let joined = |code: u8| -> Option<(Bool, Value)> {
+            let low = phis.iter().find(|p| p.reg == Reg::S(code))?.value;
+            let high = if self.p.wave64 {
+                Some(phis.iter().find(|p| p.reg == Reg::S(code + 1))?.value)
+            } else {
+                None
+            };
+            let m = lanes.mask_bits(low, high)?;
+            match lanes.bools.node(m) {
+                Some((Atom::Phi(id), Bool::FALSE, Bool::TRUE)) => Some((m, id)),
+                _ => None,
+            }
+        };
+        let Some((exec, id)) = joined(EXEC) else {
+            return Vec::new();
+        };
+        let Some(incoming) = lanes.phi_masks.get(&id) else {
+            return Vec::new();
+        };
+        let mut twins = vec![exec];
+        for phi in phis {
+            let Reg::S(code) = phi.reg else { continue };
+            if code == EXEC || code == EXEC + 1 {
+                continue;
+            }
+            if let Some((m, other)) = joined(code)
+                && !twins.contains(&m)
+                && lanes.phi_masks.get(&other) == Some(incoming)
+            {
+                twins.push(m);
+            }
+        }
+        if twins.len() < 2 { Vec::new() } else { twins }
+    }
+
+    /// The compares before instruction `end` of block `b` of the first lane's dwords among
+    /// `reads` (one side) with each lane's own dwords of the same source (the other): where
+    /// each is, the lanes it matches, and the reads it compares.
+    fn first_lane_compares(
+        &self,
+        b: usize,
+        end: usize,
+        reads: &[Value],
+        lanes: &Structured,
+    ) -> Vec<(usize, Bool, Vec<Value>)> {
+        let mask = |low: Option<Value>, high: Option<Value>| {
+            let high = if self.p.wave64 { Some(high?) } else { None };
+            lanes.mask_bits(low?, high)
+        };
+        let mut found = Vec::new();
+        for (i, inst) in self.p.blocks[b].insts[..end].iter().enumerate() {
             let Fields::Valu(f) = &inst.fields else {
                 continue;
             };
@@ -2106,37 +2361,10 @@ impl<'a> Tracer<'a> {
                 let Some(matched) = mask(inst.write(Reg::S(code)), inst.write(Reg::S(code + 1))) else {
                     continue;
                 };
-                if meet(&[reach, (selected, true), (matched, false)]) {
-                    continue;
-                }
-                required.push((matched, true));
-                out.compares.push((b, i));
-                for x in xs {
-                    if !out.reads.contains(&x) {
-                        out.reads.push(x);
-                    }
-                }
+                found.push((i, matched, xs));
             }
         }
-        if reads.iter().any(|v| !out.reads.contains(v))
-            || meet(&[reach, (selected, true), (remaining, false)])
-        {
-            return Err(SELECT);
-        }
-        // The access must take every match.
-        required.extend([reach, (selected, false)]);
-        if meet(&required) {
-            return Err(SELECT);
-        }
-        // The retry must keep exactly the lanes that were eligible but did
-        // not perform the access.
-        if meet(&[reach, (retry, true), (remaining, false)])
-            || meet(&[reach, (retry, true), (selected, true)])
-            || meet(&[reach, (remaining, true), (selected, false), (retry, false)])
-        {
-            return Err(RETRY);
-        }
-        Ok(out)
+        found
     }
 
     /// Consecutive dwords of one scalar load.
@@ -3174,6 +3402,91 @@ pub(crate) mod tests {
         0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
         0xBF81_0000, // s_endpgm
     ];
+
+    /// [`WATERFALL_INDEXED_WAVE32`] with a sampler of each lane's own too, as the console
+    /// compiler nests the two loops (the title's ped and skin pixel programs): the outer loop
+    /// reads the first active lane's sampler offset (v8 = (lane & 2) * 8: entry 0 or 1 of the
+    /// table at s1), narrows EXEC to the lanes with the same one and loads that sampler; the
+    /// inner loop is the image's waterfall over those lanes; the block after it restores the
+    /// outer loop's lanes and drops the ones just served. Hand-encoded from the forms above.
+    pub(crate) const WATERFALL_NESTED_WAVE32: &[u32] = &[
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0301, // s_mov_b32 s6, s1
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        0x7E04_0D00, // v_cvt_f32_u32 v2, v0
+        0x7E06_0302, // v_mov_b32 v3, v2
+        0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+        0x360E_0081, // v_and_b32 v7, 1, v0
+        0x340E_0E85, // v_lshlrev_b32 v7, 5, v7
+        0x3610_0082, // v_and_b32 v8, 2, v0
+        0x3410_1083, // v_lshlrev_b32 v8, 3, v8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xBE97_037E, // s_mov_b32 s23, exec_lo
+        0xBE98_037E, // s_mov_b32 s24, exec_lo
+        0x7E32_0508, // 0x40: v_readfirstlane_b32 s25, v8
+        0x7DA4_1019, // v_cmpx_eq_u32 exec_lo, s25, v8
+        0xF408_0203,
+        0x3200_0000, // s_load_dwordx4 s[8:11], s[6:7], s25
+        0xBE9A_037E, // s_mov_b32 s26, exec_lo
+        0xBE95_037E, // s_mov_b32 s21, exec_lo
+        0x7E28_0507, // 0x58: v_readfirstlane_b32 s20, v7
+        0x7DA4_0E14, // v_cmpx_eq_u32 exec_lo, s20, v7
+        0xF40C_0302,
+        0x2800_0000, // s_load_dwordx8 s[12:19], s[4:5], s20
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11] dmask:0xf dim:SQ_RSRC_IMG_2D
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+        0xBF89_FFF6, // s_cbranch_execnz -> 0x58
+        0xBEFE_031A, // s_mov_b32 exec_lo, s26
+        0xBE98_4718, // s_andn2_wrexec_b32 s24, s24
+        0xBF89_FFED, // s_cbranch_execnz -> 0x40
+        0xBEFE_0317, // s_mov_b32 exec_lo, s23
+        0xE070_1000,
+        0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+
+    #[test]
+    fn a_waterfall_inside_another_is_proven_only_when_asked() {
+        // As the title has it: the inner loop's reads are not all its own, nothing is proven
+        // and the loops are lowered as they stand.
+        TEST_WATERFALL_NESTED.set(Some(false));
+        let r = waterfall(WATERFALL_NESTED_WAVE32, false).unwrap();
+        assert_eq!(r.waterfall, Waterfall::default());
+        // Asked: one compare and one first-lane read per loop, both loads per lane, and the
+        // inner block marked as one no lane goes round again.
+        TEST_WATERFALL_NESTED.set(Some(true));
+        let r = waterfall(WATERFALL_NESTED_WAVE32, false).unwrap();
+        TEST_WATERFALL_NESTED.set(None);
+        assert_eq!(r.waterfall.compares.len(), 2, "{:?}", r.waterfall);
+        assert_eq!(r.waterfall.reads.len(), 2);
+        assert_eq!(r.waterfall.loads.len(), 2);
+        assert_eq!(r.waterfall.single.len(), 1);
+        let (inner, outer) = (r.waterfall.single[0], r.waterfall.loads.iter().map(|l| l.0).min().unwrap());
+        assert!(outer < inner, "{:?}", r.waterfall);
+        assert!(r.waterfall.compares.contains(&(outer, 1)) && r.waterfall.compares.contains(&(inner, 1)));
+    }
+
+    #[test]
+    fn a_nested_waterfall_with_work_between_its_loops_is_not_proven() {
+        // `v_mov_b32 v3, v2` in place of the wait in the outer loop's header: work that
+        // would run once for every pass a lane waits through.
+        let mut words = WATERFALL_NESTED_WAVE32.to_vec();
+        let at = words.iter().position(|w| *w == 0xBE9A_037E).unwrap();
+        words.insert(at, 0x7E06_0302);
+        // (the outer way back is one word longer)
+        let back = words.iter().position(|w| *w == 0xBF89_FFED).unwrap();
+        words[back] = 0xBF89_FFEC;
+        TEST_WATERFALL_NESTED.set(Some(true));
+        let r = waterfall(&words, false).unwrap();
+        TEST_WATERFALL_NESTED.set(None);
+        assert_eq!(r.waterfall, Waterfall::default());
+    }
 
     #[test]
     fn the_console_waterfall_over_a_first_lane_offset_is_one() {

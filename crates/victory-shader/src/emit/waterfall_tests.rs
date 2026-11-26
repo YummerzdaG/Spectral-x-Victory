@@ -16,6 +16,14 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    // One access with each lane's own heap index, no wave operation.
+    build_as(words, buffers, 4, Some((1, false)))
+}
+
+/// [`build`] with `sampler_dwords` of samplers in the table at s1 and, if given, what the
+/// lowering must report: the handles with each lane's own heap index, and whether it used
+/// wave operations.
+fn build_as(words: &[u32], buffers: bool, sampler_dwords: u8, want: Option<(u32, bool)>) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -47,7 +55,7 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         used: vec![
             views,
             range(ResourceType::Uav, 16, 4, 0, 0),
-            range(ResourceType::Sampler, 0, 4, 0, 1),
+            range(ResourceType::Sampler, 0, sampler_dwords, 0, 1),
         ],
         io: StageIo::Cs(ComputeIo {
             rsrc2: 2 << 1,
@@ -71,9 +79,9 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
         mesh_stride: 0,
     })
     .expect("lower");
-    // One access with each lane's own heap index, no wave operation.
-    assert_eq!(lowered.nonuniform_handles, 1);
-    assert!(!lowered.wave_ops);
+    if let Some(want) = want {
+        assert_eq!((lowered.nonuniform_handles, lowered.wave_ops), want);
+    }
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
@@ -98,15 +106,24 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
 /// hardware GPU and on WARP (each skipped without a device) and returns,
 /// per one that ran, the UAV's 32 dwords.
 fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
-    let samplers = [D3D12_SAMPLER_DESC {
+    run_with(shader, views, &[point_sampler(D3D12_TEXTURE_ADDRESS_MODE_CLAMP)])
+}
+
+/// A point sampler with one address mode on every axis (a border is transparent black).
+fn point_sampler(mode: D3D12_TEXTURE_ADDRESS_MODE) -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
-        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressU: mode,
+        AddressV: mode,
+        AddressW: mode,
         MaxAnisotropy: 1,
         MaxLOD: f32::MAX,
         ..Default::default()
-    }];
+    }
+}
+
+/// [`run`] with `samplers` at sampler heap indices 0...
+fn run_with(shader: &HostShader, views: &[View], samplers: &[D3D12_SAMPLER_DESC]) -> Vec<(&'static str, Vec<u32>)> {
     let mut out = Vec::new();
     // One GPU test at a time, with the VALU tests: in parallel on the
     // hardware adapter and WARP the test process sometimes died of an
@@ -136,7 +153,7 @@ fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec<u32>)> {
                 &Dispatch {
                     roots: vec![(0, Root::Constants(ud))],
                     views,
-                    samplers: &samplers,
+                    samplers,
                     groups: [1, 1, 1],
                 },
             )
@@ -232,6 +249,44 @@ fn lanes_sample_the_entry_their_offset_names_in_the_console_waterfall() {
         // Even lanes hold entry 0's offset, odd lanes entry 1's.
         let want: Vec<f32> = (0..32).map(|l| [1.0, 2.0][l & 1]).collect();
         assert_eq!(red, want, "{label}");
+    }
+}
+
+/// The console compiler's nested waterfall (a per-lane sampler's loop around a per-lane
+/// image's): as the title has it, loops and wave operations and all, and proven
+/// (`VICTORY_WATERFALL_NESTED=1`), one pass with two handles of each lane's own. Both must
+/// give every lane its own texture through its own sampler.
+#[test]
+fn lanes_sample_their_own_texture_with_their_own_sampler_in_a_nested_waterfall() {
+    use crate::resource::TEST_WATERFALL_NESTED;
+    use crate::resource::tests::WATERFALL_NESTED_WAVE32;
+    let first = [[1.0f32, 0.0, 0.0, 1.0]];
+    let second = [[2.0f32, 0.0, 0.0, 1.0]];
+    let views = [
+        View::Texture(1, 1, &first),
+        View::Texture(1, 1, &second),
+        View::RawUav(32),
+    ];
+    // Sampler entry 0 clamps, entry 1 has a border: at (lane, lane) the first gives the
+    // 1x1 texture's texel, the second the border's 0 (no lane below 2 uses it).
+    let samplers = [
+        point_sampler(D3D12_TEXTURE_ADDRESS_MODE_CLAMP),
+        point_sampler(D3D12_TEXTURE_ADDRESS_MODE_BORDER),
+    ];
+    let want: Vec<f32> = (0..32)
+        .map(|l| if l & 2 != 0 { 0.0 } else { [1.0, 2.0][l & 1] })
+        .collect();
+    // (as the title has it: whatever the lowering needs; proven: two handles, no wave operation)
+    for (proven, expect) in [(false, None), (true, Some((2, false)))] {
+        TEST_WATERFALL_NESTED.set(Some(proven));
+        let shader = build_as(WATERFALL_NESTED_WAVE32, false, 8, expect);
+        TEST_WATERFALL_NESTED.set(None);
+        let results = run_with(&shader, &views, &samplers);
+        assert!(!results.is_empty());
+        for (label, words) in results {
+            let red: Vec<f32> = words.into_iter().map(f32::from_bits).collect();
+            assert_eq!(red, want, "{label}, proven {proven}");
+        }
     }
 }
 
