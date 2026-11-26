@@ -446,11 +446,11 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
 }
 
 /// Notes in the journal that the kernel's asking `now` found the 4 KiB page at `at` written: its 64 KiB page as
-/// written at `now`, and with [`dirty4k_kept`] which of its 4 KiB pages the asking found ([`Journal::sub`]).
+/// written at `now`, and with [`pieces_kept`] which of its 4 KiB pages the asking found ([`Journal::sub`]).
 fn note_kernel(j: &mut Journal, at: usize, now: u64) {
     let page = at / PAGE;
     let before = j.written.insert(page, now).unwrap_or(0);
-    if !dirty4k_kept() {
+    if !pieces_kept() {
         return;
     }
     let bit = 1u16 << ((at % PAGE) / KERNEL_PAGE);
@@ -512,6 +512,58 @@ fn dirty4k_mode() -> u8 {
 /// `alt` (the phase without counts what it would have saved).
 pub(crate) fn dirty4k_kept() -> bool {
     dirty4k_mode() != 0
+}
+
+/// Whether the look for the title's bytes under flights' shader writes (`Shadow::merge_under_writes`) reads and
+/// compares only the 4 KiB pages the kernel found written (`VICTORY_MERGE_PIECES=1`; off by default).
+///
+/// That look read every stale 64 KiB page whole and compared it byte by byte with what the copy held: 250 to 330
+/// pages a frame (about 19 MB) for the 3 to 6 MB the title changed, 7.4 ms of the submitting thread a frame (pf32,
+/// c32, the cell). With the switch it asks the journal which 4 KiB pages hold everything written since the copy took
+/// the page ([`written_pieces`]) and looks at those alone. The record is [`Journal::sub`], the one `VICTORY_DIRTY_4K`
+/// keeps for the refreshes, read by the same rule; the journal keeps it with either switch ([`pieces_kept`]).
+pub(crate) fn merge_pieces() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MERGE_PIECES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_MERGE_PIECES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("the look for title bytes under flights' shader writes reads only the 4 KiB pages written (VICTORY_MERGE_PIECES=1)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`merge_pieces`], for its thread only.
+    pub(crate) static TEST_MERGE_PIECES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the journal keeps the 4 KiB pages its kernel askings find ([`Journal::sub`]): for the refreshes
+/// ([`dirty4k_kept`]) or for the merge under flights' writes ([`merge_pieces`]).
+fn pieces_kept() -> bool {
+    dirty4k_kept() || merge_pieces()
+}
+
+/// With [`merge_pieces`]: the 4 KiB pages of the 64 KiB page numbered `page` that hold everything written to it since
+/// a host copy took it at asking `taken` (bit k: bytes `k * 4096..(k + 1) * 4096` of the page), if the journal can
+/// say so. It can when the page's last asking was the kernel's write watch ([`Journal::sub`] holds that asking's
+/// entry) and the asking before it that found the page written came no later than the copy's taking: a write after
+/// the taking was then found by that last asking (an asking between the two would be "the asking before"), and the
+/// other 4 KiB pages are as the copy took them ([`dirty4k`]'s rule, for one page). `None`: the whole page counts
+/// (written another way, taken before the earlier asking or never, or not written since the taking).
+pub(crate) fn written_pieces(page: usize, taken: u64) -> Option<u16> {
+    if !merge_pieces() || taken == 0 {
+        return None;
+    }
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let &(asked, before, bits) = j.sub.get(&page)?;
+    let last = *j.written.get(&page)?;
+    (asked == last && before <= taken && taken < asked && bits != 0).then_some(bits)
 }
 
 /// With [`dirty4k_kept`]: the entries of [`Journal::sub`] for the pages of `[start, end)`, in page order, as `(page,
@@ -2254,6 +2306,58 @@ mod tests {
             )
             .is_none()
         );
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_MERGE_PIECES`: the journal names a page's written 4 KiB pages only where they are everything
+    /// written since a copy took the page: the kernel's last asking found them, and nothing found the page written
+    /// between the copy's taking and that asking.
+    #[test]
+    fn written_pieces_are_given_only_where_they_are_all_that_was_written() {
+        TEST_MERGE_PIECES.set(Some(true));
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end, page) = (p, p + 2 * PAGE, p / PAGE);
+        // SAFETY: committed pages of ours.
+        let write = |piece: usize| unsafe { ((p + piece * KERNEL_PAGE + 8) as *mut u8).write(1) };
+        // A copy takes the page at this asking: nothing of it is written after.
+        let (taken, _) = writes(start, end, false).expect("watched");
+        assert_eq!(written_pieces(page, taken), None, "not written since the taking");
+        // The title writes the page's 4 KiB pages 3 and 5; the next asking finds both.
+        write(3);
+        write(5);
+        let (first, found) = writes(start, end, false).expect("watched");
+        assert!(found.contains(&(page, first)));
+        assert_eq!(written_pieces(page, taken), Some(1 << 3 | 1 << 5));
+        // A copy that never took the page takes it whole; one that took it at that asking has nothing to take.
+        assert_eq!(written_pieces(page, 0), None);
+        assert_eq!(written_pieces(page, first), None);
+        // 4 KiB page 9 is written and found by a later asking: a copy taken between the two askings has that one to
+        // take; a copy taken before both takes the whole page (the journal no longer says what the first found).
+        write(9);
+        let (second, _) = writes(start, end, false).expect("watched");
+        assert_eq!(written_pieces(page, first), Some(1 << 9));
+        assert_eq!(written_pieces(page, taken), None);
+        // A write the journal hears of by the page alone (ours, through a view of our own): the whole page.
+        let (_, own) = wrote_own(page, &[]);
+        assert_eq!(written_pieces(page, second), None);
+        // After it the kernel finds 4 KiB page 1: a copy that took the page at our own write has that one to take,
+        // an older copy the whole page (our write came between).
+        write(1);
+        let (third, _) = writes(start, end, false).expect("watched");
+        assert!(third > own);
+        assert_eq!(written_pieces(page, own), Some(1 << 1));
+        assert_eq!(written_pieces(page, second), None);
+        // The second 64 KiB page was never written.
+        assert_eq!(written_pieces(page + 1, taken), None);
+        // Without the switch: never.
+        TEST_MERGE_PIECES.set(Some(false));
+        assert_eq!(written_pieces(page, own), None);
+        TEST_MERGE_PIECES.set(None);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }

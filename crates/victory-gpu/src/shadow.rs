@@ -1979,6 +1979,36 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, with `VICTORY_MERGE_PIECES`: pages of [`Shadow::merge_under_writes`] done by
+/// their written 4 KiB pages alone, and those 4 KiB pages (the others were done whole). Each stretch of them read
+/// counts in [`MERGED`]'s first figure as a page does.
+static MERGE_PIECES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`MERGE_PIECES`], taken.
+pub(crate) fn merge_pieces_stats() -> [u64; 2] {
+    [0, 1].map(|i| MERGE_PIECES[i].swap(0, Ordering::Relaxed))
+}
+
+/// The stretches of set bits of `mask` (bit k: the k-th 4 KiB page of a 64 KiB page), each as its first page and
+/// the one past its last, and how many there are: 4 KiB pages next to one another are looked at as one stretch.
+fn piece_runs(mask: u16) -> ([(usize, usize); 8], usize) {
+    let mut runs = [(0, 0); 8];
+    let (mut count, mut k) = (0, 0);
+    while k < 16 {
+        if mask & (1 << k) == 0 {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < 16 && mask & (1 << k) != 0 {
+            k += 1;
+        }
+        runs[count] = (first, k);
+        count += 1;
+    }
+    (runs, count)
+}
+
 /// `runs` (in order) with those a gap of `gap` bytes or fewer apart made
 /// one run, the gap's bytes included.
 fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
@@ -3499,17 +3529,34 @@ impl Shadow {
                 MERGE_GAVE_UP[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            let stale: Vec<usize> = {
+            // With each, when the copy took it (`VICTORY_MERGE_PIECES`: the journal may then name the pieces
+            // written since; asked after the copy's lock is let go).
+            let stale: Vec<(usize, u64)> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied, a, e, &written)
+                    .into_iter()
+                    .map(|page| (page, copied.get(page - base).copied().unwrap_or(0)))
+                    .collect()
             };
-            for page in stale {
-                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
-                if lo >= hi {
+            for (page, taken) in stale {
+                const KERNEL_PAGE: usize = 4096;
+                let (page_lo, page_hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                if page_lo >= page_hi {
                     continue;
                 }
-                let n = hi - lo;
-                let title = &mut title[..n];
+                // What of the page is looked at: all of it, or with `VICTORY_MERGE_PIECES` the stretches of 4 KiB
+                // pages that hold everything the title wrote since the copy took the page
+                // (`crate::watch::written_pieces`; a stamp with the echo mark is not a taking that rule covers).
+                // The journal is asked with the copy's lock let go.
+                let pieces = if taken & ECHO_BIT == 0 { crate::watch::written_pieces(page, taken) } else { None };
+                let (stretches, count) = match pieces {
+                    Some(mask) => {
+                        MERGE_PIECES[0].fetch_add(1, Ordering::Relaxed);
+                        MERGE_PIECES[1].fetch_add(u64::from(mask.count_ones()), Ordering::Relaxed);
+                        piece_runs(mask)
+                    }
+                    None => ([(0, PAGE / KERNEL_PAGE); 8], 1),
+                };
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
                 // title memory is read until the title's bytes are in: with
@@ -3517,54 +3564,70 @@ impl Shadow {
                 // puts what the card wrote into title memory and into the
                 // reference under the same lock, and a page read before
                 // such a merge and compared after it would take the card's
-                // bytes for the title's.
+                // bytes for the title's. (Once a page, also by pieces.)
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-                // A page that is not there is left as it is, and looked at
-                // again next time.
-                if !crate::host::read_into(lo as *const u8, title) {
-                    continue;
-                }
-                MERGED[0].fetch_add(1, Ordering::Relaxed);
-                let at = lo - start;
-                if self.card.is_some() {
-                    // SAFETY: inside the mapping of the copy's CPU side,
-                    // which only the submitting thread writes.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = joined_over(changed_runs(title, held), merge_gap());
-                    if runs.len() > *runs_left {
-                        MERGE_GAVE_UP[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
+                let mut all_read = true;
+                for &(first, past) in &stretches[..count] {
+                    let lo = (page * PAGE + first * KERNEL_PAGE).max(page_lo);
+                    let hi = (page * PAGE + past * KERNEL_PAGE).min(page_hi);
+                    if lo >= hi {
+                        continue;
                     }
-                    *runs_left -= runs.len();
-                    for (r, m) in runs {
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    let n = hi - lo;
+                    let title = &mut title[..n];
+                    // A page that is not there is left as it is, and looked at
+                    // again next time.
+                    if !crate::host::read_into(lo as *const u8, title) {
+                        all_read = false;
+                        break;
                     }
-                } else {
-                    let Some(snapshot) = before.as_mut() else {
-                        MERGE_GAVE_UP[3].fetch_add(1, Ordering::Relaxed);
-                        return true;
-                    };
-                    // SAFETY: the snapshot's allocation holds the copy's
-                    // bytes at the copy's offsets (`writing`), and these
-                    // are in a declared range.
-                    let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
-                        // SAFETY: inside the copy's mapping. The card may be
-                        // writing the copy beside these bytes; they are
-                        // written here and nothing around them.
-                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
-                        held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                    MERGED[0].fetch_add(1, Ordering::Relaxed);
+                    let at = lo - start;
+                    if self.card.is_some() {
+                        // SAFETY: inside the mapping of the copy's CPU side,
+                        // which only the submitting thread writes.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                        let runs = joined_over(changed_runs(title, held), merge_gap());
+                        if runs.len() > *runs_left {
+                            MERGE_GAVE_UP[2].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        }
+                        *runs_left -= runs.len();
+                        for (r, m) in runs {
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            self.card_changed(at + r, at + r + m);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
+                    } else {
+                        let Some(snapshot) = before.as_mut() else {
+                            MERGE_GAVE_UP[3].fetch_add(1, Ordering::Relaxed);
+                            return true;
+                        };
+                        // SAFETY: the snapshot's allocation holds the copy's
+                        // bytes at the copy's offsets (`writing`), and these
+                        // are in a declared range.
+                        let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
+                        for (r, m) in changed_runs(title, held) {
+                            // SAFETY: inside the copy's mapping. The card may be
+                            // writing the copy beside these bytes; they are
+                            // written here and nothing around them.
+                            unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
+                            held[r..r + m].copy_from_slice(&title[r..r + m]);
+                            MERGED[1].fetch_add(1, Ordering::Relaxed);
+                            MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        }
                     }
                 }
                 drop(before);
+                if !all_read {
+                    continue;
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
+                // only whole pages, and the page is looked at again. (By
+                // pieces: every 4 KiB page the title wrote since was put
+                // in; the others are as the copy took them.)
                 if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(at) = copied.get_mut(page - base) {
@@ -4609,6 +4672,94 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// `address`, the nearest whose end reaches `end`.
 fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
     map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+}
+
+#[cfg(all(test, windows))]
+mod merge_pieces_tests {
+    use super::{MERGE_PIECES, MERGED, PAGE, find, piece_runs, register, take_snapshots, unregister};
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// 4 KiB pages next to one another make one stretch; every written one is in exactly one stretch.
+    #[test]
+    fn neighbouring_4k_pages_are_one_stretch() {
+        let runs = |mask: u16| {
+            let (runs, count) = piece_runs(mask);
+            runs[..count].to_vec()
+        };
+        assert!(runs(0).is_empty());
+        assert_eq!(runs(1), [(0, 1)]);
+        assert_eq!(runs(0b0110_1000), [(3, 4), (5, 7)]);
+        assert_eq!(runs(0x8001), [(0, 1), (15, 16)]);
+        assert_eq!(runs(0xFFFF), [(0, 16)]);
+        assert_eq!(runs(0x5555).len(), 8, "the most there can be");
+        for mask in [0x0001u16, 0x00F0, 0xA5A5, 0x7FFE, 0x8000, 0x1234, 0xAAAA] {
+            let mut back = 0u16;
+            for (first, past) in runs(mask) {
+                assert!(first < past && past <= 16);
+                for k in first..past {
+                    assert_eq!(back & (1 << k), 0);
+                    back |= 1 << k;
+                }
+            }
+            assert_eq!(back, mask);
+        }
+    }
+
+    /// With `VICTORY_MERGE_PIECES` the look for the title's bytes under shader writes reads a stale page's written
+    /// 4 KiB pages alone and still puts every changed byte into the copy; a page the journal heard of another way
+    /// in between is read whole.
+    #[test]
+    fn the_merge_under_writes_reads_a_pages_written_4k_pages_alone() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        crate::watch::TEST_MERGE_PIECES.set(Some(true));
+        let len = 3 * PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: committed memory of ours, `len` bytes.
+        let title = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, len) };
+        for (i, b) in title.iter_mut().enumerate() {
+            *b = (i * 7 + i / 251) as u8;
+        }
+        register(p, p as u64, len as u64);
+        let shadow = find(p as u64, len as u64).expect("a host copy");
+        // The copy takes every page; then shaders may write all of it.
+        shadow.update(p, len);
+        shadow.writing(p, len);
+        take_snapshots();
+        // The title writes two 4 KiB pages next to each other and one apart in the first page, one in the second,
+        // and one in the third, which the journal also hears of by the page alone (a write of ours).
+        for at in [3 * 4096 + 17, 4 * 4096 + 5, 9 * 4096 + 4095, PAGE + 12 * 4096, 2 * PAGE + 100] {
+            title[at] ^= 0x5A;
+        }
+        crate::watch::wrote_own(p / PAGE + 2, &[]);
+        let stats = || [MERGE_PIECES[0].load(Relaxed), MERGE_PIECES[1].load(Relaxed), MERGED[0].load(Relaxed), MERGED[2].load(Relaxed)];
+        let was = stats();
+        let mut runs_left = 64;
+        assert!(!shadow.merge_under_writes(p, len, &mut runs_left), "the merge leaves the flights to be settled");
+        let now = stats();
+        // SAFETY: the copy's mapping holds `len` bytes.
+        let copy = unsafe { std::slice::from_raw_parts(shadow.data, len) };
+        assert!(copy == &title[..], "the copy holds the title's bytes");
+        assert_eq!(now[0] - was[0], 2, "pages done by their 4 KiB pages: the first and the second");
+        assert_eq!(now[1] - was[1], 4, "4 KiB pages looked at: three of the first page, one of the second");
+        assert_eq!(now[2] - was[2], 4, "stretches read: two, one, and the third page whole");
+        assert_eq!(now[3] - was[3], 5, "bytes put in");
+        // Taken: a second look finds nothing stale.
+        assert!(!shadow.merge_under_writes(p, len, &mut runs_left));
+        assert_eq!(stats()[2], now[2], "no page looked at again");
+        crate::watch::TEST_MERGE_PIECES.set(None);
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(test)]

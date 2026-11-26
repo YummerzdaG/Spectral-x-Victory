@@ -5092,6 +5092,13 @@ fn late_line(frames: f64) {
             gave_up[2],
             gave_up[3]
         );
+        if crate::watch::merge_pieces() {
+            let [pages, pieces] = crate::shadow::merge_pieces_stats().map(|n| n as f64 / frames);
+            tracing::info!(
+                "of them per frame, pages done by their written 4 KiB pages alone (VICTORY_MERGE_PIECES=1): {pages:.0}, \
+                 {pieces:.0} such 4 KiB pages (each stretch of them counted above as a page looked at); the others whole"
+            );
+        }
     }
     {
         let found = [0, 1].map(|i| crate::shadow::LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
