@@ -4213,7 +4213,8 @@ impl Shadow {
     /// the part's 4 KiB pages as written since it was last asked, or the memory is a view and the guards do not
     /// hold its block clean, or the journal has noted the page again since the refresh's list was read (`write`
     /// is what the list said). That write makes the part stale at the asking that finds it, with the switch too.
-    /// A difference with none of those is a part the switch would have left stale: counted and said.
+    /// A difference with none of those, a millisecond on too, is a part the switch would have left stale: counted
+    /// and said.
     ///
     /// Not read: a copy in a GPU upload heap or in place (no CPU side to read at speed).
     fn part_check(&self, page: usize, a: usize, b: usize, write: u64, noted: u64) {
@@ -4233,11 +4234,18 @@ impl Shadow {
         if title[..] == *held {
             return;
         }
-        let kernel: Vec<Option<bool>> =
-            (a / KERNEL_PAGE..b.div_ceil(KERNEL_PAGE)).map(|k| crate::watch::written_since(k * KERNEL_PAGE)).collect();
-        let under_way = kernel.contains(&Some(true))
-            || (kernel.contains(&None) && !crate::watch::clean(page))
-            || crate::watch::last_write(page) > write;
+        let told = || {
+            let kernel: Vec<Option<bool>> =
+                (a / KERNEL_PAGE..b.div_ceil(KERNEL_PAGE)).map(|k| crate::watch::written_since(k * KERNEL_PAGE)).collect();
+            kernel.contains(&Some(true)) || (kernel.contains(&None) && !crate::watch::clean(page)) || crate::watch::last_write(page) > write
+        };
+        // Asked once more a millisecond on before it counts: a store of ours through a view of our own (another
+        // copy's shader writes landing in this memory) is in title memory a moment before the journal hears of it
+        // (`Shadow::put_back_own`: the store, then `crate::watch::wrote_own`).
+        let under_way = told() || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            told()
+        };
         if under_way {
             REFRESH_PARTS[9].fetch_add(1, Relaxed);
             return;
