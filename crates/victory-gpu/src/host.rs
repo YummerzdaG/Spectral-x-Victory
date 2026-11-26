@@ -2154,11 +2154,11 @@ fn rehash_runs() -> bool {
 /// takes them one after the other. The compare after the lists records
 /// its passes one behind the other with nothing between. Measured by the
 /// card meter in two runs of the cell room (fps-next's g14l and g14m,
-/// 11-25): 190 hash passes and 97 compare passes a frame took 13 ms and
+/// 11-25): 164 hash passes and 97 compare passes a frame took 12.5 ms and
 /// 5.4 ms of the card; with every title buffer's copy in the card's memory
 /// (`VICTORY_CARD_BUFFERS_MIN_KB=64`) 400 hash passes took 62 ms and 395
 /// compare passes 6 ms, for the same bytes sent up (108 MB against 95). A
-/// compare pass more cost 2 microseconds, a hash pass more 230.
+/// compare pass more cost 2 microseconds, a hash pass more 210.
 ///
 /// The commands and their operands are the same; only their order within
 /// our own list changes. A copy's hash pass reads that copy's buffer and
