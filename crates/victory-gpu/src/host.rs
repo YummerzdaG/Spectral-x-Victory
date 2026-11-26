@@ -3904,6 +3904,14 @@ fn late_line(frames: f64) {
             "the relay's write-back per frame: {wrote:.0} pages of 64 KiB written into title memory, {kept:.0} of them kept \
              current in their copy (VICTORY_ECHO_SKIP=1), {left:.0} to be read in again by the next refresh (the echo)"
         );
+        if crate::watch::parts_on() {
+            let [pages, left] = crate::shadow::parts_stats().map(|n| n as f64 / frames);
+            tracing::info!(
+                "refreshes by parts per frame (VICTORY_PAGE_PARTS=1): {pages:.0} stale pages of 64 KiB, {:.1} MB of them left \
+                 out (not written since they were taken)",
+                left / (1 << 20) as f64
+            );
+        }
         if inflight_fetch() {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(

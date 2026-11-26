@@ -32,6 +32,49 @@ use std::sync::Mutex;
 pub(crate) const PAGE: usize = 64 << 10;
 /// The kernel's page, the unit of its answers.
 const KERNEL_PAGE: usize = 4096;
+/// The kernel pages of a page.
+const PARTS: usize = PAGE / KERNEL_PAGE;
+/// All of a page's parts, a bit each.
+pub(crate) const WHOLE: u16 = u16::MAX;
+
+/// Whether the kernel pages of a page that the kernel names written are
+/// kept, and a refresh of a page taken before copies those 4 KiB parts and
+/// not the whole 64 KiB (`VICTORY_PAGE_PARTS=1`; off by default). What is
+/// tracked and checked stays the page. After avatarmanz/VIctory-7900XTX
+/// 3ead56e175 (by hand, on our journal): there, 29 MB a frame written so
+/// were most of 114 MB copied, and as much sent up and hashed again.
+pub(crate) fn parts_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_PAGE_PARTS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("refreshes copy the 4 KiB parts of a page written since it was taken (VICTORY_PAGE_PARTS=1)");
+        }
+        on
+    })
+}
+
+/// The kernel's answer `found` (addresses of written kernel pages) as pages
+/// with their written parts, a bit each, in the order found.
+fn by_page(found: &[usize]) -> Vec<(usize, u16)> {
+    let mut pages: Vec<(usize, u16)> = Vec::with_capacity(found.len());
+    for &at in found {
+        let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
+        match pages.last_mut() {
+            Some((last, parts)) if *last == page => *parts |= part,
+            _ => pages.push((page, part)),
+        }
+    }
+    pages
+}
+
+/// Of pages of a copy found stale (page number, the asking it took the
+/// page at): the parts written since, a bit each, in the same order
+/// ([`WHOLE`] where the journal knows no parts of the page).
+pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    pages.iter().map(|&(page, taken)| j.parts_since(page, taken)).collect()
+}
 
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
@@ -72,6 +115,45 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// With [`parts_on`]: of a page the kernel found written in part, the
+    /// asking that last found each of its sixteen 4 KiB parts written. A
+    /// page not here was written whole, as far as anyone knows.
+    parts: BTreeMap<usize, [u64; PARTS]>,
+}
+
+impl Journal {
+    /// Page `page` was found written by asking `now`, in the parts `parts`
+    /// (a bit each; [`WHOLE`] for all, or where nobody can say). Returns
+    /// the asking that had found it written before (0: never).
+    fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.note_as(page, parts, now, parts_on())
+    }
+
+    fn note_as(&mut self, page: usize, parts: u16, now: u64, keep_parts: bool) -> u64 {
+        let before = self.written.insert(page, now).unwrap_or(0);
+        if parts == WHOLE || !keep_parts {
+            if !self.parts.is_empty() {
+                self.parts.remove(&page);
+            }
+            return before;
+        }
+        // The parts not named were last written when the page last was.
+        let all = self.parts.entry(page).or_insert([before; PARTS]);
+        for (k, at) in all.iter_mut().enumerate() {
+            if parts >> k & 1 != 0 {
+                *at = now;
+            }
+        }
+        before
+    }
+
+    /// The parts of `page` written by an asking after `taken`.
+    fn parts_since(&self, page: usize, taken: u64) -> u16 {
+        match self.parts.get(&page) {
+            Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
+            None => WHOLE,
+        }
+    }
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
@@ -82,6 +164,7 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    parts: BTreeMap::new(),
 });
 
 /// Ranges of one submission closer than this are asked about together:
@@ -278,7 +361,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // (fxceless/victory-fork#410).
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        j.note(page, WHOLE, now);
     }
 }
 
@@ -320,8 +403,8 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     j.asked += 1;
     let now = j.asked;
     let found: Vec<usize> = j.found[..count].to_vec();
-    for &at in &found {
-        j.written.insert(at / PAGE, now);
+    for (page, parts) in by_page(&found) {
+        j.note(page, parts, now);
     }
     Some((now, j.resets, found))
 }
@@ -350,10 +433,10 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = j.written.insert(page, now).unwrap_or(0);
+    let before = j.note(page, WHOLE, now);
     for &other in others {
         if other != page {
-            j.written.insert(other, now);
+            j.note(other, WHOLE, now);
         }
     }
     (before, now)
@@ -418,9 +501,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         slow(started.elapsed().as_micros() as u64);
     }
     let now = j.ahead_asked;
-    for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+    for (page, parts) in by_page(&j.found[..count]) {
+        j.note(page, parts, now);
     }
     true
 }
@@ -518,9 +600,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     }
     j.asked += 1;
     let now = j.asked;
-    let pages = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded);
-    for page in pages.collect::<Vec<_>>() {
-        j.written.insert(page, now);
+    // The guards answer by blocks: those pages count as written whole.
+    let mut pages = by_page(&j.found[..count]);
+    pages.extend(guarded.into_iter().map(|page| (page, WHOLE)));
+    for (page, parts) in pages {
+        j.note(page, parts, now);
     }
     Some((
         now,
@@ -1334,6 +1418,58 @@ fn writable(at: usize) -> bool {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
     n != 0 && info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::*;
+
+    fn journal() -> Journal {
+        Journal {
+            asked: 0,
+            resets: 0,
+            written: BTreeMap::new(),
+            found: Vec::new(),
+            ahead: Vec::new(),
+            ahead_asked: 0,
+            kept: false,
+            parts: BTreeMap::new(),
+        }
+    }
+
+    /// The parts of a page written since an asking (after avatarmanz
+    /// 3ead56e175's test of its own journal).
+    #[test]
+    fn the_parts_of_a_page_written_since_it_was_taken() {
+        let mut j = journal();
+        assert_eq!(j.parts_since(7, 0), WHOLE);
+        assert_eq!(j.note_as(7, WHOLE, 3, true), 0);
+        // Parts 0 and 5 at 4, part 5 again at 6: since 2 the whole page.
+        assert_eq!(j.note_as(7, 0b10_0001, 4, true), 3);
+        assert_eq!(j.note_as(7, 0b10_0000, 6, true), 4);
+        assert_eq!(j.parts_since(7, 2), WHOLE);
+        assert_eq!(j.parts_since(7, 3), 0b10_0001);
+        assert_eq!(j.parts_since(7, 4), 0b10_0000);
+        assert_eq!(j.parts_since(7, 5), 0b10_0000);
+        assert_eq!(j.parts_since(7, 6), 0);
+        assert_eq!(j.written[&7], 6);
+        // Written whole: all of it, whoever took it before.
+        assert_eq!(j.note_as(7, WHOLE, 8, true), 6);
+        assert_eq!(j.parts_since(7, 7), WHOLE);
+        // Never written before: what was not named was never written.
+        assert_eq!(j.note_as(9, 0b100, 9, true), 0);
+        assert_eq!(j.parts_since(9, 5), 0b100);
+        // Without the switch nothing is kept: the whole page, as before.
+        assert_eq!(j.note_as(9, 0b1000, 10, false), 9);
+        assert_eq!(j.parts_since(9, 9), WHOLE);
+    }
+
+    #[test]
+    fn kernel_pages_fold_into_pages_with_their_parts() {
+        let found = [PAGE * 3, PAGE * 3 + 5 * KERNEL_PAGE, PAGE * 4 + 15 * KERNEL_PAGE, PAGE * 6];
+        assert_eq!(by_page(&found), [(3, 0b10_0001), (4, 1 << 15), (6, 1)]);
+        assert!(by_page(&[]).is_empty());
+    }
 }
 
 #[cfg(test)]
