@@ -1438,6 +1438,15 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
             take(0, len);
         } else {
             take(0, WINDOW);
+            // With `VICTORY_RECHECK_LEVELS=1`, one window inside each level between the tail and level 0 too
+            // ([`recheck_levels`]).
+            if recheck_levels() {
+                let mut from = len / 8;
+                while from >= 2 * WINDOW {
+                    take(from & !0xfff, WINDOW);
+                    from /= 4;
+                }
+            }
             take((len / 2) & !0xfff, WINDOW);
             take(len - WINDOW, WINDOW);
         }
@@ -1446,6 +1455,69 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
     let mut first = [0u8; 8];
     first.copy_from_slice(&hash.as_bytes()[..8]);
     u64::from_le_bytes(first) | 1
+}
+
+/// `VICTORY_RECHECK_LEVELS=1`: [`fingerprint`] also reads 16 KiB inside every level between the mip tail and
+/// level 0. A texture's levels lie smallest first, level 0 last (`victory_formats::texture`), so with whole
+/// levels of about 3/4, 3/16, 3/64 ... of the memory from the end, level k (k >= 1) spans about
+/// `[len / 4^(k+1), len / 4^k)` and a window at `len / 2^(2k+1)` lies inside it. Unset, the look reads the start
+/// (the tail), the middle and the end (level 0) alone: a storage fill of levels 1 to about 4 after the slot's
+/// upload, which the runtime reports (`watch::title_memory_written`, pages) but the slot is not made due for
+/// unless `VICTORY_PAGE_WRITES` has bit 2, changes none of those windows, and the slot keeps those levels as they
+/// were at its upload (zeros where the pages were not filled yet: black at the distances that sample them, or
+/// another texture's blocks where the memory held one) for the rest of the run.
+pub(crate) fn recheck_levels() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RECHECK_LEVELS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_LEVELS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`recheck_levels`], for its thread only.
+    static TEST_RECHECK_LEVELS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::{TEST_RECHECK_LEVELS, fingerprint};
+
+    /// A 2048x2048 BC7 texture's chain (about 5.3 MiB, level 0 the last 4 MiB): a fill of level 1 or level 2
+    /// after the upload goes unseen by the look of the start, middle and end, and is seen with
+    /// `VICTORY_RECHECK_LEVELS=1`; a change of level 0 or the tail is seen either way.
+    #[test]
+    fn a_fill_of_a_middle_level_is_seen_only_with_the_level_windows() {
+        let l0 = 4 << 20;
+        let len = l0 + (1 << 20) + (256 << 10) + (64 << 10) + (16 << 10) + (4 << 10) + 4096;
+        // Level k starts where the levels after it end: level 0 at len - l0, level 1 at len - l0 - l0/4 ...
+        let start = |k: u32| (0..=k).fold(len, |end, j| end - (l0 >> (2 * j)));
+        let print = |mem: &Vec<u8>| fingerprint(mem.as_ptr() as u64, mem.len() as u64);
+        let fill = |mem: &mut Vec<u8>, from: usize, bytes: usize| {
+            for (i, b) in mem[from..from + bytes].iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+            }
+        };
+        for on in [false, true] {
+            TEST_RECHECK_LEVELS.set(Some(on));
+            for k in [1u32, 2] {
+                let mut mem = vec![0u8; len];
+                let before = print(&mem);
+                fill(&mut mem, start(k), l0 >> (2 * k));
+                assert_eq!(before != print(&mem), on, "level {k}, switch {on}");
+            }
+            // Level 0 and the tail: seen either way.
+            for (from, bytes) in [(start(0), l0), (0, 4096)] {
+                let mut mem = vec![0u8; len];
+                let before = print(&mem);
+                fill(&mut mem, from, bytes);
+                assert_ne!(before, print(&mem), "from {from:#x}, switch {on}");
+            }
+        }
+        TEST_RECHECK_LEVELS.set(None);
+    }
 }
 
 /// Whether a title texture has a staging buffer: a list recorded its
