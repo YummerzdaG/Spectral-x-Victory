@@ -5317,8 +5317,9 @@ mod tests {
         };
         // Slots 0..8 and 8..16 of the ring: the search now starts at 16.
         assert_eq!((heap.dynamic(8), heap.dynamic(8)), (Some(4), Some(12)));
-        // Everything after them, so that only what is given back is free.
-        let rest = heap.dynamic - 16;
+        // Everything after them, so that only what is given back is free
+        // (but the last slot, which is never given: ours, myokex 4436f8f1).
+        let rest = heap.dynamic - 16 - 1;
         assert_eq!(heap.dynamic(rest), Some(4 + 16));
         // The search starts at 0 again. Slots 0..16 back, then 0..12 taken:
         // it starts at 12, with 12..16 free.
