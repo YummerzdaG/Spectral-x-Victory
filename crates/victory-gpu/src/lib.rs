@@ -85,9 +85,12 @@ mod texture;
 mod watch;
 #[cfg(windows)]
 mod texback;
+mod wc;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use wc::title_memory_reserved;
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]

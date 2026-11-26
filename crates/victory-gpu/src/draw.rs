@@ -623,6 +623,74 @@ pub(crate) fn dispatched() -> u64 {
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
+/// `VICTORY_FILL_FROM_CARD` (off by default). `1`: a constant buffer view
+/// (in a descriptor table, or a root view not 256-byte aligned) whose range
+/// shaders of a submission not yet copied back may write is read from the
+/// card instead of filled from title memory: bound to its host copy where
+/// that is 256-byte aligned, else copied there on the card into the list's
+/// room for constants (`HostList::card_constants`). A fill of such a range
+/// makes the submission wait for those flights first (wc: one such wait a
+/// frame, 80-89 ms); the host copy already holds what they write. `2`: as
+/// `1`, and every aligned view in a table is bound to its host copy.
+pub(crate) fn fill_from_card() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_FILL_FROM_CARD").as_deref() {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::warn!(
+                mode,
+                "VICTORY_FILL_FROM_CARD: constant buffer views under flights' shader writes are read from the card, not filled"
+            );
+        }
+        mode
+    })
+}
+
+/// With [`fill_from_card`]: where a constant buffer view of title memory
+/// `[address, address + size)` is read instead of a fill, or None for the
+/// fill as before.
+fn card_constant(list: &HostList, address: u64, size: u32) -> Option<u64> {
+    use crate::host::CARD_CONSTANTS;
+    let mode = fill_from_card();
+    if mode == 0 || size == 0 {
+        return None;
+    }
+    let len = u64::from(size.min(64 << 10));
+    let shadow = crate::shadow::find(address, len)?;
+    if shadow.left(address) < len {
+        return None;
+    }
+    let pending = shadow.writes_pending_at(address as usize, len as usize);
+    if mode == 1 && !pending {
+        return None;
+    }
+    let gpu = shadow.gpu(address);
+    // The view reads whole 256-byte steps: they must lie in the buffer.
+    // SAFETY: a live buffer.
+    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    if gpu % 256 == 0 && shadow.offset(address) + len.next_multiple_of(256) <= width {
+        shadow.refresh(list, address, len);
+        CARD_CONSTANTS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(gpu);
+    }
+    if !pending {
+        return None;
+    }
+    shadow.refresh(list, address, len);
+    let copied = list.card_constants(&shadow.buffer, shadow.offset(address), len);
+    if copied.is_some() {
+        CARD_CONSTANTS[1].fetch_add(1, Ordering::Relaxed);
+        CARD_CONSTANTS[3].fetch_add(len, Ordering::Relaxed);
+    } else {
+        CARD_CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
+    }
+    copied
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
@@ -638,6 +706,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     let gpu = shadow.gpu(address);
     if srv || gpu % 256 == 0 {
         shadow.refresh(list, address, len);
+        return Some(gpu);
+    }
+    if let Some(gpu) = card_constant(list, address, len as u32) {
         return Some(gpu);
     }
     let (gpu, to) = list.scratch(len)?;
@@ -2875,6 +2946,10 @@ impl State {
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if let Some(gpu) = card_constant(list, address, size) {
+                            host.constant_at(index, gpu, size);
+                            continue;
+                        }
                         let Some((gpu, to)) = list.scratch(u64::from(size)) else {
                             host.make_null(index);
                             continue;

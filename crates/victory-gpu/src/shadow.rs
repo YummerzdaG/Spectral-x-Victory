@@ -2658,6 +2658,11 @@ unsafe impl Send for Shadow {}
 unsafe impl Sync for Shadow {}
 
 impl Shadow {
+    /// Where the title buffer starts (`crate::wc`).
+    pub(crate) fn title_start(&self) -> usize {
+        self.start as usize
+    }
+
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
@@ -3284,6 +3289,13 @@ impl Shadow {
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
         !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether shaders of a submission not yet copied back may be writing
+    /// title memory `[address, address + len)` of the copy.
+    pub(crate) fn writes_pending_at(&self, address: usize, len: usize) -> bool {
+        let end = address.saturating_add(len);
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, to)| from < end && address < to)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
