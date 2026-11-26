@@ -91,7 +91,7 @@ pub use wc::title_memory_reserved;
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    remap_part, remap_timed, title_memory_reading, title_memory_remapped, title_memory_remapping,
-    title_memory_written,
+    remap_part, remap_timed, title_memory_committed, title_memory_reading, title_memory_remapped,
+    title_memory_remapping, title_memory_written,
     writing as kernel_will_write,
 };
