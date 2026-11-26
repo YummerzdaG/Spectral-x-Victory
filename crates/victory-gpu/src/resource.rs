@@ -1194,6 +1194,75 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// The title's depth textures by the address of their memory, each address
+/// with every live one placed there: [`shared_depth`].
+#[cfg(windows)]
+static DEPTH_AT: std::sync::Mutex<std::collections::BTreeMap<u64, Vec<usize>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// `VICTORY_DEPTH_SHARE=1`: two depth textures the title places in one
+/// memory, of one size, format, level and layer count and sample count,
+/// get one host texture between them, as they have one memory on the
+/// console. The title draws the cell window's frosted glass (and the
+/// transparent things after it) against a second depth texture over the
+/// memory of the scene's: what the scene drew there (the partner in front of the
+/// window) is in it on the console, and was not on the host, where each
+/// had a texture of its own, so the glass covered her. Off by default.
+#[cfg(windows)]
+fn depth_share() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_SHARE").is_some_and(|v| v == "1"))
+}
+
+/// For depth texture `this` (whose host copy is not made yet), the host
+/// copy of another depth texture alive in the same memory, of the same
+/// shape and format, if that one has one ([`depth_share`]).
+#[cfg(windows)]
+fn shared_depth(this: This, r: &Resource) -> Option<Made> {
+    const DEPTH: u32 = 0x2;
+    if !depth_share() || r.desc.flags & DEPTH == 0 {
+        return None;
+    }
+    let table = DEPTH_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let others = table.get(&(r.data() as u64))?;
+    for &other in others {
+        if other == this as usize {
+            continue;
+        }
+        let o = resource(other as This);
+        let (a, b) = (&o.desc, &r.desc);
+        let alike = a.dimension == b.dimension
+            && a.width == b.width
+            && a.height == b.height
+            && a.format == b.format
+            && a.mip_levels == b.mip_levels
+            && a.depth_or_array_size == b.depth_or_array_size
+            && a.sample_count == b.sample_count;
+        if !alike {
+            continue;
+        }
+        // Not waited for: the other's lock may be held by a thread that
+        // waits for this one's (the table's lock is held here as well).
+        let Ok(made) = o.host.made.try_lock() else { continue };
+        if let Some(made) = made.as_ref() {
+            use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+            static LINES: AtomicU32 = AtomicU32::new(0);
+            if LINES.fetch_add(1, Relaxed) < 64 {
+                tracing::info!(
+                    resource = ?this,
+                    with = format_args!("{other:#x}"),
+                    address = format_args!("{:#x}", r.data() as u64),
+                    flags = b.flags,
+                    other_flags = a.flags,
+                    "depth texture shares the host texture of the one in its memory"
+                );
+            }
+            return Some(made.clone());
+        }
+    }
+    None
+}
+
 /// Diagnostics (`VICTORY_DEPTH_PLACES=1`): one line per depth texture and
 /// per host-written texture of a million texels or more the title makes,
 /// with the memory it lies in, and the texture that was at that address
@@ -1423,6 +1492,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
+        }
+        if let Some(shared) = shared_depth(this, r) {
+            r.host.used.store(crate::host::moment(), Relaxed);
+            *made = Some(shared.clone());
+            return Some(shared);
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -2429,6 +2503,14 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
+        if desc.flags & 0x2 != 0 {
+            DEPTH_AT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(resource.data() as u64)
+                .or_default()
+                .push(at);
+        }
         if !fills(&desc) {
             let before = TARGETS_AT
                 .lock()
@@ -2458,6 +2540,16 @@ impl Drop for Resource {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             textures().remove(&address);
+            if self.desc.flags & 0x2 != 0 {
+                let mut table = DEPTH_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let at = self.data() as u64;
+                if let Some(list) = table.get_mut(&at) {
+                    list.retain(|&r| r != address);
+                    if list.is_empty() {
+                        table.remove(&at);
+                    }
+                }
+            }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
