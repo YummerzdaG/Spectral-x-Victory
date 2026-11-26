@@ -114,11 +114,19 @@ fn too_dear(shaders: &[Arc<Shader>]) -> bool {
 /// at the world's first frame, each 5 to 9 s of AMD's compiler. They stood in
 /// the queue before the passes that make the picture, and with the structure
 /// builder off there is no hit to shade.
-/// `VICTORY_RT_RESOLVE=1` makes them, as does the builder being on.
+/// `VICTORY_RT_RESOLVE=1` makes them, as does a builder being on: the
+/// console's own (`VICTORY_BVH_BUILDER=1`) or ours on the CPU
+/// (`bvh_build`, on unless `VICTORY_BVH_BUILD=0`; `VICTORY_RT_RESOLVE=0`
+/// leaves them out all the same).
 fn without_structures(shaders: &[Arc<Shader>]) -> bool {
     static MADE: OnceLock<bool> = OnceLock::new();
     let on = |name| std::env::var_os(name).is_some_and(|v| v == "1");
-    let made = *MADE.get_or_init(|| on("VICTORY_RT_RESOLVE") || on("VICTORY_BVH_BUILDER"));
+    let off = |name| std::env::var_os(name).is_some_and(|v| v == "0");
+    let made = *MADE.get_or_init(|| {
+        on("VICTORY_RT_RESOLVE")
+            || on("VICTORY_BVH_BUILDER")
+            || (crate::bvh_build::enabled() && !off("VICTORY_RT_RESOLVE"))
+    });
     !made && named(shaders, b"CS_RaytracingResolve")
 }
 

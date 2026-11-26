@@ -2373,9 +2373,11 @@ impl HostHeap {
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
             // The title address of the buffer view, after the strides
             // (`victory_shader::emit::SLOT_ADDRESSES`): low dword, then high.
+            // (A ray-tracing view: its structure's address, as `host_word`
+            // gives for one read from a table.)
             let address = view
-                .and_then(buffer_range)
-                .map_or(0, |range| range.0);
+                .and_then(|v| buffer_range(v).map(|range| range.0).or_else(|| structure_address(v)))
+                .unwrap_or(0);
             // SAFETY: as above, two dwords inside the mapping.
             unsafe {
                 let at = (*data as *mut u32).add((victory_shader::emit::SLOT_ADDRESSES + 2 * index) as usize);
@@ -3219,6 +3221,40 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     } else {
         crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
     }
+}
+
+/// The title address of the acceleration structure a ray-tracing shader view
+/// names (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`: made with no
+/// resource, the structure's address in the description).
+pub(crate) fn acceleration_structure(view: &View) -> Option<u64> {
+    let View::Shader(_, Some(words)) = view else {
+        return None;
+    };
+    let desc = srv_desc(words);
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE {
+        return None;
+    }
+    // SAFETY: the union member of that dimension.
+    let location = unsafe { desc.Anonymous.RaytracingAccelerationStructure.Location };
+    (location != 0).then_some(location)
+}
+
+/// [`acceleration_structure`] as the trace programs get it: none while every
+/// ray is to miss ([`crate::bvh_build::rt_miss`]). The programs then read
+/// address 0, where no title memory is, and each traversal ends at its first
+/// node test.
+pub(crate) fn structure_address(view: &View) -> Option<u64> {
+    let address = acceleration_structure(view)?;
+    if crate::bvh_build::rt_miss() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "ray-tracing views give the trace programs no structure: every ray misses (VICTORY_RT_MISS=1, or the structure builder is off)"
+            );
+        });
+        return None;
+    }
+    Some(address)
 }
 
 /// The title memory a buffer shader or unordered access view reads: its
@@ -4694,6 +4730,26 @@ mod tests {
         ] {
             assert_eq!(bit_exact_format(kept), kept);
         }
+    }
+
+    /// A ray-tracing view (no resource) gives its structure's address; a
+    /// buffer view and a view without a description give none.
+    #[test]
+    fn acceleration_structure_views_give_their_address() {
+        let mut words = [0u32; 10];
+        words[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        words[2] = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        words[4] = 0x1234_5600;
+        words[5] = 0xD5;
+        assert_eq!(acceleration_structure(&View::Shader(0, Some(words))), Some(0xD5_1234_5600));
+        assert_eq!(buffer_range(&View::Shader(0, Some(words))), None);
+        let mut buffer = words;
+        buffer[1] = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        assert_eq!(acceleration_structure(&View::Shader(0, Some(buffer))), None);
+        assert_eq!(acceleration_structure(&View::Shader(0, None)), None);
+        words[4] = 0;
+        words[5] = 0;
+        assert_eq!(acceleration_structure(&View::Shader(0, Some(words))), None);
     }
 
     /// A null texture UAV keeps the title's dimension (3D for the world's
