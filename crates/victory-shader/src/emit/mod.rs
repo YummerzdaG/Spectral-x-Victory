@@ -344,6 +344,33 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     emit(&c, &native, &p, &st, &io, &res)
 }
 
+thread_local! {
+    /// [`with_wave_wide_last`] runs on this thread.
+    static WIDE_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation on this thread) as `VICTORY_WAVE_WIDE=last` runs every one: a
+/// console wave64 compute program that every other form leaves at 64 lanes or stops, on a host
+/// of 32-lane waves, is tried last with the per-lane branches around its cross-lane code taken
+/// wave-wide ([`widen`]). A program another form takes keeps that form.
+///
+/// For the shaders a list names (`VICTORY_WAVE_WIDE_ONLY`, read by the GPU crate's shader
+/// cache, which files them under a key of their own): with `=last` on NVIDIA the Chapter I
+/// picture came right, and a frame cost 45% more (11-26); the list takes the form only to the
+/// programs worth it.
+pub fn with_wave_wide_last<R>(f: impl FnOnce() -> R) -> R {
+    let was = WIDE_LAST.replace(true);
+    let r = f();
+    WIDE_LAST.set(was);
+    r
+}
+
+/// Whether the wave-wide form is the last try of this translation: `VICTORY_WAVE_WIDE=last`,
+/// or inside [`with_wave_wide_last`].
+fn wide_last() -> bool {
+    WIDE_LAST.get() || std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "last")
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -430,7 +457,8 @@ pub fn emit(
         // `VICTORY_WAVE_WIDE=last`: the same form, but only for programs that every other
         // form below leaves at 64 lanes (on a 32-lane host those are refused outright), so
         // the programs the approximate forms already take keep their barrier-free form.
-        let wide_last = std::env::var_os("VICTORY_WAVE_WIDE").is_some_and(|v| v == "last");
+        // (Or inside [`with_wave_wide_last`], for this translation alone.)
+        let wide_last = wide_last();
         // exact first: each host wave on its own where that is exact (the idiom, every
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
@@ -518,6 +546,7 @@ pub fn emit(
         // `GpuParticleUpdate:CS_Visibility` on NVIDIA), so nothing that runs today moves to
         // the form with barriers in branches, which is what lost the card with
         // `VICTORY_WAVE_WIDE=1` (programs that had an approximate form moved to it).
+        // ([`with_wave_wide_last`]: the same for one translation.)
         if wide_last {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form(ir::without_skips(p, true)) } else { None };
@@ -958,6 +987,19 @@ mod tests {
         if let Err(e) = emit(&c, &native, &p, &st, &io, &res) {
             assert!(e.to_string().contains("its own value"), "{e}");
         }
+    }
+
+    /// The wave-wide last try is on inside `with_wave_wide_last` (nested too), and after it as
+    /// it was before (`VICTORY_WAVE_WIDE=last` alone).
+    #[test]
+    fn the_wave_wide_last_try_is_on_inside_with_wave_wide_last() {
+        let before = super::wide_last();
+        assert!(super::with_wave_wide_last(super::wide_last));
+        assert!(super::with_wave_wide_last(|| super::with_wave_wide_last(super::wide_last) && super::wide_last()));
+        assert_eq!(super::wide_last(), before);
+        // (another thread is not inside it)
+        let other = std::thread::spawn(super::wide_last).join().unwrap();
+        assert!(super::with_wave_wide_last(|| std::thread::spawn(super::wide_last).join().unwrap() == other));
     }
 
     /// A wave64 compute program: `body`, then a store of v1 to a UAV.
