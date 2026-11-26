@@ -365,8 +365,25 @@ pub(crate) fn last_write(page: usize) -> u64 {
 /// last found `page` written (0: never) and the new one, for the copy
 /// that wrote to note itself current.
 pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
+    let mut pages = Vec::with_capacity(others.len() + 1);
+    pages.push(page);
+    pages.extend_from_slice(others);
+    let (now, stamps) = wrote_own_pages(&pages, false);
+    (stamps[0].1, now)
+}
+
+/// As [`wrote_own`], for `pages` (the written page first, then the same
+/// physical page at its other title addresses): every one of them counts
+/// as written at a new asking. Gives that asking and, for each page once
+/// (in order, the written page first), the asking that had last found it
+/// written (0: never) and, with `want_clean`, whether its guard was clean
+/// then (no title write had opened it; fx #1385, SalmanBarkat: a sibling
+/// copy is noted current only then). The guards' lock is taken under the
+/// journal's, as everywhere ([`unchanged_known`]).
+pub(crate) fn wrote_own_pages(pages: &[usize], want_clean: bool) -> (u64, Vec<(usize, u64, bool)>) {
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
+    let g = want_clean.then(guards);
     j.asked += 1;
     let now = j.asked;
     // As in [`wrote`]: an asking that stands for a submission, or for a
@@ -375,15 +392,17 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = note(j, page, now).unwrap_or(0);
-    j.sub.remove(&page);
-    for &other in others {
-        if other != page {
-            note(j, other, now);
-            j.sub.remove(&other);
+    let mut seen: Vec<(usize, u64, bool)> = Vec::with_capacity(pages.len());
+    for &page in pages {
+        if seen.iter().any(|&(p, ..)| p == page) {
+            continue;
         }
+        let clean = g.as_ref().is_some_and(|g| g.clean.contains(&page));
+        let before = note(j, page, now).unwrap_or(0);
+        j.sub.remove(&page);
+        seen.push((page, before, clean));
     }
-    (before, now)
+    (now, seen)
 }
 
 /// The asking that last found the 64 KiB page numbered `page` written (0:

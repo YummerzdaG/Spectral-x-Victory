@@ -3280,7 +3280,37 @@ impl Shadow {
     /// and is reported at a later asking, which every copy then takes,
     /// this one too. False with nothing done if the switch is off or the
     /// memory cannot be written that way (the caller writes as before).
+    /// With [`merge_to_siblings`] (fx #1385): a stretch over two pages is
+    /// stored a page at a time, and other copies that hold the same title
+    /// bytes get them too ([`Shadow::merged_to_siblings`]).
     fn put_back_own(&self, at: usize, bytes: &[u8]) -> bool {
+        if !crate::inplace::back_own() {
+            return false;
+        }
+        if !merge_to_siblings() {
+            return self.put_back_own_page(at, bytes, false);
+        }
+        self.put_back_own_split(at, bytes)
+    }
+
+    /// [`Shadow::put_back_own`] with the siblings, a page at a time (the
+    /// switches not asked: for tests too).
+    fn put_back_own_split(&self, at: usize, bytes: &[u8]) -> bool {
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let piece_at = at + offset;
+            let n = (PAGE - piece_at % PAGE).min(bytes.len() - offset);
+            if !self.put_back_own_page(piece_at, &bytes[offset..offset + n], true) {
+                return false;
+            }
+            offset += n;
+        }
+        true
+    }
+
+    /// [`Shadow::put_back_own`] for a stretch inside one page; with
+    /// `siblings`, the other copies that hold it are found and given it.
+    fn put_back_own_page(&self, at: usize, bytes: &[u8], siblings: bool) -> bool {
         /// Since the start: stretches and bytes stored this way, pages
         /// noted current for their copy, stretches written the old way;
         /// and with `VICTORY_BACK_OWN_CHECK=1`: stores the title's own
@@ -3288,12 +3318,11 @@ impl Shadow {
         /// CPU side in the copy differs from title memory, and those of
         /// them whose guard was clean (a hole in the rule: a title write
         /// on its way leaves the guard open).
-        static OWN_WRITES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+        /// With [`merge_to_siblings`] also: stretches some other copy was
+        /// found to hold, and pieces of other copies given the merged bytes.
+        static OWN_WRITES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
         static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let check = *CHECK.get_or_init(|| std::env::var_os("VICTORY_BACK_OWN_CHECK").is_some_and(|v| v == "1"));
-        if !crate::inplace::back_own() {
-            return false;
-        }
         let Some(shown) = crate::inplace::write_own(at, bytes) else {
             OWN_WRITES[3].fetch_add(1, Ordering::Relaxed);
             return false;
@@ -3306,8 +3335,14 @@ impl Shadow {
             }
         }
         let page = at / PAGE;
-        let others: Vec<usize> = shown.iter().map(|&a| a / PAGE).filter(|&p| p != page).collect();
-        let (before, now) = crate::watch::wrote_own(page, &others);
+        let mut pages: Vec<usize> = Vec::with_capacity(shown.len() + 1);
+        pages.push(page);
+        pages.extend(shown.iter().map(|&a| a / PAGE).filter(|&p| p != page));
+        // Looked for before the journal is told, so that the guards are
+        // asked under its lock only when some other copy holds the bytes.
+        let others = if siblings { self.siblings_of(&pages, at % PAGE, bytes.len()) } else { Vec::new() };
+        let (now, stamps) = crate::watch::wrote_own_pages(&pages, !others.is_empty());
+        let before = stamps[0].1;
         // A placed texture there changed with no descriptor written (what
         // `crate::watch::writing` tells the texture table on the old way).
         crate::descriptor::host::remapped(at, bytes.len());
@@ -3339,20 +3374,127 @@ impl Shadow {
                 }
             }
         }
+        if !others.is_empty() {
+            OWN_WRITES[7].fetch_add(1, Ordering::Relaxed);
+            let given = self.merged_to_siblings(&others, at % PAGE, bytes, now, &stamps);
+            OWN_WRITES[8].fetch_add(given, Ordering::Relaxed);
+        }
         OWN_WRITES[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
         let n = OWN_WRITES[0].fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_multiple_of(16384) {
             tracing::info!(
-                "what shaders wrote, stored through views of our own (VICTORY_BACK_OWN_VIEW=1), since the start: {n} stretches {} MB, {} pages noted current for the copy that wrote them (not copied in again), {} stretches written the old way; with VICTORY_BACK_OWN_CHECK=1: {} stores the title's address did not show, {} pages noted current whose CPU side differs from title memory, {} of those with the guard clean",
+                "what shaders wrote, stored through views of our own (VICTORY_BACK_OWN_VIEW=1), since the start: {n} stretches {} MB, {} pages noted current for the copy that wrote them (not copied in again), {} stretches written the old way; with VICTORY_BACK_OWN_CHECK=1: {} stores the title's address did not show, {} pages noted current whose CPU side differs from title memory, {} of those with the guard clean; with VICTORY_MERGE_TO_SIBLINGS (on unless =0): {} stretches other copies were found to hold, {} pieces of other copies given the merged bytes and kept current",
                 OWN_WRITES[1].load(Ordering::Relaxed) >> 20,
                 OWN_WRITES[2].load(Ordering::Relaxed),
                 OWN_WRITES[3].load(Ordering::Relaxed),
                 OWN_WRITES[4].load(Ordering::Relaxed),
                 OWN_WRITES[5].load(Ordering::Relaxed),
-                OWN_WRITES[6].load(Ordering::Relaxed)
+                OWN_WRITES[6].load(Ordering::Relaxed),
+                OWN_WRITES[7].load(Ordering::Relaxed),
+                OWN_WRITES[8].load(Ordering::Relaxed)
             );
         }
         true
+    }
+
+    /// The live copies, other than this one at the page written, that hold
+    /// title memory `[p * PAGE + in_page, + len)` for a page `p` of `pages`
+    /// (the page written first, then its other title addresses), as (page,
+    /// copy). Placed copies and copies not write-watched are left out. Each
+    /// table is looked through from the stretch's end down for at most
+    /// [`SIBLINGS_NEAR`] copies (fx #1385 looked through every copy that
+    /// starts below it, at about 11,000 merged stretches a second over
+    /// about 4,800 copies): a copy that starts further down is not given
+    /// the bytes and takes the page at its next refresh, as before.
+    fn siblings_of(&self, pages: &[usize], in_page: usize, len: usize) -> Vec<(usize, Arc<Shadow>)> {
+        let mut out: Vec<(usize, Arc<Shadow>)> = Vec::new();
+        let mut keep = |page: usize, s: &Arc<Shadow>| {
+            if (s.id == self.id && page == pages[0]) || s.place.is_some() || s.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+                return;
+            }
+            if !out.iter().any(|(p, o)| *p == page && o.id == s.id) {
+                out.push((page, s.clone()));
+            }
+        };
+        for &page in pages {
+            let (from, to) = ((page * PAGE + in_page) as u64, (page * PAGE + in_page + len) as u64);
+            {
+                let map = buffers_read();
+                for (_, entry) in map.range(..(to, 0)).rev().take(SIBLINGS_NEAR) {
+                    if entry.end > from
+                        && let Some(s) = &entry.shadow
+                    {
+                        keep(page, s);
+                    }
+                }
+            }
+            {
+                let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+                for (&(start, n), s) in map.range(..(to, 0)).rev().take(SIBLINGS_NEAR) {
+                    if start + n > from {
+                        keep(page, s);
+                    }
+                }
+            }
+            {
+                let guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+                for (&(start, n), (s, _)) in guard.1.range(..(to, 0)).rev().take(SIBLINGS_NEAR) {
+                    if start + n > from {
+                        keep(page, s);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Gives the merged `bytes` (at `in_page` of each page) to the copies
+    /// [`Shadow::siblings_of`] found, where the copy holds the page current
+    /// (taken at or after the journal's last write of it before ours, an
+    /// echo stamp at exactly that write) and the page's guard was clean
+    /// before our write (`stamps`, from [`crate::watch::wrote_own_pages`]):
+    /// the bytes go in and the page is noted current at `now`. A copy with
+    /// a card write pending there, or whose pending list is busy, is passed
+    /// over; a stale page stays stale. (fx #1385, SalmanBarkat.) Gives the
+    /// pieces given.
+    fn merged_to_siblings(&self, others: &[(usize, Arc<Shadow>)], in_page: usize, bytes: &[u8], now: u64, stamps: &[(usize, u64, bool)]) -> u64 {
+        let mut given = 0;
+        for (page, s) in others {
+            let Some(&(_, before, true)) = stamps.iter().find(|t| t.0 == *page) else {
+                continue;
+            };
+            let v_from = page * PAGE + in_page;
+            let v_to = v_from + bytes.len();
+            let (s_start, s_end) = (s.start as usize, (s.start + s.len) as usize);
+            let (lo, hi) = (v_from.max(s_start), v_to.min(s_end));
+            if lo >= hi {
+                continue;
+            }
+            let Ok(pending) = s.pending.try_lock() else {
+                continue;
+            };
+            if pending.iter().any(|&(a, e)| a < hi && e > lo) {
+                continue;
+            }
+            let mut copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(taken) = page.checked_sub(s_start / PAGE).and_then(|i| copied.get_mut(i)) else {
+                continue;
+            };
+            if page_stale(*taken, before) {
+                continue;
+            }
+            // SAFETY: `[lo, hi)` lies inside the copy's range and inside the
+            // merged stretch; no card write is pending there (its pending
+            // list is held), and its page stamps are held across the copy.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr().add(lo - v_from), s.data.add(lo - s_start), hi - lo);
+            }
+            s.changed(lo - s_start, hi - s_start);
+            s.card_changed(lo - s_start, hi - s_start);
+            *taken = if *taken & ECHO_BIT != 0 { now } else { (*taken).max(now) };
+            given += 1;
+        }
+        given
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of
@@ -4411,6 +4553,18 @@ impl Shadow {
 /// journal's last write of it is exactly the asking in the other bits
 /// ([`Shadow::write_back_quiet`]).
 pub(crate) const ECHO_BIT: u64 = 1 << 63;
+
+/// `VICTORY_MERGE_TO_SIBLINGS` (on unless `=0`): what a relay merge
+/// stores through a view of our own ([`Shadow::put_back_own`]) also goes
+/// into the other current copies that hold those title bytes (fx #1385).
+fn merge_to_siblings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_TO_SIBLINGS").is_none_or(|v| v != "0"))
+}
+
+/// How many copies, nearest first, [`Shadow::siblings_of`] looks through
+/// in each table.
+const SIBLINGS_NEAR: usize = 32;
 
 /// A page stamped `at` (the asking of its last copy; 0 never copied) is
 /// stale if the journal found it written by asking `write` since.
@@ -5557,6 +5711,156 @@ mod card_merge_tests {
         // older card byte is taken for a shader's write.
         let before = land(7);
         assert_eq!(before[title_byte], content[title_byte]);
+    }
+
+    /// A pagefile section with title views of it at the given (section
+    /// offset, length), unmapped again on drop (fx #1385's test helper).
+    struct MappedSection {
+        section: usize,
+        views: Vec<(usize, usize)>,
+    }
+
+    impl MappedSection {
+        fn new(bytes: usize, mappings: &[(u64, usize)]) -> Self {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE};
+            // SAFETY: a fresh pagefile section for test views, closed on drop.
+            let section = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null()) };
+            assert!(!section.is_null());
+            let section_id = section as usize;
+            crate::inplace::title_memory_section(section_id, bytes as u64, true);
+            let mut views = Vec::with_capacity(mappings.len());
+            for &(offset, len) in mappings {
+                // SAFETY: `offset + len <= bytes` in the section just made.
+                let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) };
+                assert!(!view.Value.is_null());
+                let addr = view.Value as usize;
+                crate::inplace::title_memory_view(addr, len, section_id, offset);
+                views.push((addr, len));
+            }
+            Self { section: section_id, views }
+        }
+    }
+
+    impl Drop for MappedSection {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            for &(addr, len) in &self.views {
+                crate::watch::title_memory_remapped(addr, len);
+                // SAFETY: mapped in `MappedSection::new`; no copy uses it any more.
+                unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: addr as *mut _ }) };
+            }
+            // SAFETY: the handle `CreateFileMappingW` gave in `MappedSection::new`.
+            unsafe { CloseHandle(self.section as HANDLE) };
+        }
+    }
+
+    /// A copy registered in the buffer table over its own CPU side, taken
+    /// out again on drop (fx #1385's test helper).
+    struct RegisteredShadow {
+        resource: usize,
+        start: u64,
+        shadow: std::sync::Arc<Shadow>,
+        backing: Vec<u8>,
+    }
+
+    impl RegisteredShadow {
+        fn new(buffer: &ID3D12Resource, resource: usize, start: u64, len: usize) -> Self {
+            let mut backing = vec![0u8; len];
+            let shadow = std::sync::Arc::new(Shadow::new(buffer.clone(), backing.as_mut_ptr(), 0, start, len as u64));
+            super::register(resource, start, len as u64);
+            super::buffers().get_mut(&(start, resource)).unwrap().shadow = Some(shadow.clone());
+            Self { resource, start, shadow, backing }
+        }
+
+        fn bytes(&self) -> &[u8] {
+            &self.backing
+        }
+    }
+
+    impl Drop for RegisteredShadow {
+        fn drop(&mut self) {
+            super::unregister(self.resource, self.start);
+        }
+    }
+
+    /// A relay merge gives its bytes to a current sibling copy (also one
+    /// at a view offset) and notes its page current, and leaves stale
+    /// siblings stale: their next refresh takes the page from title
+    /// memory (fx #1385, SalmanBarkat).
+    #[test]
+    fn relay_merge_updates_current_sibling_across_view_offsets_and_leaves_stale_sibling_stale() {
+        let Some(buffer) = warp_buffer() else {
+            return;
+        };
+        const PAGE: usize = super::PAGE;
+        let mapped = MappedSection::new(2 * PAGE, &[(0, 2 * PAGE), (PAGE as u64, PAGE), (0, 2 * PAGE)]);
+        let (v_owner, v_offset, v_stale) = (mapped.views[0].0, mapped.views[1].0, mapped.views[2].0);
+        // SAFETY: `v_owner` is a writable view of 2 pages.
+        unsafe { std::ptr::write_bytes((v_owner + PAGE) as *mut u8, 0x11, PAGE) };
+        let owner = RegisteredShadow::new(&buffer, 0xA001, v_owner as u64, 2 * PAGE);
+        // `cur` starts 64 bytes into `v_offset` (section offset `PAGE`).
+        let cur = RegisteredShadow::new(&buffer, 0xA002, (v_offset + 64) as u64, PAGE - 128);
+        let stale = RegisteredShadow::new(&buffer, 0xA003, v_stale as u64, 2 * PAGE);
+        owner.shadow.update(v_owner, 2 * PAGE);
+        cur.shadow.update(v_offset + 64, PAGE - 128);
+        assert_eq!(cur.bytes()[64..80], [0x11; 16]);
+        // A sibling with an older stamp: taken, then the title writes the page, then only the others take it again.
+        let stale2 = RegisteredShadow::new(&buffer, 0xA004, (v_stale + PAGE) as u64, PAGE);
+        stale2.shadow.update(v_stale + PAGE, PAGE);
+        // SAFETY: a title write in page 1: it faults and opens the page.
+        unsafe { ((v_stale + PAGE + 300) as *mut u8).write(0x22) };
+        owner.shadow.update(v_owner + PAGE, PAGE);
+        cur.shadow.update(v_offset + 64, PAGE - 128);
+        assert_eq!(cur.bytes()[300 - 64], 0x22);
+        let merged = [0xAAu8, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x42, 0x99];
+        assert!(owner.shadow.put_back_own_split(v_owner + PAGE + 128, &merged));
+        assert_eq!(&cur.bytes()[128 - 64..144 - 64], &merged);
+        assert_eq!(cur.shadow.update(v_offset + 64, PAGE - 128), 0);
+        assert_eq!(stale.shadow.update(v_stale + PAGE, PAGE), PAGE);
+        assert_eq!(&stale.bytes()[PAGE + 128..PAGE + 144], &merged);
+        assert_eq!(stale2.shadow.update(v_stale + PAGE, PAGE), PAGE);
+        assert_eq!(&stale2.bytes()[128..144], &merged);
+        assert_eq!(stale2.bytes()[300], 0x22);
+    }
+
+    /// A stretch over two pages gives a sibling only the pages it holds
+    /// current, and a title write that opened a page's guard first keeps
+    /// the sibling's page stale, so its refresh takes both writes
+    /// (fx #1385, SalmanBarkat).
+    #[test]
+    fn relay_merge_handles_boundary_crossing_and_concurrent_title_write() {
+        let Some(buffer) = warp_buffer() else {
+            return;
+        };
+        const PAGE: usize = super::PAGE;
+        let mapped = MappedSection::new(2 * PAGE, &[(0, 2 * PAGE), (0, 2 * PAGE)]);
+        let (v_owner, v_sib) = (mapped.views[0].0, mapped.views[1].0);
+        // SAFETY: a writable title view of 2 pages.
+        unsafe { std::ptr::write_bytes(v_owner as *mut u8, 0x33, 2 * PAGE) };
+        let owner = RegisteredShadow::new(&buffer, 0xB001, v_owner as u64, 2 * PAGE);
+        // The sibling crosses the page boundary: `[PAGE - 16, PAGE + 32)`.
+        let sib = RegisteredShadow::new(&buffer, 0xB002, (v_sib + PAGE - 16) as u64, 48);
+        owner.shadow.update(v_owner, 2 * PAGE);
+        sib.shadow.update(v_sib + PAGE - 16, 16);
+        let cross1 = [0x5Au8; 16];
+        assert!(owner.shadow.put_back_own_split(v_owner + PAGE - 8, &cross1));
+        assert_eq!(&sib.bytes()[8..16], &cross1[..8]);
+        assert_eq!(sib.shadow.update(v_sib + PAGE - 16, 16), 0);
+        assert_eq!(sib.shadow.update(v_sib + PAGE, 32), 32);
+        assert_eq!(&sib.bytes()[16..24], &cross1[8..16]);
+        let cross2 = [0x7Cu8; 16];
+        assert!(owner.shadow.put_back_own_split(v_owner + PAGE - 8, &cross2));
+        assert_eq!(&sib.bytes()[8..24], &cross2);
+        assert_eq!(sib.shadow.update(v_sib + PAGE - 16, 48), 0);
+        // SAFETY: a title write in page 1: it faults and opens the page.
+        unsafe { ((v_sib + PAGE + 24) as *mut u8).write(0xE1) };
+        let after_write = [0x44u8; 8];
+        assert!(owner.shadow.put_back_own_split(v_owner + PAGE + 4, &after_write));
+        assert_eq!(sib.shadow.update(v_sib + PAGE, 32), 32);
+        assert_eq!(&sib.bytes()[20..28], &after_write);
+        assert_eq!(sib.bytes()[40], 0xE1);
     }
 }
 
