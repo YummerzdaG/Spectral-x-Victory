@@ -174,10 +174,27 @@ pub(crate) enum C {
     RefreshKnownUs,
     /// Refreshes skipped as known unchanged (`VICTORY_REGION_SKIP`).
     RefreshSkipped,
+    /// Textures hashed and their bytes (parts of `TexHashed`), by what had
+    /// them hashed (`texture::Why`): the guards reported a write; the
+    /// frames after a change the guards did not see; a movie's picture; the
+    /// texture's turn (`VICTORY_TEXTURE_HASH_EVERY`); no answer from the
+    /// guards; partly mapped.
+    TexWritten,
+    TexWrittenBytes,
+    TexUnseen,
+    TexUnseenBytes,
+    TexFilm,
+    TexFilmBytes,
+    TexTurn,
+    TexTurnBytes,
+    TexNoGuard,
+    TexNoGuardBytes,
+    TexPartial,
+    TexPartialBytes,
 }
 /// One slot per counter: follows the enum (a fixed 80 was outrun by the
 /// refresh counters and ended run 324 with an index past the end).
-const COUNTERS: usize = C::RefreshSkipped as usize + 1;
+const COUNTERS: usize = C::TexPartialBytes as usize + 1;
 const _: () = assert!(COUNTERS <= 256, "the counters' array stays small");
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
@@ -1219,6 +1236,22 @@ pub(crate) fn log(frames: f64) {
         c[C::HostCopiesApart as usize],
         c[C::HostCopiesAhead as usize],
         c[C::HostCopyAheadNs as usize] / 1e6,
+    );
+    tracing::info!(
+        "textures hashed per frame, by what had them hashed: {:.1} written as the guards say {:.1} MB;          {:.1} after a change the guards did not see {:.1} MB; {:.1} a movie's pictures {:.1} MB;          {:.1} by turn {:.1} MB (every {} checks, VICTORY_TEXTURE_HASH_EVERY); {:.1} without an answer          from the guards {:.1} MB; {:.1} partly mapped {:.1} MB",
+        c[C::TexWritten as usize],
+        mb(c[C::TexWrittenBytes as usize]),
+        c[C::TexUnseen as usize],
+        mb(c[C::TexUnseenBytes as usize]),
+        c[C::TexFilm as usize],
+        mb(c[C::TexFilmBytes as usize]),
+        c[C::TexTurn as usize],
+        mb(c[C::TexTurnBytes as usize]),
+        crate::texture::HASH_EVERY,
+        c[C::TexNoGuard as usize],
+        mb(c[C::TexNoGuardBytes as usize]),
+        c[C::TexPartial as usize],
+        mb(c[C::TexPartialBytes as usize]),
     );
     crate::draw::tables_line(frames);
     let [together, written, mapped] =

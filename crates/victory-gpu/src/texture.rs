@@ -506,6 +506,46 @@ fn short_hold() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SHORT_HOLD").is_some_and(|v| v == "1"))
 }
 
+/// What had a texture hashed, for the counters of the copies line.
+#[derive(Clone, Copy)]
+enum Why {
+    /// The guards reported a write.
+    Written,
+    /// It changed without the guards seeing a write, a few frames ago.
+    Unseen,
+    /// A movie's picture.
+    Film,
+    /// Its turn.
+    Turn,
+    /// The guards gave no answer (or are off).
+    NoGuard,
+    /// Partly mapped.
+    Partial,
+}
+
+/// A texture of `size` bytes is hashed, because of `why`.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+fn hashed(why: Why, size: usize) {
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::TexHashed, size as u64);
+        let (count, bytes) = match why {
+            Why::Written => (C::TexWritten, C::TexWrittenBytes),
+            Why::Unseen => (C::TexUnseen, C::TexUnseenBytes),
+            Why::Film => (C::TexFilm, C::TexFilmBytes),
+            Why::Turn => (C::TexTurn, C::TexTurnBytes),
+            Why::NoGuard => (C::TexNoGuard, C::TexNoGuardBytes),
+            Why::Partial => (C::TexPartial, C::TexPartialBytes),
+        };
+        add(count, 1);
+        add(bytes, size as u64);
+    }
+}
+
+/// A guarded texture nothing wrote is hashed at every this many checks.
+pub(crate) const HASH_EVERY: u64 = 8;
+
 fn through_copy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_COPY").is_some_and(|v| v == "1"))
@@ -1114,10 +1154,10 @@ impl Staging {
         // that only changed every eighth frame, one old picture after
         // another on the screen).
         let mut unseen = false;
+        let mut why = Why::NoGuard;
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
@@ -1131,6 +1171,15 @@ impl Staging {
                 return 0;
             }
             unseen = unwritten;
+            why = if !unwritten {
+                Why::Written
+            } else if frame < last.unguarded {
+                Why::Unseen
+            } else if film {
+                Why::Film
+            } else {
+                Why::Turn
+            };
         }
         // From here on the texture's memory may be read in place. Held until
         // that read is done: the runtime changes what title memory shows
@@ -1162,8 +1211,7 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            hashed(Why::Partial, size);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 let hash = blake3::hash(read);
@@ -1187,8 +1235,7 @@ impl Staging {
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = blake3::hash(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                hashed(why, size);
                 if last.hash == Some(hash) {
                     return size;
                 }
@@ -1208,8 +1255,7 @@ impl Staging {
                 unsafe { std::ptr::copy_nonoverlapping(self.memory, read.as_mut_ptr(), size) };
                 drop(_mapped);
                 let hash = blake3::hash(read);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+                hashed(why, size);
                 if last.hash == Some(hash) {
                     return size;
                 }
@@ -1227,8 +1273,7 @@ impl Staging {
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         let hash = blake3::hash(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+        hashed(why, size);
         if last.hash == Some(hash) {
             return size;
         }
