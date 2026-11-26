@@ -128,6 +128,27 @@ pub(crate) fn merge_pieces() -> bool {
 thread_local! {
     /// A test's choice for [`merge_pieces`], for its thread only.
     pub(crate) static TEST_MERGE_PIECES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`refresh_pieces`], for its thread only.
+    pub(crate) static TEST_REFRESH_PIECES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_REFRESH_PIECES=1`: a host copy's refresh (`Shadow::update`, the flush) copies of a stale 64 KiB page
+/// only the 4 KiB pieces the title wrote, where they are known to be all it wrote since the copy took the page
+/// ([`written_pieces`], the same rules as [`merge_pieces`]); otherwise the whole page, as before. pf32 (c32):
+/// the flush took 18.3 ms of the submitting thread a frame, its copies 6.5. Independent of
+/// `VICTORY_MERGE_PIECES`: either keeps the journal's pieces, each uses them only for its own look. Off by default.
+pub(crate) fn refresh_pieces() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_REFRESH_PIECES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_PIECES").is_some_and(|v| v == "1"))
+}
+
+/// Whether the journal keeps pieces ([`Pieces`]): for either of [`merge_pieces`], [`refresh_pieces`].
+fn pieces_kept() -> bool {
+    merge_pieces() || refresh_pieces()
 }
 
 /// Notes 64 KiB page `page` written at asking `now`, every way the journal is told: `piece` the kernel's 4 KiB
@@ -135,7 +156,7 @@ thread_local! {
 /// Returns the asking that had last found the page written (0: never).
 fn note_written(j: &mut Journal, page: usize, now: u64, piece: Option<usize>) -> u64 {
     let prev = j.written.insert(page, now).unwrap_or(0);
-    if merge_pieces() {
+    if pieces_kept() {
         let bit = |p: usize| 1u16 << ((p % PAGE) / KERNEL_PAGE);
         match j.pieces.get_mut(&page) {
             // Again at the same asking: more pieces, or the whole page.
@@ -157,6 +178,24 @@ fn note_written(j: &mut Journal, page: usize, now: u64, piece: Option<usize>) ->
         }
     }
     prev
+}
+
+/// For tests elsewhere: notes `page` written at asking `now` by the kernel's 4 KiB pieces `pieces` (indices in
+/// the page), or forgets it (`None`).
+#[cfg(test)]
+pub(crate) fn note_pieces_for_test(page: usize, now: u64, pieces: Option<&[usize]>) {
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    match pieces {
+        Some(pieces) => {
+            for &p in pieces {
+                note_written(&mut j, page, now, Some(page * PAGE + p * KERNEL_PAGE));
+            }
+        }
+        None => {
+            j.written.remove(&page);
+            j.pieces.remove(&page);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -213,7 +252,7 @@ mod pieces_tests {
 /// askings since, or written some way that names no pieces). For copies that took the page plainly (`taken`
 /// a plain asking number).
 pub(crate) fn written_pieces(page: usize, taken: u64) -> Option<u16> {
-    if !merge_pieces() || taken == 0 {
+    if !pieces_kept() || taken == 0 {
         return None;
     }
     let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());

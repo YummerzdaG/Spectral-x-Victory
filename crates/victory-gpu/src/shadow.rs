@@ -1989,6 +1989,15 @@ pub(crate) fn merge_pieces_stats() -> [u64; 2] {
     [0, 1].map(|i| MERGE_PIECES[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, with `VICTORY_REFRESH_PIECES`: stale pages a refresh copied by their written
+/// 4 KiB pieces alone, and the copies that took (neighbouring pieces one copy).
+static REFRESH_PIECES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`REFRESH_PIECES`], taken.
+pub(crate) fn refresh_pieces_stats() -> [u64; 2] {
+    [0, 1].map(|i| REFRESH_PIECES[i].swap(0, Ordering::Relaxed))
+}
+
 /// `runs` (in order) with those a gap of `gap` bytes or fewer apart made
 /// one run, the gap's bytes included.
 fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
@@ -2600,6 +2609,70 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
                 .is_ok_and(|i| page_stale(at, written[i].1)),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod refresh_pieces_tests {
+    use super::*;
+
+    /// With `VICTORY_REFRESH_PIECES`, a stale page whose written pieces are known is refreshed by those pieces
+    /// alone: title bytes changed in a piece the journal does not name stay out of the copy (which proves only
+    /// the named pieces moved; in a run such a change cannot be, the kernel names every written page). Off, the
+    /// whole page.
+    #[test]
+    fn a_stale_page_is_refreshed_by_its_written_pieces_alone() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        // A 64 KiB title buffer on a 64 KiB boundary.
+        let title = vec![0u8; 3 * PAGE];
+        let start = (title.as_ptr() as usize).next_multiple_of(PAGE);
+        let page = start / PAGE;
+        register(start, start as u64, PAGE as u64);
+        let Some(shadow) = find(start as u64, PAGE as u64) else {
+            unregister(start, start as u64);
+            return;
+        };
+        if shadow.place.is_some() {
+            unregister(start, start as u64);
+            return;
+        }
+        let poke = |piece: usize, value: u8| {
+            // SAFETY: inside `title`, which outlives the test's writes.
+            unsafe { std::ptr::write_bytes((start + piece * 4096) as *mut u8, value, 4096) };
+        };
+        let held = |piece: usize| {
+            // SAFETY: inside the copy's mapping.
+            unsafe { *shadow.data.add(piece * 4096 + 17) }
+        };
+        let (taken, asking) = (u64::MAX / 4, u64::MAX / 4 + 5);
+        for (on, value) in [(true, 1u8), (false, 2u8)] {
+            crate::watch::TEST_REFRESH_PIECES.set(Some(on));
+            // The copy holds the page as it is, taken at `taken`.
+            shadow.copy(start, start + PAGE);
+            shadow.copied.lock().unwrap()[0] = taken;
+            // The title writes pieces 2, 7 and 9; the journal names 2 and 7, after the take.
+            for piece in [2, 7, 9] {
+                poke(piece, value);
+            }
+            crate::watch::note_pieces_for_test(page, asking, None);
+            crate::watch::note_pieces_for_test(page, asking, Some(&[2, 7]));
+            let bytes = shadow.copy_stale(start, start + PAGE, asking, &[(page, asking)]);
+            assert_eq!((held(2), held(7)), (value, value), "switch {on}");
+            if on {
+                assert_eq!(bytes, 2 * 4096);
+                assert_ne!(held(9), value, "piece 9 was not named: left as the copy took it");
+            } else {
+                assert_eq!(bytes, PAGE);
+                assert_eq!(held(9), value);
+            }
+            assert_eq!(shadow.copied.lock().unwrap()[0], asking, "the page counts as taken");
+        }
+        crate::watch::TEST_REFRESH_PIECES.set(None);
+        crate::watch::note_pieces_for_test(page, asking, None);
+        drop(shadow);
+        unregister(start, start as u64);
+    }
 }
 
 #[cfg(test)]
@@ -3519,7 +3592,11 @@ impl Shadow {
                     .collect()
             };
             for (page, taken) in stale {
-                let pieces = if taken & ECHO_BIT == 0 { crate::watch::written_pieces(page, taken) } else { None };
+                let pieces = if crate::watch::merge_pieces() && taken & ECHO_BIT == 0 {
+                    crate::watch::written_pieces(page, taken)
+                } else {
+                    None
+                };
                 let whole = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 let ranges: Vec<(usize, usize)> = match pieces {
                     Some(mask) => (0..PAGE / 4096)
@@ -3803,7 +3880,7 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        let (mut bytes, mut run): (usize, Option<usize>) = (0, None);
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -3815,11 +3892,42 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if page_stale(*at, write) {
+                let taken = *at;
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
+                }
+                // `VICTORY_REFRESH_PIECES`: of a page whose written pieces are all the title wrote since the copy
+                // took it, those pieces alone (the rest holds what the copy took, unchanged since). The journal
+                // is asked with the copy's lock held, as `nothing_new` does.
+                let pieces = (crate::watch::refresh_pieces() && taken & ECHO_BIT == 0)
+                    .then(|| crate::watch::written_pieces(page, taken))
+                    .flatten();
+                if let Some(mask) = pieces {
+                    if let Some(first) = run.take() {
+                        bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                    }
+                    REFRESH_PIECES[0].fetch_add(1, Ordering::Relaxed);
+                    // Neighbouring written pieces copied as one.
+                    let mut i = 0;
+                    while i < PAGE / 4096 {
+                        if mask & (1 << i) == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        let first = i;
+                        while i < PAGE / 4096 && mask & (1 << i) != 0 {
+                            i += 1;
+                        }
+                        let (lo, hi) = ((page * PAGE + first * 4096).max(from), (page * PAGE + i * 4096).min(to));
+                        if lo < hi {
+                            REFRESH_PIECES[1].fetch_add(1, Ordering::Relaxed);
+                            bytes += self.copy(lo, hi);
+                        }
+                    }
+                    continue;
                 }
                 run.get_or_insert(page);
             } else if let Some(first) = run.take() {

@@ -4983,6 +4983,13 @@ fn late_line(frames: f64) {
             );
         }
     }
+    if crate::watch::refresh_pieces() {
+        let [pages, copies] = crate::shadow::refresh_pieces_stats().map(|n| n as f64 / frames);
+        tracing::info!(
+            "refreshes per frame: stale pages copied by their written 4 KiB pieces alone (VICTORY_REFRESH_PIECES=1): \
+             {pages:.0}, in {copies:.0} copies; the other stale pages whole"
+        );
+    }
     {
         let found = [0, 1].map(|i| crate::shadow::LOOKUPS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
