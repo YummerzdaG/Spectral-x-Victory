@@ -175,10 +175,11 @@ fn spare_most() -> u64 {
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
-/// (memory not watched), or the write-watch asking it was detiled after.
+/// (memory not watched; [`digest`]), or the write-watch asking it was
+/// detiled after.
 #[derive(Default)]
 struct Last {
-    hash: Option<blake3::Hash>,
+    hash: Option<Digest>,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -189,6 +190,231 @@ struct Last {
     /// The frame it was read in ahead of its submission
     /// ([`Staging::refresh_ahead`]).
     ahead: Option<u64>,
+}
+
+impl Last {
+    /// Whether memory that hashes to `now` is what the staging buffer holds (the hash it was detiled from).
+    /// With `VICTORY_TEXTURE_HASH_FAST=check` BLAKE3 says, and the 128-bit hash is held against it: where one finds
+    /// the memory changed and the other does not, that is counted and said ([`HASH_FAST`]).
+    fn same(&self, now: Digest) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (Some(Digest::Both(strong, fast)), Digest::Both(strong_now, fast_now)) = (self.hash, now) else {
+            return self.hash == Some(now);
+        };
+        let (by_strong, by_fast) = (strong == strong_now, fast == fast_now);
+        HASH_FAST[2].fetch_add(1, Relaxed);
+        if by_strong != by_fast {
+            let n = HASH_FAST[if by_fast { 3 } else { 4 }].fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    "VICTORY_TEXTURE_HASH_FAST=check: {} ({n} such so far)",
+                    if by_fast {
+                        "BLAKE3 finds a texture's memory changed and the 128-bit hash does not: a change the switch would miss"
+                    } else {
+                        "the 128-bit hash finds a texture's memory changed and BLAKE3 does not: the same bytes hashed two ways"
+                    }
+                );
+            }
+        }
+        by_strong
+    }
+}
+
+/// The hash of a texture's memory, as [`Last`] keeps it to tell whether the memory changed ([`digest`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Digest {
+    /// BLAKE3, as ever.
+    Strong(blake3::Hash),
+    /// With `VICTORY_TEXTURE_HASH_FAST=1`: [`hash128`].
+    Fast([u64; 2]),
+    /// With `VICTORY_TEXTURE_HASH_FAST=check`: both, and BLAKE3 says ([`Last::same`]).
+    Both(blake3::Hash, [u64; 2]),
+}
+
+/// `VICTORY_TEXTURE_HASH_FAST`: 0 off, 1 on, 2 check ([`digest`]).
+fn hash_fast_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_HASH_FAST.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_TEXTURE_HASH_FAST").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!("texture memory is hashed by a 128-bit hash that is not cryptographic (VICTORY_TEXTURE_HASH_FAST=1)"),
+            2 => tracing::info!(
+                "texture memory is hashed by BLAKE3 as ever and by the 128-bit hash beside it, and the two are held \
+                 against each other (VICTORY_TEXTURE_HASH_FAST=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_TEXTURE_HASH_FAST` (0 off, 1 on, 2 check), for its thread only.
+    static TEST_HASH_FAST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// With `VICTORY_TEXTURE_HASH_FAST` set: textures hashed and their bytes, since the last line; and with `=check`,
+/// since the start: comparisons of a texture's memory with what its staging buffer holds made by both hashes,
+/// those where BLAKE3 found a change and the 128-bit hash none (a change the switch would miss), and those the
+/// other way round (the same bytes hashed to two values: the hash is not a function of the bytes).
+static HASH_FAST: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The hash of a texture's tiled memory `bytes`, for telling at the next check whether it changed.
+///
+/// BLAKE3 unless `VICTORY_TEXTURE_HASH_FAST=1` (off by default): then [`hash128`]. The hash is kept in memory
+/// only and held against the next one of the same texture; nothing needs it to resist anyone. skp (the cell,
+/// c35 with the stack) has BLAKE3 at 1.84 ms a frame of the submitting threads, its AVX-512 code. What a weaker
+/// hash can cost is a change it does not see (the texture keeps its old picture until the memory changes again);
+/// `=check` hashes both ways, lets BLAKE3 say, and counts where the two differ on "changed" ([`Last::same`]).
+fn digest(bytes: &[u8]) -> Digest {
+    let mode = hash_fast_mode();
+    if mode != 0 {
+        HASH_FAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        HASH_FAST[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    match mode {
+        0 => Digest::Strong(blake3::hash(bytes)),
+        1 => Digest::Fast(hash128(bytes)),
+        _ => Digest::Both(blake3::hash(bytes), hash128(bytes)),
+    }
+}
+
+/// With the frame-rate lines: what [`digest`] hashed per frame over `frames`, and what `=check` found.
+pub(crate) fn hash_fast_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = hash_fast_mode();
+    if mode == 0 {
+        return;
+    }
+    let [textures, bytes] = [0, 1].map(|i| HASH_FAST[i].swap(0, Relaxed) as f64 / frames);
+    if mode == 2 {
+        let [compared, missed, split] = [2, 3, 4].map(|i| HASH_FAST[i].load(Relaxed));
+        tracing::info!(
+            "texture memory hashed per frame (VICTORY_TEXTURE_HASH_FAST=check: by BLAKE3 and by the 128-bit hash): \
+             {textures:.1} textures, {:.2} MB; since the start {compared} comparisons made by both, {missed} where BLAKE3 \
+             found a change and the 128-bit hash none (must be 0), {split} where the 128-bit hash found one and BLAKE3 \
+             none (must be 0)",
+            bytes / 1e6
+        );
+    } else {
+        tracing::info!(
+            "texture memory hashed per frame by the 128-bit hash (VICTORY_TEXTURE_HASH_FAST=1): {textures:.1} textures, {:.2} MB",
+            bytes / 1e6
+        );
+    }
+}
+
+/// A 128-bit hash of `bytes` that is not cryptographic: enough to tell whether a texture's memory changed since
+/// it was last hashed, and several times faster than BLAKE3.
+///
+/// With AVX2, four 256-bit states take 128 bytes a step: each of their sixteen 64-bit words is XORed with its
+/// word of the memory, and becomes the sum of its two halves times two odd 32-bit constants (`vpmuludq`). What
+/// is left over, and everything on a processor without AVX2, goes through [`hash128_plain`]. The length goes
+/// in at the end, so memory that grew by zeros hashes otherwise.
+///
+/// After n-romanovich's fxceless/victory-fork#1395 (02cd2e33, GPL-3.0-or-later), by hand: its constants and its
+/// steps.
+fn hash128(bytes: &[u8]) -> [u64; 2] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *AVX2.get_or_init(|| std::is_x86_feature_detected!("avx2")) {
+            // SAFETY: the processor has AVX2 (asked just above).
+            return unsafe { hash128_avx2(bytes) };
+        }
+    }
+    hash128_plain(bytes)
+}
+
+/// The four constants of [`hash128`]'s 64-bit steps.
+const HASH_K: [u64; 4] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9, 0x85eb_ca77_c2b2_ae63];
+
+/// The end of [`hash128`]: every bit of `x` into every bit of the result.
+fn hash_mix(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// [`hash128`] without AVX2, and its tail with it: four 64-bit states over 32 bytes a step (XOR the word in,
+/// multiply, rotate), then the words left over into the first state and the last bytes into the second.
+fn hash128_plain(bytes: &[u8]) -> [u64; 2] {
+    let [k0, k1, k2, k3] = HASH_K;
+    let word = |at: &[u8]| u64::from_le_bytes([at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7]]);
+    let mut s = [k0 ^ bytes.len() as u64, k1, k2, k3];
+    let mut steps = bytes.chunks_exact(32);
+    for step in &mut steps {
+        s[0] = (s[0] ^ word(&step[0..8])).wrapping_mul(k1).rotate_left(27);
+        s[1] = (s[1] ^ word(&step[8..16])).wrapping_mul(k2).rotate_left(31);
+        s[2] = (s[2] ^ word(&step[16..24])).wrapping_mul(k3).rotate_left(29);
+        s[3] = (s[3] ^ word(&step[24..32])).wrapping_mul(k0).rotate_left(33);
+    }
+    let mut rest = steps.remainder();
+    while rest.len() >= 8 {
+        s[0] = (s[0] ^ word(&rest[..8])).wrapping_mul(k2).rotate_left(29);
+        rest = &rest[8..];
+    }
+    if !rest.is_empty() {
+        let mut last = [0u8; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        s[1] = (s[1] ^ u64::from_le_bytes(last)).wrapping_mul(k3).rotate_left(31);
+    }
+    let a = hash_mix(s[0] ^ s[2] ^ bytes.len() as u64);
+    let b = hash_mix(s[1] ^ s[3] ^ a.rotate_left(17));
+    [a ^ b.rotate_left(32), hash_mix(b ^ a)]
+}
+
+/// [`hash128`] with AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hash128_avx2(bytes: &[u8]) -> [u64; 2] {
+    use std::arch::x86_64::{
+        __m256i, _mm256_add_epi64, _mm256_loadu_si256, _mm256_mul_epu32, _mm256_set_epi64x, _mm256_set1_epi32,
+        _mm256_srli_epi64, _mm256_storeu_si256, _mm256_xor_si256,
+    };
+    let [k0, k1, k2, k3] = HASH_K.map(|k| k as i64);
+    let (m0, m1) = (_mm256_set1_epi32(0x9e37_79b1u32 as i32), _mm256_set1_epi32(0x85eb_ca77u32 as i32));
+    /// Each 64-bit word: its low half times one constant plus its high half times the other.
+    #[target_feature(enable = "avx2")]
+    fn step(state: __m256i, memory: __m256i, low: __m256i, high: __m256i) -> __m256i {
+        let x = _mm256_xor_si256(state, memory);
+        _mm256_add_epi64(_mm256_mul_epu32(x, low), _mm256_mul_epu32(_mm256_srli_epi64(x, 32), high))
+    }
+    let mut a = [
+        _mm256_set_epi64x(k0, k1, k2, k3),
+        _mm256_set_epi64x(k1, k2, k3, k0),
+        _mm256_set_epi64x(k2, k3, k0, k1),
+        _mm256_set_epi64x(k3, k0, k1, k2),
+    ];
+    let mut blocks = bytes.chunks_exact(128);
+    for block in &mut blocks {
+        let at = block.as_ptr().cast::<__m256i>();
+        // SAFETY: `block` is 128 bytes: four unaligned loads of 32.
+        let v = unsafe { [_mm256_loadu_si256(at), _mm256_loadu_si256(at.add(1)), _mm256_loadu_si256(at.add(2)), _mm256_loadu_si256(at.add(3))] };
+        a = [step(a[0], v[0], m0, m1), step(a[1], v[1], m1, m0), step(a[2], v[2], m0, m1), step(a[3], v[3], m1, m0)];
+    }
+    let mut words = [0u64; 8];
+    // SAFETY: `words` is 64 bytes: two unaligned stores of 32.
+    unsafe {
+        _mm256_storeu_si256(words.as_mut_ptr().cast(), _mm256_xor_si256(a[0], a[2]));
+        _mm256_storeu_si256(words.as_mut_ptr().add(4).cast(), _mm256_xor_si256(a[1], a[3]));
+    }
+    let rest = blocks.remainder();
+    let tail = if rest.is_empty() { [0, 0] } else { hash128_plain(rest) };
+    let low = hash_mix(words[0] ^ words[2] ^ words[4] ^ words[6] ^ tail[0] ^ bytes.len() as u64);
+    let high = hash_mix(words[1] ^ words[3] ^ words[5] ^ words[7] ^ tail[1] ^ low.rotate_left(19));
+    [low ^ high.rotate_left(32), hash_mix(high ^ low)]
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1166,8 +1392,8 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = blake3::hash(read);
-                if last.hash == Some(hash) {
+                let hash = digest(read);
+                if last.same(hash) {
                     return false;
                 }
                 last.hash = Some(hash);
@@ -1186,10 +1412,10 @@ impl Staging {
         }
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
-                let hash = blake3::hash(tiled);
+                let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if last.same(hash) {
                     return size;
                 }
                 if unseen && last.hash.is_some() {
@@ -1207,10 +1433,10 @@ impl Staging {
                 // SAFETY: as below; only the copy happens under `_mapped`.
                 unsafe { std::ptr::copy_nonoverlapping(self.memory, read.as_mut_ptr(), size) };
                 drop(_mapped);
-                let hash = blake3::hash(read);
+                let hash = digest(read);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if last.same(hash) {
                     return size;
                 }
                 if unseen && last.hash.is_some() {
@@ -1226,10 +1452,10 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = blake3::hash(tiled);
+        let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        if last.same(hash) {
             return size;
         }
         if unseen && last.hash.is_some() {
@@ -1295,7 +1521,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            last.hash = Some(blake3::hash(read));
+            last.hash = Some(digest(read));
             self.detile(read);
             last.asked = now;
             last.ahead = Some(crate::frame::current());
@@ -1723,8 +1949,8 @@ fn refresh_unlocked_with(
     use std::sync::atomic::Ordering::Relaxed;
     let read = with_read(size, |read| {
         if crate::host::read_into(memory, read) {
-            let hash = blake3::hash(read);
-            if last.hash != Some(hash) {
+            let hash = digest(read);
+            if !last.same(hash) {
                 last.hash = Some(hash);
                 detile(read);
             }
@@ -1736,7 +1962,7 @@ fn refresh_unlocked_with(
         if last.hash.is_none() {
             crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
             if read.iter().any(|&b| b != 0) {
-                last.hash = Some(blake3::hash(read));
+                last.hash = Some(digest(read));
                 last.partial = Some(crate::frame::current());
                 detile(read);
                 return true;
@@ -1899,6 +2125,119 @@ mod title_memory_tests {
                     .expect("the staging buffer's bytes are enough");
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod hash_fast_tests {
+    use super::{Digest, HASH_FAST, Last, TEST_HASH_FAST, digest, hash128, hash128_plain};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn memory(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect()
+    }
+
+    /// The same bytes hash the same; one bit turned anywhere, or a zero more at the end, hashes otherwise. For
+    /// lengths around every step of the hash (8, 32 and 128 bytes), with AVX2 and without.
+    #[test]
+    fn a_bit_turned_or_a_byte_more_changes_the_hash() {
+        for hash in [hash128 as fn(&[u8]) -> [u64; 2], hash128_plain] {
+            let mut seen = std::collections::HashSet::new();
+            for len in [0usize, 1, 7, 8, 9, 31, 32, 33, 64, 127, 128, 129, 160, 255, 256, 257, 513, 4096, 65536 + 5] {
+                let mut bytes = memory(len);
+                let whole = hash(&bytes);
+                assert_eq!(whole, hash(&bytes));
+                assert!(seen.insert(whole), "two lengths of the same memory hash alike ({len})");
+                for at in (0..len).step_by((len / 61).max(1)).chain(len.checked_sub(1)) {
+                    for bit in [0, 3, 7] {
+                        bytes[at] ^= 1 << bit;
+                        assert_ne!(hash(&bytes), whole, "length {len}, byte {at}, bit {bit}");
+                        bytes[at] ^= 1 << bit;
+                    }
+                }
+            }
+            for len in [63usize, 64, 127, 128, 255, 256] {
+                assert_ne!(hash(&vec![0u8; len]), hash(&vec![0u8; len + 1]), "zeros, {len} and one more");
+            }
+        }
+    }
+
+    /// Two parts of the memory exchanged, and a byte moved from one 64-bit word to the next, hash otherwise: no
+    /// part's place is lost in the sum.
+    #[test]
+    fn where_the_bytes_lie_is_in_the_hash() {
+        for hash in [hash128 as fn(&[u8]) -> [u64; 2], hash128_plain] {
+            let bytes = memory(1024);
+            let whole = hash(&bytes);
+            for (a, b, n) in [(0, 128, 128), (0, 32, 32), (64, 192, 64), (8, 16, 8), (256, 512, 256), (0, 64, 8)] {
+                let mut swapped = bytes.clone();
+                let (first, second) = (bytes[a..a + n].to_vec(), bytes[b..b + n].to_vec());
+                swapped[a..a + n].copy_from_slice(&second);
+                swapped[b..b + n].copy_from_slice(&first);
+                assert_ne!(hash(&swapped), whole, "{n} bytes at {a} and at {b} exchanged");
+            }
+            let mut moved = vec![0u8; 512];
+            moved[40] = 1;
+            let one = hash(&moved);
+            moved[40] = 0;
+            moved[48] = 1;
+            assert_ne!(hash(&moved), one);
+        }
+    }
+
+    /// The switch says which hash a texture's memory gets; `=check` keeps both, lets BLAKE3 say, and counts a
+    /// comparison where the two would not agree.
+    #[test]
+    fn the_switch_chooses_the_hash_and_check_holds_one_against_the_other() {
+        let bytes = memory(3000);
+        TEST_HASH_FAST.set(Some(0));
+        assert!(matches!(digest(&bytes), Digest::Strong(hash) if hash == blake3::hash(&bytes)));
+        TEST_HASH_FAST.set(Some(1));
+        assert!(matches!(digest(&bytes), Digest::Fast(hash) if hash == hash128(&bytes)));
+        let mut last = Last::default();
+        assert!(!last.same(digest(&bytes)), "nothing detiled yet");
+        last.hash = Some(digest(&bytes));
+        assert!(last.same(digest(&bytes)));
+        let mut other = bytes.clone();
+        other[1500] ^= 0x10;
+        assert!(!last.same(digest(&other)));
+        TEST_HASH_FAST.set(Some(2));
+        let counts = || [2, 3, 4].map(|i| HASH_FAST[i].load(Relaxed));
+        let before = counts();
+        let mut last = Last { hash: Some(digest(&bytes)), ..Last::default() };
+        assert!(last.same(digest(&bytes)));
+        assert!(!last.same(digest(&other)));
+        assert_eq!(counts(), [before[0] + 2, before[1], before[2]], "both hashes agree both times");
+        // What a change the 128-bit hash did not see would look like: BLAKE3 of other bytes beside the same hash.
+        last.hash = Some(Digest::Both(blake3::hash(&other), hash128(&bytes)));
+        assert!(!last.same(digest(&bytes)), "BLAKE3 says");
+        assert_eq!(counts(), [before[0] + 3, before[1] + 1, before[2]], "counted: a change the switch would miss");
+        TEST_HASH_FAST.set(None);
+    }
+
+    /// How fast each hash runs here (16 MiB in the cache's reach is not what a texture is, so also 256 MiB once):
+    /// `cargo test --release -p victory-gpu hash_speeds -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, not a test"]
+    fn hash_speeds() {
+        for (mb, turns) in [(1usize, 256), (16, 32), (256, 2)] {
+            let bytes = memory(mb << 20);
+            let time = |hash: &dyn Fn(&[u8]) -> u64| {
+                let started = std::time::Instant::now();
+                let mut all = 0u64;
+                for _ in 0..turns {
+                    all ^= hash(std::hint::black_box(&bytes));
+                }
+                std::hint::black_box(all);
+                (mb * turns) as f64 / 1024.0 / started.elapsed().as_secs_f64()
+            };
+            eprintln!(
+                "{mb} MiB x {turns}: BLAKE3 {:.1} GB/s, the 128-bit hash {:.1} GB/s, without AVX2 {:.1} GB/s",
+                time(&|b| u64::from(blake3::hash(b).as_bytes()[0])),
+                time(&|b| hash128(b)[0]),
+                time(&|b| hash128_plain(b)[0])
+            );
         }
     }
 }

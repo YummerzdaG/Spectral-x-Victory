@@ -5028,6 +5028,7 @@ fn late_line(frames: f64) {
     fill_ahead::line(frames);
     crate::watch::journal_tables_line(frames);
     crate::shadow::refresh_parts_line(frames);
+    crate::texture::hash_fast_line(frames);
     #[cfg(feature = "diagnostics")]
     crate::shadow::census_line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
