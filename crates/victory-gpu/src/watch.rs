@@ -1666,12 +1666,6 @@ fn rest_part(block: usize, make: bool) -> Option<&'static RestPart> {
     Some(unsafe { &*at })
 }
 
-/// Microseconds since the first call, and never 0.
-fn now_us() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
-}
-
 /// A write fault opened `block`, which no other view shows.
 fn rest_note(block: usize) {
     if let Some(part) = rest_part(block, true) {
