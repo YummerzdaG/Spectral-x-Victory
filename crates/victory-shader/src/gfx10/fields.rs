@@ -589,7 +589,10 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                v.dst = Some(if compare && cmpx_exec_on() && name.starts_with("v_cmpx") {
+                    // RDNA: a CMPX writes EXEC only, whatever its VDST field holds.
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
@@ -599,6 +602,37 @@ impl Instruction {
         }
         v
     }
+}
+
+/// `VICTORY_CMPX_EXEC=1`: a VOP3-encoded `v_cmpx_*` writes EXEC alone, as RDNA does; unset, its VDST field
+/// names the destination (before: a field other than EXEC made it write that scalar and leave EXEC as it was).
+/// Ported by hand from Yoshi-233/cool_fox 036a50fe (adapted there from davutsimsekk, Belobug/VIctory-Belobug-AMD
+/// 4d291d4; also in dudegio/Neptune-GDeflate 9f04646e). GPL-3.0.
+pub(super) fn cmpx_exec_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DECODE_FIXES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CMPX_EXEC").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_VOP1_NO_SRC=1`: `v_nop`, `v_pipeflush` and `v_clrexcp` are one dword whatever their SRC0 field holds;
+/// unset, a field of 0xFF / 0xF9 / 0xFA / 0xE9 / 0xEA took the next dword as a literal or SDWA / DPP word and the
+/// next instruction was lost. Same source as [`cmpx_exec_on`].
+pub(super) fn operandless_vop1_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DECODE_FIXES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VOP1_NO_SRC").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for both decoder fixes ([`cmpx_exec_on`], [`operandless_vop1_on`]), for its thread only.
+    pub(super) static TEST_DECODE_FIXES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// VOP3-only opcodes that take two sources (the rest take three).

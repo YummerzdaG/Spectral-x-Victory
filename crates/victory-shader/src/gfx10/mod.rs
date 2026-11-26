@@ -208,7 +208,14 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                // v_nop, v_pipeflush and v_clrexcp read no SRC0 (the console compiler leaves a shader hash in
+                // their fields): a hash byte that reads as a literal or SDWA / DPP marker must not take the
+                // next dword, the next instruction, as its own.
+                let operandless = fields::operandless_vop1_on() && matches!(opcode, 0x00 | 0x1B | 0x41);
+                (Encoding::Vop1, opcode, if operandless { 1 } else { 1 + extra })
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -350,6 +357,62 @@ mod tests {
             .iter()
             .map(|i| (i.offset, i.words.len(), i.name().unwrap_or("?")))
             .collect()
+    }
+
+    /// Runs `f` with both decoder fixes (`VICTORY_CMPX_EXEC`, `VICTORY_VOP1_NO_SRC`) set to `on` on this thread.
+    fn with_decode_fixes<T>(on: bool, f: impl FnOnce() -> T) -> T {
+        fields::TEST_DECODE_FIXES.set(Some(on));
+        let r = f();
+        fields::TEST_DECODE_FIXES.set(None);
+        r
+    }
+
+    #[test]
+    fn an_operandless_vop1_keeps_the_next_instruction_with_the_fix_on() {
+        for (opcode, name) in [(0, "v_nop"), (0x1b, "v_pipeflush"), (0x41, "v_clrexcp")] {
+            for src in [0xe9, 0xea, 0xf9, 0xfa, 0xff] {
+                let word = 0x7e00_0000 | (opcode << 9) | src;
+                assert_eq!(
+                    with_decode_fixes(true, || summary(&[word, S_ENDPGM])),
+                    [(0, 1, name), (4, 1, "s_endpgm")]
+                );
+                // Off: the hash byte takes the program end as its literal (the fault the switch removes).
+                assert_eq!(with_decode_fixes(false, || summary(&[word, S_ENDPGM, S_ENDPGM])), [(0, 2, name), (8, 1, "s_endpgm")]);
+            }
+        }
+        // A VOP1 that reads SRC0 still takes its literal either way.
+        for on in [false, true] {
+            assert_eq!(with_decode_fixes(on, || summary(&[0x7e00_02ff, 123, S_ENDPGM])), [(0, 2, "v_mov_b32"), (8, 1, "s_endpgm")]);
+        }
+    }
+
+    #[test]
+    fn a_vop3_cmpx_writes_exec_whatever_its_vdst_with_the_fix_on() {
+        // v_cmpx_lt_f32_e64 with VDST = s5.
+        let code = bytes(&[0xd411_0005, 0x0001_e501, S_ENDPGM]);
+        for (wave64, dwords) in [(false, 1), (true, 2)] {
+            let dst = |on| {
+                with_decode_fixes(on, || {
+                    let decoded = decode(&code).unwrap();
+                    assert_eq!(decoded[0].name(), Some("v_cmpx_lt_f32"));
+                    let Fields::Valu(v) = decoded[0].fields(wave64) else { panic!("a vector instruction") };
+                    v.dst
+                })
+            };
+            assert_eq!(dst(true), Some(Operand::Scalar { code: 126, dwords }));
+            assert_eq!(dst(false), Some(Operand::Scalar { code: 5, dwords }));
+        }
+        // A plain VOP3 compare keeps its scalar destination either way.
+        let cmp = bytes(&[0xd401_0005, 0x0001_e501, S_ENDPGM]);
+        for on in [false, true] {
+            let v = with_decode_fixes(on, || {
+                let decoded = decode(&cmp).unwrap();
+                assert_eq!(decoded[0].name(), Some("v_cmp_lt_f32"));
+                let Fields::Valu(v) = decoded[0].fields(false) else { panic!("a vector instruction") };
+                v.dst
+            });
+            assert_eq!(v, Some(Operand::Scalar { code: 5, dwords: 1 }));
+        }
     }
 
     #[test]
