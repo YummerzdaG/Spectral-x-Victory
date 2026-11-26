@@ -77,26 +77,107 @@ fn build() -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+/// `VICTORY_WAVE_WIDE_ONLY=<hash>,<hash>...`: the shaders (by the 16-digit
+/// hash the logs name them with) translated as `VICTORY_WAVE_WIDE=last`
+/// translates every one (`victory_shader::emit::with_wave_wide_last`): a
+/// console wave64 compute program that no other form brings to the host's
+/// 32-lane waves is tried last in the wave-wide form, whose group barriers
+/// sit inside branches. On NVIDIA such a program's pipeline is refused
+/// otherwise and its dispatches are dropped. `=last` for every program
+/// brought the Chapter I picture right and cost 45% more a frame (11-26):
+/// the list takes the form only to the programs worth it.
+///
+/// The idea and the name are Geckomacabre's (RyanCase94/victory-Rycas
+/// db26ae6, there with the form of `VICTORY_WAVE_WIDE=1`, and the listed
+/// shaders translated outside the cache). Here the list joins the key of
+/// the listed shaders only ([`key_of`]): they are cached, and every other
+/// shader keeps the key it has without the list.
+///
+/// The listed hash of `container`, if the list names it.
+fn wide_only(container: &[u8]) -> Option<String> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let (list, bad) = parse_hashes(std::env::var("VICTORY_WAVE_WIDE_ONLY").ok().as_deref());
+        if !bad.is_empty() {
+            tracing::warn!(?bad, "VICTORY_WAVE_WIDE_ONLY: not 16-digit shader hashes, left out");
+        }
+        if !list.is_empty() {
+            tracing::info!(?list, "VICTORY_WAVE_WIDE_ONLY: the wave-wide form as the last try for these shaders");
+        }
+        list
+    });
+    if list.is_empty() {
+        return None;
+    }
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    list.contains(&hash).then_some(hash)
+}
+
+/// A list of 16-digit hashes (`a,b,...`, in any case; blanks and empty
+/// entries ignored), lowercased and once each, and the entries that are not
+/// one. Pure, for testing.
+fn parse_hashes(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut list = Vec::new();
+    let mut bad = Vec::new();
+    for entry in value.unwrap_or("").split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        if entry.len() == 16 && entry.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let hash = entry.to_ascii_lowercase();
+            if !list.contains(&hash) {
+                list.push(hash);
+            }
+        } else {
+            bad.push(entry.to_owned());
+        }
+    }
+    (list, bad)
+}
+
+/// The key's translator part for a shader: [`build`] as it is, or for a
+/// shader [`wide_only`] lists, `build` with a mark (its translation may
+/// differ).
+fn key_of(build: [u8; 32], wide: bool) -> [u8; 32] {
+    if !wide {
+        return build;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"wave-wide as the last try\0");
+    h.update(&build);
+    *h.finalize().as_bytes()
+}
+
+/// Translates `container`; `wide`: with the wave-wide form as the last try.
+fn translate_as(container: &[u8], wide: bool) -> Result<HostShader, String> {
+    let run = || victory_shader::emit::translate(container);
+    let done = if wide { victory_shader::emit::with_wave_wide_last(run) } else { run() };
+    done.map_err(|e| e.to_string())
+}
+
 /// The offline warm-up (`victory translate --warm`): `container` is
 /// translated into the cache unless it is there already. `Ok(true)`: it
 /// was translated now. Needs [`use_shader_cache`] and the same host facts
 /// the run will have (`victory_shader::emit::translation_fingerprint`).
 pub fn warm(container: &[u8]) -> Result<bool, String> {
     let cache = CACHE.get().ok_or("no shader cache")?;
+    let wide = wide_only(container).is_some();
     let ran = AtomicBool::new(false);
     let translate = |c: &[u8]| {
         ran.store(true, Ordering::Relaxed);
-        victory_shader::emit::translate(c).map_err(|e| e.to_string())
+        translate_as(c, wide)
     };
-    cached(cache, &build(), container, translate).map(|_| ran.load(Ordering::Relaxed))
+    cached(cache, &key_of(build(), wide), container, translate).map(|_| ran.load(Ordering::Relaxed))
 }
 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let wide = wide_only(container);
+    if let Some(hash) = &wide {
+        tracing::info!(hash = %hash, "VICTORY_WAVE_WIDE_ONLY lists this shader: the wave-wide form as its last try");
+    }
+    let wide = wide.is_some();
+    let translate = |c: &[u8]| translate_as(c, wide);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &key_of(build(), wide), container, translate),
         None => translate(container),
     }
 }
@@ -392,6 +473,42 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail).is_err());
+    }
+
+    #[test]
+    fn the_wide_list_takes_16_digit_hashes_only() {
+        let (list, bad) =
+            parse_hashes(Some(" 2CC4C197EE29E291, ,5dc3b25986622949,2cc4c197ee29e291,369cbe90,xyz4c197ee29e291 "));
+        assert_eq!(list, ["2cc4c197ee29e291", "5dc3b25986622949"], "lowercased, once each");
+        assert_eq!(bad, ["369cbe90", "xyz4c197ee29e291"]);
+        assert_eq!(parse_hashes(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_hashes(Some("")), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_listed_shader_has_a_key_of_its_own_and_the_others_keep_theirs() {
+        let build = [7u8; 32];
+        assert_eq!(key_of(build, false), build, "an unlisted shader: the key without the list");
+        let wide = key_of(build, true);
+        assert_ne!(wide, build);
+        assert_eq!(key_of(build, true), wide, "the same every time");
+        assert_ne!(key_of([8; 32], true), wide, "and another for another translator");
+
+        // the two keys are two cache entries for one container
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let container = b"a console container".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        cached(&cache, &build, container, translate).unwrap();
+        cached(&cache, &wide, container, translate).unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "the listed key is not served the plain entry");
+        cached(&cache, &build, container, translate).unwrap();
+        cached(&cache, &wide, container, translate).unwrap();
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "and both come back from disk");
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
