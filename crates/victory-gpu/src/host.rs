@@ -134,13 +134,53 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
+    let [normal, moderate, high] = vram_idle_times([NORMAL_MS, MODERATE_MS, HIGH_MS]);
     if used_pct >= 85 {
-        HIGH_MS
+        high
     } else if used_pct >= 75 {
-        MODERATE_MS
+        moderate
     } else {
-        NORMAL_MS
+        normal
     }
+}
+
+/// `VICTORY_VRAM_IDLE_MS=<normal>,<moderate>,<high>`: other times than `usual` (none below
+/// the shortest; after Neptune VE 2026-11-25l, which runs 15000,2500,1000). A copy let go
+/// after five seconds out of sight is made and uploaded again when the camera turns back:
+/// black until then.
+fn vram_idle_times(usual: [u64; 3]) -> [u64; 3] {
+    static TIMES: OnceLock<[u64; 3]> = OnceLock::new();
+    *TIMES.get_or_init(|| {
+        let mut times = usual;
+        if let Ok(v) = std::env::var("VICTORY_VRAM_IDLE_MS") {
+            for (to, part) in times.iter_mut().zip(v.split(',')) {
+                if let Ok(ms) = part.trim().parse::<u64>() {
+                    *to = ms.max(usual[2]);
+                }
+            }
+        }
+        times
+    })
+}
+
+/// [`vram_idle_ms`] by the texture queue's own line (`VICTORY_VRAM_IDLE_BY_ROOM=1`; off by
+/// default here, on in Neptune VE): `room`, whether the queue may make more host copies
+/// (`resource::room`). With room the normal time, whatever share of the budget is in use;
+/// without, the shorter ones as before (the moderate one at the least).
+///
+/// The queue fills the card up to its line, nine tenths of the budget less what is kept for
+/// targets and buffer copies, which is 72 to 76 % of it. From 75 % on the idle time was the
+/// moderate one, so the card stood on that edge for whole runs with room to spare, and
+/// copies not asked for in 2.5 s went: Neptune VE counted 46,803 of them (11.4 GB) in its
+/// first 200 s, each made and uploaded again at its next use, black until then.
+pub(crate) fn vram_idle_ms_by_room(video_memory: Option<[u64; 4]>, room: bool) -> u64 {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let by_share = vram_idle_ms(video_memory);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_VRAM_IDLE_BY_ROOM").is_some_and(|v| v == "1")) {
+        return by_share;
+    }
+    let [normal, moderate, _] = vram_idle_times([5_000, 2_500, 1_000]);
+    if room { normal } else { by_share.min(moderate) }
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
@@ -8492,8 +8532,14 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             tracing::info!(
-                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
-                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
+                "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
+                 {} writes of a view of another texture kept the old one (VICTORY_KEEP_OTHER_VIEWS); slots made stale that kept their \
+                 texture {}, made null when their time was up {}, made again before {} (VICTORY_STALE_KEEP_MS)",
+                crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed),
+                crate::descriptor::host::KEPT_OTHER_VIEWS.load(Ordering::Relaxed),
+                crate::descriptor::host::STALE_KEPT[0].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE_KEPT[1].load(Ordering::Relaxed),
+                crate::descriptor::host::STALE_KEPT[2].load(Ordering::Relaxed)
             );
             tracing::info!(
                 "copies left out since the start because both sides were one host texture: {}",
