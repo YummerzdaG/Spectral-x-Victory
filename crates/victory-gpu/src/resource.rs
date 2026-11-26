@@ -1546,8 +1546,18 @@ pub(crate) fn room() -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072 as a Series X,
+/// 1,536 as a Series S; 0: none, as before) less what such copies hold now.
+///
+/// The 3,072 MB are the Series X title's targets (measured below). As a
+/// Series S it renders 1280x720 and its targets, depth and unordered
+/// textures come to about half: the Neptune VE fork measured 1,420 MB two
+/// minutes into the world (its run ve135), with the Series X figure 1,650 MB
+/// of the card stayed kept for targets that are never made, the card stood
+/// "full" at 10.9 of 14.3 GB and the texture queue was refused from the
+/// first world frame on. Its figure and its default are taken here (not
+/// measured on this side: a card with room to spare never refuses the
+/// queue; here the host textures of a Series S run are 4.4 GB against 6.8).
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1566,10 +1576,14 @@ pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
+        let default: u64 = match crate::console::current() {
+            crate::console::Console::SeriesS => 1536,
+            crate::console::Console::SeriesX => 3072,
+        };
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map_or(default << 20, |mb| mb.min(8192) << 20)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));

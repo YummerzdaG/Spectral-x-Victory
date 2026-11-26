@@ -38,11 +38,15 @@ mod fpsbox;
 mod spread;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+pub mod dlss;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
 #[cfg(windows)]
 pub mod framelog;
+#[cfg(windows)]
+pub mod fsr;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

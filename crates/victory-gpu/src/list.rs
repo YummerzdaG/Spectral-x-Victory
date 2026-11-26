@@ -155,6 +155,14 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     crate::profile::seen(crate::profile::Seen::Record);
 }
 
+/// Something other than the title's commands (DLSS) bound its own heaps,
+/// root signature and pipeline on the list: the next draw or dispatch binds
+/// the title's again.
+#[cfg(windows)]
+pub(crate) fn forget_host_bindings(this: This) {
+    with_state(this, |_, state| state.host_state_lost());
+}
+
 /// The submission of `lists` has run: each gives its descriptor tables'
 /// slots back ([`crate::draw::State::tables_done`]). A list cut at waits
 /// keeps them: its state goes with its last part.

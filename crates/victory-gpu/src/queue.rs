@@ -62,6 +62,11 @@ enum Held {
     /// what the queue holds before it: the host texture shown, the state
     /// the title's lists leave it in, and the frame's number.
     Present(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u64),
+    /// As [`Held::Present`] for a present of several planes (a Series S
+    /// title's scene and interface): each plane's host texture and the
+    /// state the title's lists leave it in, the bottom plane first, and
+    /// the frame's number.
+    Planes(Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>, u64),
 }
 
 /// Presents that are in a queue's line and have not run ([`Held::Present`]).
@@ -140,10 +145,25 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
         return false;
     }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
-    // A frame that is saved or listed is read back at once.
+    // A frame that is saved or listed is read back at once (a saved one
+    // not with [`saved_behind`]).
     #[cfg(feature = "diagnostics")]
-    if crate::capture::wanted(frame) || crate::capture::listed(frame) {
+    if crate::capture::listed(frame) || (crate::capture::wanted(frame) && !saved_behind()) {
         return false;
+    }
+    // Several planes go behind the line together: our thread draws them
+    // over each other when it gets there ([`Held::Planes`]).
+    let sources = first_resources(planes, plane_parameters);
+    if sources.len() > 1 {
+        let sent = send_planes_behind(this, &sources, frame);
+        #[cfg(feature = "diagnostics")]
+        if sent && crate::capture::wanted(frame) {
+            tracing::info!(
+                frame,
+                "a saved frame went behind the queue's line: its picture is of a present shown that way (VICTORY_ASYNC_PRESENT_SAVED=1)"
+            );
+        }
+        return sent;
     }
     // SAFETY: the title passes `planes` plane descriptions.
     let Some(plane) = (unsafe { plane_parameters.as_ref() }) else {
@@ -166,6 +186,46 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     let sent = hold(this, || {
         PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
         Held::Present(texture, state, frame)
+    });
+    if sent {
+        PRESENTS_BEHIND.fetch_add(1, Ordering::Relaxed);
+        wake();
+    }
+    sent
+}
+
+/// Diagnostics, `VICTORY_ASYNC_PRESENT_SAVED=1`: a frame that is saved
+/// (not a listed one: its targets are dumped inside the present call) goes
+/// behind the line like any other, and our thread reads it back when it
+/// shows it, so there is a picture of a frame presented that way. Off by
+/// default: the read-back makes our thread wait for the card.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn saved_behind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_PRESENT_SAVED").is_some_and(|v| v == "1"))
+}
+
+/// [`send_behind`] for a present of several planes, `sources` being each
+/// plane's first resource, the bottom plane first. False if it has to run
+/// the old way (a plane without a host copy, or a line with nothing in it).
+#[cfg(windows)]
+fn send_planes_behind(this: This, sources: &[This], frame: u64) -> bool {
+    const COPY_SOURCE: u32 = 0x800;
+    let mut shown = Vec::with_capacity(sources.len());
+    for &resource in sources {
+        let Some(texture) = crate::resource::host_resource(resource) else {
+            return false;
+        };
+        // The state the lists recorded so far leave the plane in: what our
+        // thread finds it in when it draws the planes behind them (looked
+        // at, not changed), as for one plane.
+        let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+        crate::resource::host_transition(resource, state);
+        shown.push((texture.clone(), state));
+    }
+    let sent = hold(this, || {
+        PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
+        Held::Planes(shown, frame)
     });
     if sent {
         PRESENTS_BEHIND.fetch_add(1, Ordering::Relaxed);
@@ -787,7 +847,7 @@ fn release_held_now(all: bool) {
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
                     // The frame is shown behind the parts taken: they are
                     // sent first.
-                    Some(Held::Present(..)) if !joined.is_empty() => break,
+                    Some(Held::Present(..) | Held::Planes(..)) if !joined.is_empty() => break,
                     Some(_) => {}
                 }
                 match held.remove(base) {
@@ -902,6 +962,28 @@ fn release_held_now(all: bool) {
                         } else {
                             // The line is open while the frame is shown,
                             // as it is while a submission is prepared.
+                            held.insert(0, Held::Running);
+                            drop(held);
+                            show();
+                            held = lock(line);
+                            if matches!(held.first(), Some(Held::Running)) {
+                                held.remove(0);
+                            }
+                        }
+                        PRESENTS_HELD.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    Held::Planes(planes, frame) => {
+                        let show = || {
+                            if let Some(host) = crate::host::host() {
+                                let shown: Vec<_> = planes.iter().map(|(texture, state)| (texture, *state)).collect();
+                                let _ = host.present_planes(&shown, frame);
+                            }
+                        };
+                        if all {
+                            show();
+                        } else {
+                            // The line is open while the frame is shown,
+                            // as for one plane.
                             held.insert(0, Held::Running);
                             drop(held);
                             show();
@@ -1114,12 +1196,78 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// One plane of a present (0x48 bytes each): frame token, the plane's
+/// resources, then its view rectangles, colour space, scale filter,
+/// extended resources and flags.
+/// shortcut: only the first resource of a plane is read; the rectangles
+/// (a plane shown in part, or placed) are not: [`first_resources`] logs
+/// them once per layout in diagnostics builds.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    rest: [u64; 6],
+}
+const _: () = assert!(size_of::<Plane>() == 0x48);
+
+/// The planes of a present that are shown, at most.
+const PLANES: usize = 8;
+
+/// The first resource of each plane of a present, bottom plane first; a
+/// plane without resources, and a resource named twice, are left out.
+fn first_resources(planes: u32, parameters: *const Plane) -> Vec<This> {
+    if parameters.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes `planes` plane descriptions.
+    let planes = unsafe { std::slice::from_raw_parts(parameters, (planes as usize).min(PLANES)) };
+    #[cfg(feature = "diagnostics")]
+    {
+        // What is not read yet, once per layout: plane count and each
+        // plane's resource count and remaining words.
+        static SEEN: std::sync::Mutex<Vec<Vec<(u32, [u64; 6])>>> = std::sync::Mutex::new(Vec::new());
+        let layout: Vec<(u32, [u64; 6])> = planes.iter().map(|p| (p.count, p.rest)).collect();
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        // The words hold pointers that move from frame to frame: compare
+        // which are set, not their values.
+        let shape = |l: &[(u32, [u64; 6])]| -> Vec<(u32, [bool; 6])> {
+            l.iter().map(|(count, rest)| (*count, rest.map(|w| w != 0))).collect()
+        };
+        if seen.len() < 8 && !seen.iter().any(|s| shape(s) == shape(&layout)) {
+            // The first two words are pointers when set: a source rectangle
+            // per resource (left, top, right, bottom in texels) and its
+            // placement (klbf-lab reads them so). Their values for the
+            // first resource, to know whether a plane is shown in part.
+            let rects: Vec<(Option<[i32; 4]>, Option<[u32; 4]>)> = planes
+                .iter()
+                .map(|p| {
+                    // SAFETY: when set, each points at the title's record of
+                    // four 32-bit values for the plane's first resource.
+                    unsafe {
+                        (
+                            (p.rest[0] as *const [i32; 4]).as_ref().copied(),
+                            (p.rest[1] as *const [u32; 4]).as_ref().copied(),
+                        )
+                    }
+                })
+                .collect();
+            tracing::info!(planes = planes.len(), layout = ?layout, rects = ?rects, "present planes: resource count and the words not read (rectangles, colour space, filter, extended resources, flags); then each plane's source rectangle and placement words");
+            seen.push(layout);
+        }
+    }
+    let mut first = Vec::with_capacity(planes.len());
+    for plane in planes {
+        if plane.count == 0 || plane.resources.is_null() {
+            continue;
+        }
+        // SAFETY: the plane lists `count` resources.
+        let resource = unsafe { *plane.resources };
+        if !resource.is_null() && !first.contains(&resource) {
+            first.push(resource);
+        }
+    }
+    first
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -1281,9 +1429,11 @@ pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-/// Shows the first plane's first resource in our window.
+/// Shows the planes' first resources in our window: one plane as it is,
+/// several drawn over each other, the first at the bottom (a Series S title
+/// presents its scene and its interface as two planes).
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
+/// shortcut: no placement or source rectangles, the sources expected in
 /// the common state.
 extern "system" fn present(
     this: This,
@@ -1391,25 +1541,43 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     }
     #[cfg(windows)]
     if !sent_behind
-        && planes > 0
-        // SAFETY: the title passes `planes` plane descriptions.
-        && let Some(plane) = unsafe { plane_parameters.as_ref() }
-        && plane.count > 0
-        && !plane.resources.is_null()
-        // SAFETY: the plane lists `count` resources.
-        && let resource = unsafe { *plane.resources }
-        && let Some(texture) = crate::resource::host_resource(resource)
         && let Some(host) = crate::host::host()
     {
         const COPY_SOURCE: u32 = 0x800;
-        let state = crate::resource::host_transition(resource, COPY_SOURCE)
-            .map_or(COPY_SOURCE, |(_, before)| before);
-        let shown = host.present(texture, state, frame);
-        crate::resource::host_transition(resource, state);
-        #[cfg(feature = "diagnostics")]
-        blinks(frame, resource, state, shown);
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = shown;
+        let sources: Vec<_> = first_resources(planes, plane_parameters)
+            .into_iter()
+            .filter_map(|resource| Some((resource, crate::resource::host_resource(resource)?)))
+            .collect();
+        if let [(resource, texture)] = sources[..] {
+            let state = crate::resource::host_transition(resource, COPY_SOURCE)
+                .map_or(COPY_SOURCE, |(_, before)| before);
+            let shown = host.present(texture, state, frame);
+            crate::resource::host_transition(resource, state);
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, resource, state, shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
+        } else if !sources.is_empty() {
+            // Each plane is in the state its last list left it in, and is
+            // left in it.
+            let states: Vec<u32> = sources
+                .iter()
+                .map(|&(resource, _)| {
+                    crate::resource::host_transition(resource, COPY_SOURCE)
+                        .map_or(COPY_SOURCE, |(_, before)| before)
+                })
+                .collect();
+            let planes: Vec<_> =
+                sources.iter().zip(&states).map(|(&(_, texture), &state)| (texture, state)).collect();
+            let shown = host.present_planes(&planes, frame);
+            for (&(resource, _), &state) in sources.iter().zip(&states) {
+                crate::resource::host_transition(resource, state);
+            }
+            #[cfg(feature = "diagnostics")]
+            blinks(frame, sources[0].0, states[0], shown);
+            #[cfg(not(feature = "diagnostics"))]
+            let _ = shown;
+        }
     }
     #[cfg(windows)]
     crate::pipeline::frame_drew(crate::draw::drawn());

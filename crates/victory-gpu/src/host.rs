@@ -8345,6 +8345,195 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// Made at the first present of several planes.
+    compositor: Option<Compositor>,
+}
+
+/// The planes of one present drawn over each other, at most.
+const MAX_PLANES: usize = 8;
+/// Presents of several planes that can be in the air at once, each with
+/// descriptors of its own; one more runs at once, with the first block.
+const PLANE_LISTS: usize = 16;
+
+/// Draws the planes of a present into the back buffer: the first stretched
+/// over all of it, the others on top with their alpha (premultiplied, as
+/// the console blends its planes). A Series S title presents its scene and
+/// its interface apart (1920x1080 and 3840x2160 in the title seen); shown
+/// alone, the first plane is a black start screen and a world without HUD.
+///
+/// From Marvisak/VIctory pull request 211 by Yaekai ("composite multiple
+/// PresentX planes"), fitted to presents sent ahead: a list in the air
+/// keeps its own descriptors.
+///
+/// A first plane smaller than the picture (the 1920x1080 scene under a
+/// 3840x2160 interface) is stretched with a Catmull-Rom curve, which keeps
+/// the edges a bilinear stretch blurs; `VICTORY_PLANE_FILTER=linear` goes
+/// back to bilinear.
+struct Compositor {
+    format: DXGI_FORMAT,
+    root: ID3D12RootSignature,
+    opaque: ID3D12PipelineState,
+    stretched: ID3D12PipelineState,
+    overlay: ID3D12PipelineState,
+    target: ID3D12DescriptorHeap,
+    views: ID3D12DescriptorHeap,
+    stride: usize,
+}
+
+const COMPOSITE: &str = r#"
+#define RS "DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL), \
+            StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, \
+                addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, \
+                visibility=SHADER_VISIBILITY_PIXEL)"
+Texture2D plane : register(t0);
+SamplerState smooth : register(s0);
+[RootSignature(RS)]
+void corner(uint id : SV_VertexID, out float4 at : SV_Position, out float2 uv : TEXCOORD) {
+    uv = float2((id << 1) & 2, id & 2);
+    at = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+[RootSignature(RS)]
+float4 show(float4 at : SV_Position, float2 uv : TEXCOORD) : SV_Target {
+    return plane.Sample(smooth, uv);
+}
+// Catmull-Rom over the 4x4 texels around the point, in nine bilinear
+// fetches: the two middle rows and columns are each one fetch between
+// their texels, at the place that weighs them as the curve does.
+[RootSignature(RS)]
+float4 stretch(float4 at : SV_Position, float2 uv : TEXCOORD) : SV_Target {
+    float2 size;
+    plane.GetDimensions(size.x, size.y);
+    float2 p = uv * size;
+    float2 c = floor(p - 0.5) + 0.5;
+    float2 f = p - c;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (c - 1.0) / size;
+    float2 t12 = (c + w2 / w12) / size;
+    float2 t3 = (c + 2.0) / size;
+    float4 sum =
+        plane.SampleLevel(smooth, float2(t0.x, t0.y), 0) * (w0.x * w0.y) +
+        plane.SampleLevel(smooth, float2(t12.x, t0.y), 0) * (w12.x * w0.y) +
+        plane.SampleLevel(smooth, float2(t3.x, t0.y), 0) * (w3.x * w0.y) +
+        plane.SampleLevel(smooth, float2(t0.x, t12.y), 0) * (w0.x * w12.y) +
+        plane.SampleLevel(smooth, float2(t12.x, t12.y), 0) * (w12.x * w12.y) +
+        plane.SampleLevel(smooth, float2(t3.x, t12.y), 0) * (w3.x * w12.y) +
+        plane.SampleLevel(smooth, float2(t0.x, t3.y), 0) * (w0.x * w3.y) +
+        plane.SampleLevel(smooth, float2(t12.x, t3.y), 0) * (w12.x * w3.y) +
+        plane.SampleLevel(smooth, float2(t3.x, t3.y), 0) * (w3.x * w3.y);
+    // The curve dips below zero beside a bright edge.
+    return max(sum, 0);
+}
+"#;
+
+/// Whether a first plane smaller than the picture is stretched with the
+/// Catmull-Rom curve in this frame (`VICTORY_PLANE_FILTER=linear`: never,
+/// bilinear as before; `=alternate`: in odd frames only, to compare the two
+/// in one run).
+fn plane_curve(frame: u64) -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_PLANE_FILTER").as_deref() {
+        Ok("linear") => 0,
+        Ok("alternate") => 2,
+        _ => 1,
+    });
+    match mode {
+        0 => false,
+        2 => frame % 2 == 1,
+        _ => true,
+    }
+}
+
+impl Compositor {
+    fn new(device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Self> {
+        use windows::core::s;
+        let vs = compile(COMPOSITE, s!("corner"), s!("vs_5_1"))?;
+        let ps = compile(COMPOSITE, s!("show"), s!("ps_5_1"))?;
+        let curve = compile(COMPOSITE, s!("stretch"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        // SAFETY: the root signature is inside the shaders; the descriptions
+        // point at live data and never release their pointer.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs[..])?;
+            let pipeline = |ps: &[u8], blend: bool| -> windows::core::Result<ID3D12PipelineState> {
+                let mut target = D3D12_RENDER_TARGET_BLEND_DESC {
+                    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                    ..Default::default()
+                };
+                if blend {
+                    target.BlendEnable = true.into();
+                    target.SrcBlend = D3D12_BLEND_ONE;
+                    target.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                    target.BlendOp = D3D12_BLEND_OP_ADD;
+                    target.SrcBlendAlpha = D3D12_BLEND_ONE;
+                    target.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                    target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                }
+                let mut blends = D3D12_BLEND_DESC::default();
+                blends.RenderTarget[0] = target;
+                let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+                formats[0] = format;
+                let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    VS: code(&vs[..]),
+                    PS: code(ps),
+                    BlendState: blends,
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        DepthClipEnable: false.into(),
+                        ..Default::default()
+                    },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: 1,
+                    RTVFormats: formats,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    ..Default::default()
+                };
+                device.CreateGraphicsPipelineState(&desc)
+            };
+            let opaque = pipeline(&ps[..], false)?;
+            let stretched = pipeline(&curve[..], false)?;
+            let overlay = pipeline(&ps[..], true)?;
+            let target: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })?;
+            let views: ID3D12DescriptorHeap =
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: (MAX_PLANES * (PLANE_LISTS + 1)) as u32,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })?;
+            let stride = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            Ok(Compositor {
+                format,
+                root,
+                opaque,
+                stretched,
+                overlay,
+                target,
+                views,
+                stride,
+            })
+        }
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -8984,42 +9173,7 @@ impl Host {
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    tracing::warn!(error = %e, "no swap chain");
-                    return None;
-                }
-            };
-        }
-        let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
-            };
-            match resized {
-                Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "the swap chain's buffers were made again for another size or format"
-                    );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
-                    return None;
-                }
-            }
-        }
+        let p = self.presenter_of(&mut presenter, width, height, format, frame)?;
         let state = D3D12_RESOURCE_STATES(state as i32);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -9100,6 +9254,292 @@ impl Host {
         }
     }
 
+    /// The presenter, made if there is none yet, its swap chain's buffers
+    /// of this size and format (made again if they were not).
+    fn presenter_of<'a>(
+        &self,
+        presenter: &'a mut Option<Presenter>,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        frame: u64,
+    ) -> Option<&'a mut Presenter> {
+        if presenter.is_none() {
+            *presenter = match self.presenter(width, height, format) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!(error = %e, "no swap chain");
+                    return None;
+                }
+            };
+        }
+        let p = presenter.as_mut()?;
+        if (p.width, p.height, p.format) != (width, height, format) {
+            // Presents sent ahead hold back buffers until they have run.
+            settle_now(WHY_SYNC);
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+            };
+            match resized {
+                Ok(()) => {
+                    (p.width, p.height, p.format) = (width, height, format);
+                    tracing::info!(
+                        width,
+                        height,
+                        format = format.0,
+                        frame,
+                        "the swap chain's buffers were made again for another size or format"
+                    );
+                    self.log_video_memory("right after the swap chain's buffers were made again");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+                    return None;
+                }
+            }
+        }
+        Some(p)
+    }
+
+    /// Shows several planes of one present drawn over each other
+    /// ([`Compositor`]), the first at the bottom: each a live texture in
+    /// the host state given, and left in it. The picture is as large as
+    /// the largest plane and has the first plane's format. Returns as
+    /// [`Host::present`] does.
+    pub(crate) fn present_planes(
+        &self,
+        planes: &[(&ID3D12Resource, u32)],
+        frame: u64,
+    ) -> Option<bool> {
+        // The frame log's "copy and show", as for one plane.
+        let showing = std::time::Instant::now();
+        let shown = self.present_planes_now(planes, frame);
+        crate::framelog::add(crate::framelog::T::PresentShowUs, showing.elapsed().as_micros() as u64);
+        shown
+    }
+
+    fn present_planes_now(
+        &self,
+        planes: &[(&ID3D12Resource, u32)],
+        frame: u64,
+    ) -> Option<bool> {
+        let planes = &planes[..planes.len().min(MAX_PLANES)];
+        // SAFETY: live resources.
+        let descs: Vec<D3D12_RESOURCE_DESC> =
+            planes.iter().map(|(texture, _)| unsafe { texture.GetDesc() }).collect();
+        let first = descs.first()?;
+        let Some(format) = swap_format(first.Format) else {
+            tracing::warn!(format = first.Format.0, "cannot present this format");
+            return None;
+        };
+        let width = descs.iter().map(|d| d.Width as u32).max()?;
+        let height = descs.iter().map(|d| d.Height).max()?;
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.presenter_of(&mut presenter, width, height, format, frame)?;
+        if p.compositor.as_ref().is_none_or(|c| c.format != format) {
+            // Lists in the air may still use the old one's descriptors.
+            settle_now(WHY_SYNC);
+            p.compositor = match Compositor::new(&self.device, format) {
+                Ok(c) => {
+                    tracing::info!(
+                        planes = planes.len(),
+                        sizes = ?descs.iter().map(|d| (d.Width, d.Height, d.Format.0)).collect::<Vec<_>>(),
+                        width,
+                        height,
+                        "presents of several planes are drawn over each other"
+                    );
+                    Some(c)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "the planes of a present cannot be drawn over each other");
+                    return None;
+                }
+            };
+        }
+        // SAFETY: our swap chain, lists, heaps and live source textures.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return None;
+            };
+            // Sent ahead as a present of one plane is ([`Host::present`]),
+            // while a list with descriptors of its own is free.
+            #[cfg(feature = "diagnostics")]
+            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            #[cfg(not(feature = "diagnostics"))]
+            let read_now = false;
+            let slot = if late_free_present() && !read_now {
+                let finished = FINISHED.load(Ordering::Acquire);
+                p.ahead
+                    .iter()
+                    .position(|(_, flown)| *flown <= finished)
+                    .or_else(|| {
+                        let list = self.new_list().ok()?;
+                        list.close();
+                        p.ahead.push((list, 0));
+                        Some(p.ahead.len() - 1)
+                    })
+                    .filter(|&i| i < PLANE_LISTS)
+            } else {
+                None
+            };
+            let copy = match slot {
+                Some(i) => &p.ahead[i].0,
+                None => &p.copy,
+            };
+            let comp = p.compositor.as_ref()?;
+            // The block of descriptors of this list: nothing in the air
+            // reads it (the list's last flight has finished, or the list
+            // runs at once).
+            let block = slot.map_or(0, |i| i + 1) * MAX_PLANES;
+            let target = comp.target.GetCPUDescriptorHandleForHeapStart();
+            self.device.CreateRenderTargetView(
+                &back,
+                Some(&D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_RTV {
+                            MipSlice: 0,
+                            PlaneSlice: 0,
+                        },
+                    },
+                }),
+                target,
+            );
+            let views = comp.views.GetCPUDescriptorHandleForHeapStart();
+            let tables = comp.views.GetGPUDescriptorHandleForHeapStart();
+            const SHADER: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            let mut before = Vec::with_capacity(planes.len() + 1);
+            let mut after = Vec::with_capacity(planes.len());
+            for (i, (&(texture, state), desc)) in planes.iter().zip(&descs).enumerate() {
+                self.device.CreateShaderResourceView(
+                    texture,
+                    Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: swap_format(desc.Format).unwrap_or(desc.Format),
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: 1,
+                                PlaneSlice: 0,
+                                ResourceMinLODClamp: 0.0,
+                            },
+                        },
+                    }),
+                    D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: views.ptr + (block + i) * comp.stride,
+                    },
+                );
+                let state = D3D12_RESOURCE_STATES(state as i32);
+                if state != SHADER {
+                    before.push(transition(texture, state, SHADER));
+                    after.push(transition(texture, SHADER, state));
+                }
+            }
+            before.push(transition(
+                &back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            ));
+            copy.reset();
+            let list = &copy.list;
+            list.ResourceBarrier(&before);
+            list.SetDescriptorHeaps(&[Some(comp.views.clone())]);
+            list.SetGraphicsRootSignature(&comp.root);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+            let stretch = plane_curve(frame) && (first.Width < u64::from(width) || first.Height < height);
+            for i in 0..planes.len() {
+                list.SetPipelineState(match i {
+                    0 if stretch => &comp.stretched,
+                    0 => &comp.opaque,
+                    _ => &comp.overlay,
+                });
+                list.SetGraphicsRootDescriptorTable(
+                    0,
+                    D3D12_GPU_DESCRIPTOR_HANDLE {
+                        ptr: tables.ptr + ((block + i) * comp.stride) as u64,
+                    },
+                );
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+            // The picture saved and probed is the back buffer's: what the
+            // window shows.
+            #[cfg(feature = "diagnostics")]
+            let (capture, probe) = {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let capture = crate::capture::wanted(frame)
+                    .then(|| crate::capture::read_back(&self.device, list, &back))
+                    .flatten();
+                let probe = if slot.is_some() {
+                    None
+                } else {
+                    crate::capture::probe(&self.device, list, &back)
+                };
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+                (capture, probe)
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = frame;
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
+            if !after.is_empty() {
+                list.ResourceBarrier(&after);
+            }
+            copy.close();
+            match slot {
+                Some(i) => {
+                    let flown = self.execute_own(copy);
+                    p.ahead[i].1 = flown;
+                }
+                None => self.execute(&[copy]),
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((buffer, footprint)) = capture {
+                crate::capture::save_read_back(frame, &buffer, &footprint);
+            }
+            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            p.meter.frame(p.hwnd);
+            #[cfg(feature = "diagnostics")]
+            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+            #[cfg(not(feature = "diagnostics"))]
+            Some(false)
+        }
+    }
+
     fn presenter(
         &self,
         width: u32,
@@ -9143,6 +9583,7 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                compositor: None,
             })
         }
     }
@@ -10276,6 +10717,22 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+#[cfg(test)]
+mod planes {
+    /// The shaders that draw a present's planes compile and their three
+    /// pipelines are made (the system's compiler and a device are asked:
+    /// passes without a device).
+    #[test]
+    fn the_plane_pipelines_are_made() {
+        let Some(host) = super::host() else { return };
+        let made = super::Compositor::new(
+            &host.device,
+            windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        );
+        assert!(made.is_ok(), "{:?}", made.err());
     }
 }
 
