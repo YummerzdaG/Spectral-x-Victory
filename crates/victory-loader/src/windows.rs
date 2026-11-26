@@ -83,6 +83,11 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
     if !loaded.info.is_dll() {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
+        // The title's own executable only (its DLLs are other builds).
+        // SAFETY: just mapped, and no title code has run.
+        for what in unsafe { crate::hooks::apply_asked(loaded.base(), &prepared.original_hash) } {
+            tracing::warn!(what, "title code patched ({} / {})", crate::hooks::SERIES_S_QUALITY_ENV, crate::hooks::OWN_UPSCALER_ENV);
+        }
     }
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
