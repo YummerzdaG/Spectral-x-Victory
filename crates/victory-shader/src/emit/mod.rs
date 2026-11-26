@@ -1582,7 +1582,7 @@ mod tests {
                 root_srvs: l.root_srvs.clone(),
                 root_uavs: l.root_uavs.clone(),
                 root_indexed_views: Vec::new(),
-                half_views: l.half_views,
+                half_views: l.half_views.clone(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
