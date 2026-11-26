@@ -986,6 +986,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_heap_pass_goes_with_the_first_submission_that_needs_it() {
+        let pass = HeapPass::default();
+        assert!(pass.take(3).is_empty());
+        assert_eq!(pass.taken.load(Ordering::Relaxed), 0, "not made yet: nothing is taken for done");
+        let _ = pass.spans.set(Vec::new());
+        let _ = pass.take(3);
+        let _ = pass.take(4);
+        let _ = pass.take(3);
+        assert_eq!(pass.taken.load(Ordering::Relaxed), 3, "the first submission that needs it, once");
+        assert!(pass.open().is_empty());
+    }
+
+    #[test]
     fn warp_adapter_accepts_only_software() {
         // This probes DXGI without creating a D3D12 device or running a title.
         // SAFETY: plain DXGI adapter queries.
@@ -2242,6 +2255,9 @@ enum Step {
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
     Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// The refreshes of a descriptor heap's buffer views, for shaders that
+    /// pick them by index.
+    Heap(std::sync::Arc<HeapPass>),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -2251,6 +2267,65 @@ enum Step {
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
+}
+
+/// What a frame's shaders that pick buffers from one descriptor heap by an
+/// index may read: the spans of the host copies the heap's views show.
+/// Every list that runs such shaders has it ([`Step::Heap`]); the first
+/// submission with one of those lists brings the spans up to date, ahead of
+/// its lists. (The list that was recorded first had the refreshes, for the
+/// frame's lists of all heaps: the others read stale copies where that list
+/// was submitted behind them, or never, or the heap was another;
+/// proneonn/Vertex 1bb1d00dd3.)
+/// shortcut: what the title writes there between two submissions of one
+/// frame is seen a frame late.
+#[derive(Default)]
+pub(crate) struct HeapPass {
+    /// Set when the recording thread that makes the pass is done with it.
+    pub(crate) spans: OnceLock<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>>,
+    /// The number of the submission that brings them up to date (0: none
+    /// yet).
+    taken: std::sync::atomic::AtomicU64,
+}
+
+impl HeapPass {
+    /// The spans still to be brought up to date.
+    fn open(&self) -> &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)] {
+        if self.taken.load(Ordering::Acquire) == 0 {
+            self.spans.get().map_or(&[], Vec::as_slice)
+        } else {
+            &[]
+        }
+    }
+
+    /// The spans, if submission `number` is the one that brings them up to
+    /// date.
+    fn take(&self, number: u64) -> &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)] {
+        let Some(spans) = self.spans.get() else {
+            return &[];
+        };
+        match self.taken.compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => spans,
+            Err(taken) if taken == number => spans,
+            Err(_) => &[],
+        }
+    }
+}
+
+impl Step {
+    /// The ranges of host copies the step brings up to date in the next
+    /// submission it is part of.
+    fn each_refresh(&self, mut each: impl FnMut(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)) {
+        match self {
+            Step::Refresh(shadow, address, len) => each(shadow, *address, *len),
+            Step::Heap(pass) => {
+                for (shadow, address, len) in pass.open() {
+                    each(shadow, *address, *len);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What a list does on the CPU when it is submitted: copies between host
@@ -2940,6 +3015,22 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+/// Whether what the title wrote may be put into copies beside what shaders
+/// write: always while nothing is in the air (no shader of the submission
+/// being prepared has run), else with [`late_exact`] (proneonn/Vertex
+/// 1567b6ffbc).
+pub(crate) fn merges_under_flights() -> bool {
+    late_exact() || !flying()
+}
+
+/// `VICTORY_HEAP_PASS_EACH=0`: the buffers shaders pick from a view heap by
+/// index are brought up to date once a frame, by the list recorded first,
+/// whichever heap it is of, as before proneonn/Vertex 1bb1d00dd3.
+pub(crate) fn heap_pass_each() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_PASS_EACH").map_or(true, |v| v.trim() != "0"))
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
@@ -3018,7 +3109,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     }
                 }
                 Step::Run(_) => return Some(WHY_RUN),
-                Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) => {}
+                Step::Refresh(..) | Step::Heap(_) | Step::GpuWrite(..) | Step::Host(_) => {}
             }
         }
     }
@@ -3398,14 +3489,15 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::Refresh(shadow, address, len) = step
-                && shadow.writes_pending()
-            {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+            step.each_refresh(|shadow, address, len| {
+                if !shadow.writes_pending() {
+                    return;
                 }
-            }
+                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
+                    Some(s) => (s.1, s.2) = (s.1.min(address), s.2.max(address + len)),
+                    None => spans.push((shadow.clone(), address, address + len)),
+                }
+            });
         }
     }
     if late_exact() {
@@ -3925,6 +4017,13 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    let busy = crate::shadow::busy_merged();
+    if busy > 0 {
+        tracing::info!(
+            "title bytes put in under the submission's own shader writes per frame (VICTORY_BUSY_MERGE): {:.3} MB",
+            busy as f64 / frames / (1 << 20) as f64
+        );
+    }
 }
 
 #[cfg(test)]
@@ -4077,8 +4176,12 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
+                // (With submissions sent ahead the title may have let go of
+                // the memory, or a texture's guard may have been laid over
+                // it, since the copy was recorded: proneonn/Vertex 1bb1d00dd3,
+                // fxceless/victory-fork#565's second point.)
                 for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+                    write_mapped((*at as *mut u8).wrapping_add(line * pitch), from.add(line * row.next_multiple_of(256)), *row);
                 }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
@@ -5941,7 +6044,10 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::default();
+        let mut batch = Batch {
+            number: this_submission,
+            ..Default::default()
+        };
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
@@ -5952,14 +6058,14 @@ impl Host {
             let mut spans: std::collections::HashMap<usize, (usize, usize)> = std::collections::HashMap::new();
             for list in runs {
                 for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && !shadow.unwatched()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
-                    }
+                    step.each_refresh(|shadow, address, len| {
+                        if !shadow.unwatched() {
+                            let span = spans
+                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((address, address + len));
+                            *span = (span.0.min(address), span.1.max(address + len));
+                        }
+                    });
                 }
             }
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
@@ -7246,6 +7352,11 @@ impl HostList {
         }
     }
 
+    /// The list's shaders pick buffers from the heap `pass` is of.
+    pub(crate) fn defer_heap(&self, pass: std::sync::Arc<HeapPass>) {
+        self.deferred().copies.push(Step::Heap(pass));
+    }
+
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
     pub(crate) fn defer_gpu_write(
@@ -7645,6 +7756,14 @@ impl HostList {
                     batch.add(shadow, *address, *len);
                     continue;
                 }
+                Step::Heap(pass) => {
+                    if batch.heaps.insert(std::sync::Arc::as_ptr(pass) as usize) {
+                        for (shadow, address, len) in pass.take(batch.number) {
+                            batch.add(shadow, *address, *len);
+                        }
+                    }
+                    continue;
+                }
                 Step::Run(work) | Step::Host(work) => {
                     if matches!(step, Step::Run(_)) {
                         batch.title_written();
@@ -7805,6 +7924,10 @@ struct Batch {
     current: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Staging buffers (by address) refreshed since the last title write.
     textures: std::collections::HashSet<usize>,
+    /// Heap passes (by address) added since the last title write.
+    heaps: std::collections::HashSet<usize>,
+    /// The submission's number.
+    number: u64,
 }
 
 impl Batch {
@@ -7895,6 +8018,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.textures.clear();
+        self.heaps.clear();
         // Where it writes is not known: no copy counts as up to date.
         self.current.clear();
     }

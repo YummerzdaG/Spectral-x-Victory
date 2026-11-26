@@ -1787,16 +1787,38 @@ impl State {
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // The pass itself once per frame: per list it ran up to 51 times a
-        // frame over 81,000 views and 4,100 host copies, 18 s of every
-        // frame (2026-11-24, run 11).
-        // shortcut: what the title writes into such buffers between lists
-        // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        // The pass itself once per frame and heap: per list it ran up to 51
+        // times a frame over 81,000 views and 4,100 host copies, 18 s of
+        // every frame (2026-11-24, run 11). What it finds is brought up to
+        // date by the first submission with a list that needs it
+        // (`crate::host::HeapPass`, after proneonn/Vertex 1bb1d00dd3: the
+        // list recorded first had the refreshes, for the frame's lists of
+        // all heaps, and lists submitted before it read stale copies).
+        // `VICTORY_HEAP_PASS_EACH=0`: as before.
+        // shortcut: what the title writes into such buffers between two
+        // submissions of one frame is seen a frame late.
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
-            return Some(gpu);
-        }
+        let pass = if crate::host::heap_pass_each() {
+            let (pass, made_here) = {
+                let mut kept = host.pass.lock().unwrap_or_else(|e| e.into_inner());
+                let new = kept.0 != frame;
+                if new {
+                    *kept = (frame, Default::default());
+                }
+                (kept.1.clone(), new)
+            };
+            list.defer_heap(pass.clone());
+            if !made_here {
+                return Some(gpu);
+            }
+            Some(pass)
+        } else {
+            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+            if FRAME.swap(frame, Ordering::Relaxed) == frame {
+                return Some(gpu);
+            }
+            None
+        };
         let started = std::time::Instant::now();
         // Per host heap: the host copy and range each slot's buffer view
         // reads, kept from pass to pass. Only the slots written since the
@@ -1881,6 +1903,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
+        let mut due = Vec::with_capacity(if pass.is_some() { spans.len() } else { 0 });
         for (shadow, from, to) in spans.values() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
@@ -1901,7 +1924,14 @@ impl State {
                     }
                 }
             }
-            shadow.refresh(list, *from, to - from);
+            match &pass {
+                // (Cut to the copy, as `Shadow::refresh` does.)
+                Some(_) => due.push((shadow.clone(), *from as usize, shadow.left(*from).min(to - from) as usize)),
+                None => shadow.refresh(list, *from, to - from),
+            }
+        }
+        if let Some(pass) = &pass {
+            let _ = pass.spans.set(due);
         }
         let textures_began = std::time::Instant::now();
         self.heap_textures(list, heap, host);
