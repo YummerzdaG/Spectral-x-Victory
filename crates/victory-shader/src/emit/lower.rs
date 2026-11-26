@@ -1136,6 +1136,41 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`nan_guard_on`] and [`nan_guard_stores`] as given instead of the switches.
+    pub(super) static TEST_NAN_GUARD: std::cell::Cell<Option<(bool, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_NAN_GUARD=1` (off unless set): a float a pixel program exports to a colour target
+/// leaves with every NaN made 0 and an infinity +-65504 ([`Lower::nan_guard`]). One such
+/// pixel stays in the histories the title blends into every frame (its temporal passes)
+/// and spreads: the sun disc and the brightest glints on the water drawn black (the owner's
+/// picture, c33 boat, 11-26). From Neptune (zm0kiemedia/Neptune_VI 25fbf69, on unless `0`
+/// there), as Op-lite/victory-scarlett 411a745 narrowed it; ported by hand. Part of the
+/// translation: the shader cache keys on it.
+fn nan_guard_on() -> bool {
+    #[cfg(test)]
+    if let Some((on, _)) = TEST_NAN_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_NAN_GUARD_STORES=1` (with `VICTORY_NAN_GUARD=1`): the floats of typed image and
+/// buffer stores too, where only the NaN the GPU makes (0x7FC00000) and infinities are
+/// changed: a typed store may carry an integer's bits, which the console stores as they are
+/// (Op-lite's D1: a packed colour 0xFF800000 became -65504.0 when every store was guarded).
+fn nan_guard_stores() -> bool {
+    #[cfg(test)]
+    if let Some((_, stores)) = TEST_NAN_GUARD.get() {
+        return stores;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD_STORES").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
 /// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
 /// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
@@ -6569,6 +6604,37 @@ impl<'a> Lower<'a> {
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
+    /// The float `f` with a NaN made 0 and an infinity +-65504 (the largest finite half),
+    /// where [`nan_guard_on`] (and for `!strict`, [`nan_guard_stores`]) says so; else `f`.
+    /// `strict` (a pixel program's float colour target): every NaN. Otherwise (typed image
+    /// and buffer stores) only the NaN the GPU makes, 0x7FC00000, and infinities: other NaN
+    /// patterns are an integer's bits there. (Neptune 25fbf69; Op-lite 411a745's D1.)
+    fn nan_guard(&mut self, f: V, strict: bool) -> V {
+        if !nan_guard_on() || !strict && !nan_guard_stores() {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let nan = if strict {
+            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+        } else {
+            let quiet = self.s.m.i32(0x7FC0_0000);
+            self.s.m.cmp(c, pred::EQ, abs, quiet)
+        };
+        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let big = self.s.m.i32(65504f32.to_bits());
+        let big = self.s.m.bin(c, Bin::Or, sign, big);
+        let zero = self.s.m.i32(0);
+        let r = self.s.m.select(c, inf, big, bits);
+        let r = self.s.m.select(c, nan, zero, r);
+        self.as_float(r)
+    }
+
     /// The table descriptor `src` is, as (root parameter, dword in the
     /// table), when the code loads it from a fixed place in a table: the
     /// load's own place, not the start of the range its used-resource
@@ -10147,6 +10213,8 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            // (`VICTORY_NAN_GUARD_STORES=1` only)
+            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -11107,7 +11175,13 @@ impl<'a> Lower<'a> {
                 args.push(self.handle(site, src, false, (10 | u, component))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
                 for x in vals {
-                    args.push(if halves { x } else { self.as_float(x) });
+                    if halves {
+                        args.push(x);
+                    } else {
+                        // (`VICTORY_NAN_GUARD_STORES=1` only)
+                        let f = self.as_float(x);
+                        args.push(self.nan_guard(f, false));
+                    }
                 }
                 (
                     69,
@@ -11483,7 +11557,8 @@ impl<'a> Lower<'a> {
             }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
+            let (kind, comp) = (el.kind, el.comp);
+            let (suffix, x) = match comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
                     let f = match self.floats.get(&value) {
@@ -11494,6 +11569,8 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            // A pixel program's float colour target (`VICTORY_NAN_GUARD`).
+            let x = if !mesh && self.s.pixel && kind == 16 && comp == 9 { self.nan_guard(x, true) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

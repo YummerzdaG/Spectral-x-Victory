@@ -1854,6 +1854,26 @@ mod barycentric_tests {
         let _ = shader;
     }
 
+    /// `VICTORY_NAN_GUARD=1` puts its NaN and infinity selects on a float colour export
+    /// (the module grows and still validates); unset, the export is as before.
+    #[test]
+    fn the_nan_guard_changes_a_float_colour_export() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let with = |on: bool| {
+            let was = lower::TEST_NAN_GUARD.replace(Some((on, false)));
+            let r = pixel(&words, PERSP_CENTER);
+            lower::TEST_NAN_GUARD.set(was);
+            r.unwrap()
+        };
+        let (plain, guarded) = (with(false), with(true));
+        validate(&plain);
+        validate(&guarded);
+        assert_ne!(plain.dxil, guarded.dxil, "the guard changed nothing");
+        assert!(guarded.dxil.len() > plain.dxil.len());
+        assert_eq!(with(false).dxil, plain.dxil, "off is the same every time");
+    }
+
     /// Custom interpolation reads I and J (v0, v1 with PERSP_CENTER) as
     /// plain floats: they are channels y and z of `SV_Barycentrics`, the
     /// weights of vertices 1 and 2.
