@@ -154,6 +154,11 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if !at.is_null() {
+        // Committed (or reserved, again): its protection is what was asked,
+        // and what the GPU side held of holes there is gone.
+        victory_gpu::title_memory_committed(at as usize, size);
+    }
     if base.is_null() {
         // With VICTORY_SKIP_WC_BACK / _COMPARE: what the title asked for.
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
@@ -312,6 +317,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
+/// The bytes of the region at `address` (0 if Windows cannot say).
+fn region_size(address: *mut c_void) -> usize {
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQueryEx(GetCurrentProcess(), address, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    if n == 0 { 0 } else { info.RegionSize }
+}
+
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
@@ -321,6 +335,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            victory_gpu::title_memory_committed(address as usize, region_size(address));
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }

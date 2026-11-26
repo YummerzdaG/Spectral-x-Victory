@@ -2021,6 +2021,30 @@ fn inflight_fetch() -> bool {
     *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_CARD_FETCH_INFLIGHT").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_LAND_TELL_FIRST=1` (an EXPERIMENT, off by default): the thread
+/// that lands flights first tells the title they ran (their read-backs,
+/// bottom-of-pipe writes and fence signals, in the line's order) and only
+/// then puts what their shaders wrote into title memory. Asks one
+/// question: is the landing's copy-back (some 24 ms a frame at nf1's set)
+/// on the frame's path? Fetched-back counts (`VICTORY_BACK_READS`, 11-26):
+/// the title touches about 0.5% of what comes back before the next store,
+/// so a title read of a byte still to come is rare but possible: a
+/// measure, not a fix. Refreshes of ranges still being landed wait as
+/// before (`Shadow::copy_back_done` comes after the merge).
+fn tell_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = relay() && std::env::var_os("VICTORY_LAND_TELL_FIRST").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!(
+                "VICTORY_LAND_TELL_FIRST=1: the title is told flights ran before what their shaders wrote is in title memory \
+                 (experiment)"
+            );
+        }
+        on
+    })
+}
+
 /// The bytes of the PC's memory pieces fetched inside flights go to
 /// ([`inflight_fetch`]; `VICTORY_CARD_FETCH_INFLIGHT_MB`, 64): 1,024 slots
 /// ([`inflight_slots`]). A flight whose flagged pieces find no free slot
@@ -3904,6 +3928,31 @@ fn late_line(frames: f64) {
             "the relay's write-back per frame: {wrote:.0} pages of 64 KiB written into title memory, {kept:.0} of them kept \
              current in their copy (VICTORY_ECHO_SKIP=1), {left:.0} to be read in again by the next refresh (the echo)"
         );
+        {
+            let [asked, us, skipped, filled, held] = crate::watch::hole_stats();
+            tracing::info!(
+                "holes of view memory per frame: {:.0} questions to Windows at the guards' askings, {:.2} ms; {:.0} held holes \
+                 left alone (VICTORY_KNOWN_HOLES=1), {filled} found filled with nobody telling; {held} holes held",
+                asked as f64 / frames,
+                us as f64 / frames / 1000.0,
+                skipped as f64 / frames
+            );
+        }
+        if let Some([guarded, opened, rested, held]) = crate::watch::heap_stats() {
+            let [guarded, opened, rested] = [guarded, opened, rested].map(|n| n as f64 / frames);
+            tracing::info!(
+                "the title's heaps under guards per frame (VICTORY_HEAP_GUARD): {guarded:.0} blocks of 64 KiB guarded, {opened:.0} \
+                 opened by a write, {rested:.0} found resting (written, left open); {held} blocks held"
+            );
+        }
+        if crate::watch::parts_on() {
+            let [pages, left] = crate::shadow::parts_stats().map(|n| n as f64 / frames);
+            tracing::info!(
+                "refreshes by parts per frame (VICTORY_PAGE_PARTS=1): {pages:.0} stale pages of 64 KiB, {:.1} MB of them left \
+                 out (not written since they were taken)",
+                left / (1 << 20) as f64
+            );
+        }
         if inflight_fetch() {
             let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
             tracing::info!(
@@ -5341,6 +5390,20 @@ impl Host {
     /// is complete before the title is told anything.
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
+        let told = tell_first();
+        if told {
+            for item in &items {
+                match item {
+                    Late::Run(flight) => {
+                        for &i in &flight.order {
+                            read_backs(flight.lists[i].host());
+                        }
+                    }
+                    &Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
+                    &Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                }
+            }
+        }
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5401,14 +5464,17 @@ impl Host {
             match item {
                 Late::Run(flight) => {
                     last = flight.number;
-                    for &i in &flight.order {
-                        read_backs(flight.lists[i].host());
+                    if !told {
+                        for &i in &flight.order {
+                            read_backs(flight.lists[i].host());
+                        }
                     }
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
                     landed.push((flight.lists, flight.order));
                 }
+                Late::Write(..) | Late::Signal(..) if told => {}
                 Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
             }

@@ -1455,6 +1455,24 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
+/// How many threads are kept for [`wide`]: a quarter of the logical
+/// processors the process may use, 2 to 6 (2 on an 8-thread i3, 6 on a
+/// 32-thread 9950X3D). `VICTORY_WIDE_THREADS=<n>` (1 to 32) sets it, as
+/// the Neptune build's switch of that name (its play.ps1 sets 12; an i3
+/// player credits it with 12 fps in a busy mission).
+fn wide_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let n = asked.map_or_else(|| if cores == 0 { 4 } else { cores / 4 }.clamp(2, 6), |n| n.clamp(1, 32));
+    tracing::info!(
+        threads = n,
+        logical_processors = cores,
+        "threads kept for the copies and compares of title memory ({})",
+        if asked.is_some() { "VICTORY_WIDE_THREADS" } else { "a quarter of the logical processors, 2 to 6" }
+    );
+    n
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1463,7 +1481,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 let workers = WORKERS.get().expect("made above");
@@ -3595,7 +3613,9 @@ impl Shadow {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
-        let (mut bytes, mut run) = (0, None);
+        // The stale pages in order, each with the asking it was taken at
+        // (0: never; for its parts, `crate::watch::parts_on`).
+        let mut stale: Vec<(usize, u64)> = Vec::new();
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -3607,20 +3627,30 @@ impl Shadow {
             };
             let at = &mut copied[page - base];
             if page_stale(*at, write) {
+                stale.push((page, *at & !ECHO_BIT));
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
                 }
-                run.get_or_insert(page);
-            } else if let Some(first) = run.take() {
-                bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
             }
         }
+        let parts = if crate::watch::parts_on() { crate::watch::parts_written(&stale) } else { Vec::new() };
+        let runs = stale_runs(&stale, &parts);
+        if !parts.is_empty() {
+            let whole = (stale.len() * PAGE) as u64;
+            let taken: usize = runs.iter().map(|&(a, b)| b - a).sum();
+            PARTS_STATS[0].fetch_add(stale.len() as u64, Ordering::Relaxed);
+            PARTS_STATS[1].fetch_add(whole.saturating_sub(taken as u64), Ordering::Relaxed);
+        }
         // Cut to the range: next to it shaders may be writing the copy.
-        if let Some(first) = run {
-            bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        let mut bytes = 0;
+        for (a, b) in runs {
+            let (a, b) = (a.max(from), b.min(to));
+            if a < b {
+                bytes += self.copy(a, b);
+            }
         }
         bytes
     }
@@ -4059,6 +4089,65 @@ static ECHO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// [`ECHO`], taken.
 pub(crate) fn echo_stats() -> [u64; 3] {
     ECHO.each_ref().map(|e| e.swap(0, Ordering::Relaxed))
+}
+
+/// Since the last frame line, with `crate::watch::parts_on`: stale pages
+/// refreshed, and the bytes of them left out because only their written
+/// 4 KiB parts were copied.
+static PARTS_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`PARTS_STATS`], taken.
+pub(crate) fn parts_stats() -> [u64; 2] {
+    PARTS_STATS.each_ref().map(|e| e.swap(0, Ordering::Relaxed))
+}
+
+/// The runs `[from, to)` of title memory to copy for `stale` (pages in
+/// order, each with the asking it was taken at, 0: never) and, where
+/// given (`crate::watch::parts_on`), the parts of each written since (a
+/// bit for each 4 KiB): a page never taken, or whose parts nobody knows,
+/// whole; any other its written parts; runs that meet joined.
+fn stale_runs(stale: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize)> {
+    const PART: usize = PAGE / 16;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut put = |a: usize, b: usize| match runs.last_mut() {
+        Some((_, end)) if *end == a => *end = b,
+        _ => runs.push((a, b)),
+    };
+    for (i, &(page, taken)) in stale.iter().enumerate() {
+        let mask = match parts.get(i) {
+            Some(&m) if taken != 0 && m != 0 => m,
+            _ => crate::watch::WHOLE,
+        };
+        if mask == crate::watch::WHOLE {
+            put(page * PAGE, (page + 1) * PAGE);
+            continue;
+        }
+        for k in (0..16).filter(|k| mask >> k & 1 != 0) {
+            put(page * PAGE + k * PART, page * PAGE + (k + 1) * PART);
+        }
+    }
+    runs
+}
+
+#[cfg(test)]
+mod parts_tests {
+    use super::{PAGE, stale_runs};
+
+    /// Whole pages without parts; a page taken before cut to its parts; a
+    /// page never taken, or with no parts named, whole; runs that meet
+    /// joined across pages.
+    #[test]
+    fn stale_pages_become_runs_of_their_written_parts() {
+        const P: usize = PAGE / 16;
+        let at = |page: usize, part: usize| page * PAGE + part * P;
+        let stale = [(10, 5), (11, 5), (12, 0), (14, 6), (15, 6)];
+        assert_eq!(stale_runs(&stale, &[]), [(at(10, 0), at(13, 0)), (at(14, 0), at(16, 0))]);
+        let parts = [0b1000_0000_0000_0011, 0b11, 0b1, 0b10_0000_0000, 0];
+        assert_eq!(
+            stale_runs(&stale, &parts),
+            [(at(10, 0), at(10, 2)), (at(10, 15), at(11, 2)), (at(12, 0), at(13, 0)), (at(14, 9), at(14, 10)), (at(15, 0), at(16, 0))]
+        );
+    }
 }
 
 struct Entry {

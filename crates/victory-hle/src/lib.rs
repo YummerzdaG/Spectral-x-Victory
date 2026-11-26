@@ -94,6 +94,17 @@ mod tests {
         );
     }
 
+    /// The title's thread affinities are ours to apply or not
+    /// (`VICTORY_TITLE_PIN`); the rest of that API set stays the host's.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_affinity_setter_is_ours_and_its_getter_the_hosts() {
+        let r = HleResolver::default();
+        let dll = "api-ms-win-core-processtopology-l1-1-0.dll";
+        assert_eq!(r.classify(dll, &name("SetThreadGroupAffinity")), Some(Provenance::Hle));
+        assert_eq!(r.classify(dll, &name("GetThreadGroupAffinity")), Some(Provenance::Host));
+    }
+
     #[cfg(windows)]
     #[test]
     fn shared_api_sets_pass_through_to_host() {
