@@ -1350,6 +1350,20 @@ extern "system" fn clear_dsv(
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if len >= 1 << 20 && std::env::var_os("VICTORY_DEPTH_PLACES").is_some_and(|v| v == "1") {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static LINES: AtomicU32 = AtomicU32::new(0);
+        if LINES.fetch_add(1, Relaxed) < 400 {
+            tracing::info!(
+                list = ?this,
+                dst = format_args!("{dst:#x}"),
+                src = format_args!("{src:#x}"),
+                len,
+                "memory copy of a megabyte or more"
+            );
+        }
+    }
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0

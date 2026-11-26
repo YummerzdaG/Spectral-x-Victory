@@ -1194,6 +1194,41 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Diagnostics (`VICTORY_DEPTH_PLACES=1`): one line per depth texture and
+/// per host-written texture of a million texels or more the title makes,
+/// with the memory it lies in, and the texture that was at that address
+/// before: whether the title places two depth textures in one memory.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn depth_place_line(at: usize, desc: &ResourceDesc, address: u64, before: Option<usize>) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_PLACES").is_some_and(|v| v == "1")) {
+        return;
+    }
+    const DEPTH: u32 = 0x2;
+    if desc.flags & DEPTH == 0 && desc.width * u64::from(desc.height) < 1 << 20 {
+        return;
+    }
+    if LINES.fetch_add(1, Relaxed) >= 4000 {
+        return;
+    }
+    let size = footprint(desc).map_or(0, |i| i.size);
+    tracing::info!(
+        resource = format_args!("{at:#x}"),
+        address = format_args!("{address:#x}"),
+        end = format_args!("{:#x}", address + size),
+        format = desc.format,
+        width = desc.width,
+        height = desc.height,
+        flags = desc.flags,
+        levels = desc.mip_levels,
+        layers = desc.depth_or_array_size,
+        before = format_args!("{:#x}", before.unwrap_or(0)),
+        "depth place"
+    );
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -2395,10 +2430,12 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
+            let before = TARGETS_AT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            #[cfg(feature = "diagnostics")]
+            depth_place_line(at, &desc, resource.data() as u64, before);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
