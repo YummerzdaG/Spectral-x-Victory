@@ -1305,6 +1305,22 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_SKIPS {
+                        // Ours: the bound heap's stride table, read for the
+                        // bytes raw views start early (no pass over the heap).
+                        match self.heap_skips(list) {
+                            // SAFETY: an open list; the list holds the table.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader reads raw views' skips from a view heap that is not set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -1598,6 +1614,24 @@ impl State {
             }
         }
         true
+    }
+
+    /// The stride table of the bound view heap, for root SRV
+    /// `SLOT_SKIPS` (`victory_shader::emit::SKIP_SHIFT`): what
+    /// [`Self::heap_buffers`] gives, without its pass over the heap.
+    fn heap_skips(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        // The list may outlive the title's heap object, which owns the table.
+        if let Some(buffer) = host.strides_buffer() {
+            list.keep(buffer);
+        }
+        host.strides_gpu()
     }
 
     /// For a shader that picks buffers from the view heap by an index it
