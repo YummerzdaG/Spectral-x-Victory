@@ -2633,6 +2633,12 @@ struct ConstChunks {
 pub(crate) static CARD_CONSTANTS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Buffer to texture copies read from a host copy per frame
+/// (`crate::draw::card_footprint`): copies, their bytes, and copies left
+/// to a fill because the footprint's place there is not 512-byte aligned.
+pub(crate) static CARD_FOOTPRINTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -9573,6 +9579,14 @@ impl Meter {
                     c[1],
                     c[3] / 1024.0,
                     c[2]
+                );
+                let f = CARD_FOOTPRINTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "texture footprints read from the card per frame (VICTORY_FILL_FROM_CARD): {:.1} ({:.1} KB), {:.1} \
+                     filled all the same (not 512-byte aligned in their host copy)",
+                    f[0],
+                    f[1] / 1024.0,
+                    f[2]
                 );
             }
             tracing::info!(

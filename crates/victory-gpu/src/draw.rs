@@ -661,18 +661,30 @@ pub(crate) fn dispatched() -> u64 {
 /// makes the submission wait for those flights first (wc: one such wait a
 /// frame, 80-89 ms); the host copy already holds what they write. `2`: as
 /// `1`, and every aligned view in a table is bound to its host copy.
+/// `3`: as `2`, and every other view of a host copy copied there on the
+/// card too, under flights' writes or not: which flights may write a
+/// range is known when they are SUBMITTED (`Shadow::writing`), and a
+/// view is recorded before its list's submission, so a flight sent in
+/// between finds its fill reading ahead of it (with the fills that read
+/// ahead, `VICTORY_FILL_WAIT` unset: the old bytes; the opening cafe
+/// flashback's blurred oval, fx #1025 / #1205). Any mode: a buffer to
+/// texture copy whose footprint lies in a host copy (512-byte aligned
+/// there) copies from it on the card, not through a fill, under
+/// flights' writes (`1`) or always (`2`, `3`) ([`card_footprint`]).
 pub(crate) fn fill_from_card() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = match std::env::var("VICTORY_FILL_FROM_CARD").as_deref() {
             Ok("1") => 1,
             Ok("2") => 2,
+            Ok("3") => 3,
             _ => 0,
         };
         if mode != 0 {
             tracing::warn!(
                 mode,
-                "VICTORY_FILL_FROM_CARD: constant buffer views under flights' shader writes are read from the card, not filled"
+                "VICTORY_FILL_FROM_CARD: constant buffer views and texture footprints under flights' shader writes are read \
+                 from the card, not filled"
             );
         }
         mode
@@ -706,7 +718,7 @@ fn card_constant(list: &HostList, address: u64, size: u32) -> Option<u64> {
         CARD_CONSTANTS[0].fetch_add(1, Ordering::Relaxed);
         return Some(gpu);
     }
-    if !pending {
+    if !pending && mode < 3 {
         return None;
     }
     shadow.refresh(list, address, len);
@@ -718,6 +730,40 @@ fn card_constant(list: &HostList, address: u64, size: u32) -> Option<u64> {
         CARD_CONSTANTS[2].fetch_add(1, Ordering::Relaxed);
     }
     copied
+}
+
+/// With [`fill_from_card`]: the host copy a buffer to texture copy reads
+/// its footprint `[address, address + bytes)` of title memory from, and
+/// the footprint's offset there, or None for the fill as before. The
+/// offset must keep the footprint's 512-byte placement.
+pub(crate) fn card_footprint(
+    list: &HostList,
+    address: u64,
+    bytes: u64,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+    use crate::host::CARD_FOOTPRINTS;
+    let mode = fill_from_card();
+    if mode == 0 || bytes == 0 {
+        return None;
+    }
+    let shadow = crate::shadow::find(address, bytes)?;
+    if shadow.left(address) < bytes {
+        return None;
+    }
+    if mode == 1 && !shadow.writes_pending_at(address as usize, bytes as usize) {
+        return None;
+    }
+    let at = shadow.offset(address);
+    // SAFETY: a live buffer.
+    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    if !at.is_multiple_of(512) || at + bytes > width {
+        CARD_FOOTPRINTS[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    shadow.refresh(list, address, bytes);
+    CARD_FOOTPRINTS[0].fetch_add(1, Ordering::Relaxed);
+    CARD_FOOTPRINTS[1].fetch_add(bytes, Ordering::Relaxed);
+    Some((shadow.buffer.clone(), at))
 }
 
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
