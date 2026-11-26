@@ -1349,6 +1349,70 @@ fn packed_half(
 
 /// The pixel inputs packing two 16-bit rows per dword, as (first row,
 /// second row) ([`packed_layout`]).
+/// Whether a pixel program runs its depth and stencil tests before the
+/// shader on the console (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12:
+/// HLSL `[earlydepthstencil]`), so the host is told too (ShaderFlags
+/// ForceEarlyDepthStencil). Without it the host tests after the shader, and
+/// a program that writes unordered views writes them for pixels the depth
+/// test then rejects: the title's glass prepass wrote its depth and motion
+/// for every pixel of a window pane, the character standing in front of it
+/// too, and a later pass copied those over the character's. Not for a
+/// program that exports depth, stencil or coverage (bits 0-2 and 8, or such
+/// an output), which cannot test before it runs. Ported by hand from myokex
+/// (myokex/victory-amd c3723f3; also in Op-lite/victory-scarlett 411a745),
+/// GPL-3.0.
+pub(super) fn early_depth(io: &StageIo, outputs: &[SigElement]) -> bool {
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    const EXPORTS: u32 = 0b111 | 1 << 8;
+    let StageIo::Ps { db_shader_control, .. } = io else {
+        return false;
+    };
+    // SV_Depth, SV_DepthLessEqual, SV_DepthGreaterEqual, SV_Coverage,
+    // SV_StencilRef.
+    db_shader_control & DEPTH_BEFORE_SHADER != 0
+        && db_shader_control & EXPORTS == 0
+        && !outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+}
+
+/// `VICTORY_EARLY_DEPTH=1`: [`early_depth`] is declared where it holds (also
+/// fewer pixels shaded where the depth test rejects them first). Off by
+/// default here: every pixel program tests depth after it runs, as before.
+fn early_depth_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EARLY_DEPTH.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`early_depth_on`], for its thread only.
+    pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_D16_BITS=1`: d16 loads and gathers through views whose format
+/// the translator does not know keep an integer view's 16 bits
+/// ([`Lower::d16_bits`]); fxceless #927's halves places are not touched
+/// (they move their bits as integers already). Off by default here: such a
+/// load converts what it reads to a half, as before, and an integer view's
+/// values read as 0.
+fn d16_bits_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_D16_BITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D16_BITS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`d16_bits_on`], for its thread only.
+    pub(super) static TEST_D16_BITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn input_packs(io: &StageIo, inputs: &[SigElement]) -> Vec<(u8, Option<u8>)> {
     let StageIo::Ps {
         inputs: entries, ..
@@ -1452,6 +1516,9 @@ impl<'a> Lower<'a> {
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
+        if early_depth_on() && early_depth(&x.native.io, &x.outputs) {
+            s.flags |= flags::EARLY_DEPTH;
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -6666,6 +6733,38 @@ impl<'a> Lower<'a> {
         biased.then(|| self.host_word(RootType::Other(USER_VIEW_BIAS), rp.slot, 0))
     }
 
+    /// A d16 load's 16 bits from `x`, the 32-bit value a float-typed load
+    /// or gather returned in block `c`, where the view's format is not
+    /// known when the program is translated (images, descriptors picked at
+    /// run time or chosen by control flow, a table place that is no halves
+    /// place). Always the value converted to a half, as before, unless
+    /// `VICTORY_D16_BITS=1` ([`d16_bits_on`]): through a view of an integer
+    /// format the host hands the integer's bits on unconverted, so a 16-bit
+    /// unsigned (or non-negative signed) value is a tiny denormal there (bits
+    /// up to 0xFFFF) and a negative signed one is sign-extended (bits from
+    /// 0xFFFF8000); the console's d16 load gives the low 16 bits of both,
+    /// and converted as floats they gave 0 and a not-a-number. Every other
+    /// value is converted to a half either way.
+    /// shortcut: a 32-bit float view's own denormals up to 0xFFFF and its
+    /// not-a-numbers from 0xFFFF8000 are taken for integers too (the console
+    /// would give 0 and a not-a-number there).
+    /// Ported by hand from Op-lite/victory-scarlett 411a745 (`Lower::d16_bits`,
+    /// its D1 from victory-dev), GPL-3.0.
+    fn d16_bits(&mut self, c: usize, x: V) -> V {
+        let i32t = self.s.t.i32;
+        let half = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x]);
+        if !d16_bits_on() {
+            return half;
+        }
+        let bits = self.s.m.cast(c, Cast::Bitcast, x, i32t);
+        let (top, neg) = (self.s.m.i32(0xFFFF), self.s.m.i32(0xFFFF_7FFF));
+        let small = self.s.m.cmp(c, pred::IULE, bits, top);
+        let negative = self.s.m.cmp(c, pred::IUGT, bits, neg);
+        let integer = self.s.m.bin(c, Bin::Or, small, negative);
+        let low = self.s.m.bin(c, Bin::And, bits, top);
+        self.s.m.select(c, integer, low, half)
+    }
+
     /// The table descriptor `src` is, as (root parameter, dword in the
     /// table), when the code loads it from a fixed place in a table: the
     /// load's own place, not the start of the range its used-resource
@@ -10814,10 +10913,16 @@ impl<'a> Lower<'a> {
             };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
-                let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                // nearest even); integer formats would keep 16 bits. With
+                // `VICTORY_D16_BITS=1`, a load or gather through an integer
+                // view keeps them ([`Self::d16_bits`]); samples are floats.
+                if matches!(op, 66 | 73) {
+                    self.d16_bits(c, x)
+                } else {
+                    let i32t = self.s.t.i32;
+                    self.s
+                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                }
             } else {
                 self.as_int(x)
             });
@@ -11396,6 +11501,10 @@ impl<'a> Lower<'a> {
                     let h = if halves {
                         let low = self.s.m.i32(0xffff);
                         self.s.m.bin(c, Bin::And, f, low)
+                    } else if typed {
+                        // Not a halves place: with `VICTORY_D16_BITS=1`, an
+                        // integer view's 16 bits ([`Self::d16_bits`]).
+                        self.d16_bits(c, f)
                     } else {
                         self.s
                             .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
