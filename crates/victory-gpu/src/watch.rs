@@ -522,25 +522,63 @@ pub(crate) fn dirty4k_kept() -> bool {
 /// c32, the cell). With the switch it asks the journal which 4 KiB pages hold everything written since the copy took
 /// the page ([`written_pieces`]) and looks at those alone. The record is [`Journal::sub`], the one `VICTORY_DIRTY_4K`
 /// keeps for the refreshes, read by the same rule; the journal keeps it with either switch ([`pieces_kept`]).
+///
+/// `VICTORY_MERGE_PIECES=check` ([`merge_pieces_check`]) changes nothing the card reads: the journal keeps the record
+/// and this is true, but the look stays whole and only holds what it finds against the record.
 pub(crate) fn merge_pieces() -> bool {
+    merge_pieces_mode() != 0
+}
+
+/// `VICTORY_MERGE_PIECES=check`: the look reads every stale page whole, as without the switch, and holds each run of
+/// bytes it finds changed against the 4 KiB pages [`written_pieces`] names for the page. A run outside them that the
+/// kernel does not hold as written since its last asking ([`written_since`]) is a write the switch would have left
+/// behind: counted and said (`Shadow::merge_under_writes`). For a run of the title before `=1` is trusted.
+pub(crate) fn merge_pieces_check() -> bool {
+    merge_pieces_mode() == 2
+}
+
+/// `VICTORY_MERGE_PIECES`: 0 off, 1 on, 2 check.
+fn merge_pieces_mode() -> u8 {
     #[cfg(test)]
-    if let Some(on) = TEST_MERGE_PIECES.get() {
-        return on;
+    if let Some(mode) = TEST_MERGE_PIECES.get() {
+        return mode;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_MERGE_PIECES").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("the look for title bytes under flights' shader writes reads only the 4 KiB pages written (VICTORY_MERGE_PIECES=1)");
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_MERGE_PIECES").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!("the look for title bytes under flights' shader writes reads only the 4 KiB pages written (VICTORY_MERGE_PIECES=1)"),
+            2 => tracing::info!(
+                "the look for title bytes under flights' shader writes stays whole and checks that what changed lies in the 4 KiB pages \
+                 the journal names (VICTORY_MERGE_PIECES=check)"
+            ),
+            _ => {}
         }
-        on
+        mode
     })
 }
 
 #[cfg(test)]
 thread_local! {
-    /// A test's choice for [`merge_pieces`], for its thread only.
-    pub(crate) static TEST_MERGE_PIECES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for `VICTORY_MERGE_PIECES` (0 off, 1 on, 2 check), for its thread only.
+    pub(crate) static TEST_MERGE_PIECES: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the kernel's write watch holds the 4 KiB page at `at` as written since its bits were last asked for and
+/// reset (asked without resetting them). `None`: the memory is not write-watched. For [`merge_pieces_check`]: a
+/// byte that changed after the look's own asking is the next asking's to find, not one the record missed.
+pub(crate) fn written_since(at: usize) -> Option<bool> {
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    let (mut found, mut count, mut granularity) = ([0usize; 1], 1usize, 0u32);
+    // SAFETY: the answer buffer holds `count` entries; nothing is reset.
+    let failed = unsafe {
+        GetWriteWatch(0, (at / KERNEL_PAGE * KERNEL_PAGE) as *const _, KERNEL_PAGE, found.as_mut_ptr().cast(), &mut count, &mut granularity)
+    } != 0;
+    (!failed).then_some(count > 0)
 }
 
 /// Whether the journal keeps the 4 KiB pages its kernel askings find ([`Journal::sub`]): for the refreshes
@@ -2315,7 +2353,7 @@ mod tests {
     /// between the copy's taking and that asking.
     #[test]
     fn written_pieces_are_given_only_where_they_are_all_that_was_written() {
-        TEST_MERGE_PIECES.set(Some(true));
+        TEST_MERGE_PIECES.set(Some(1));
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
             VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
@@ -2354,8 +2392,21 @@ mod tests {
         assert_eq!(written_pieces(page, second), None);
         // The second 64 KiB page was never written.
         assert_eq!(written_pieces(page + 1, taken), None);
+        // `=check`: the journal answers as with `=1` (the look then stays whole and holds what it finds against it).
+        TEST_MERGE_PIECES.set(Some(2));
+        assert!(merge_pieces() && merge_pieces_check());
+        assert_eq!(written_pieces(page, own), Some(1 << 1));
+        // The kernel holds a 4 KiB page as written from its write until the next asking, and says so without a reset.
+        assert_eq!(written_since(p + 2 * KERNEL_PAGE), Some(false));
+        write(2);
+        assert_eq!(written_since(p + 2 * KERNEL_PAGE + 100), Some(true));
+        assert_eq!(written_since(p + 2 * KERNEL_PAGE + 100), Some(true), "asked without a reset");
+        assert_eq!(written_since(p + 6 * KERNEL_PAGE), Some(false));
+        let plain = vec![0u8; PAGE];
+        assert_eq!(written_since(plain.as_ptr() as usize), None, "memory that is not write-watched");
         // Without the switch: never.
-        TEST_MERGE_PIECES.set(Some(false));
+        TEST_MERGE_PIECES.set(Some(0));
+        assert!(!merge_pieces() && !merge_pieces_check());
         assert_eq!(written_pieces(page, own), None);
         TEST_MERGE_PIECES.set(None);
         // SAFETY: our allocation.

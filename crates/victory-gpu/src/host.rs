@@ -5092,7 +5092,16 @@ fn late_line(frames: f64) {
             gave_up[2],
             gave_up[3]
         );
-        if crate::watch::merge_pieces() {
+        if crate::watch::merge_pieces_check() {
+            let [pages, missed, later, unknown] = crate::shadow::merge_check_stats();
+            tracing::info!(
+                "of them per frame, pages the journal named 4 KiB pages for, looked at whole all the same \
+                 (VICTORY_MERGE_PIECES=check): {:.0}; 4 KiB pages outside the ones named with bytes changed, since the start: \
+                 {missed} the switch would have left behind (must be 0), {later} written after the look's asking (the next \
+                 asking's to find), {unknown} the kernel could not say of",
+                pages as f64 / frames
+            );
+        } else if crate::watch::merge_pieces() {
             let [pages, pieces] = crate::shadow::merge_pieces_stats().map(|n| n as f64 / frames);
             tracing::info!(
                 "of them per frame, pages done by their written 4 KiB pages alone (VICTORY_MERGE_PIECES=1): {pages:.0}, \

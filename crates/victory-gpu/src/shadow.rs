@@ -2009,6 +2009,61 @@ fn piece_runs(mask: u16) -> ([(usize, usize); 8], usize) {
     (runs, count)
 }
 
+/// With `VICTORY_MERGE_PIECES=check`: pages of [`Shadow::merge_under_writes`] the journal named 4 KiB pages for,
+/// looked at whole all the same (since the last frame-rate line); and since the start, the 4 KiB pages outside the
+/// ones named in which those looks found bytes changed: those the kernel does not hold as written since its last
+/// asking (the switch would have left their bytes behind), those it does (written after the look's asking: the next
+/// asking's to find), and those it cannot say of.
+static MERGE_CHECK: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`MERGE_CHECK`]: the pages since the last line, taken, and the three counts since the start.
+pub(crate) fn merge_check_stats() -> [u64; 4] {
+    [
+        MERGE_CHECK[0].swap(0, Ordering::Relaxed),
+        MERGE_CHECK[1].load(Ordering::Relaxed),
+        MERGE_CHECK[2].load(Ordering::Relaxed),
+        MERGE_CHECK[3].load(Ordering::Relaxed),
+    ]
+}
+
+/// `VICTORY_MERGE_PIECES=check`: `changed` (offset from `lo`, length) are the runs of bytes a whole look at the 64
+/// KiB page numbered `page` found changed, and `mask` the 4 KiB pages the journal named as holding everything
+/// written since the copy took the page at asking `taken`. Bytes changed in another 4 KiB page were written after
+/// the look's own asking if the kernel holds that page as written now ([`crate::watch::written_since`]): the next
+/// asking finds them. Otherwise the journal's rule missed a write, which with `=1` would stay out of the copy:
+/// counted, and the first few said.
+fn check_named(page: usize, lo: usize, changed: &[(usize, usize)], mask: u16, taken: u64) {
+    const KERNEL_PAGE: usize = 4096;
+    for &(r, m) in changed {
+        let (from, to) = (lo + r, lo + r + m);
+        for piece in (from - page * PAGE) / KERNEL_PAGE..=(to - 1 - page * PAGE) / KERNEL_PAGE {
+            if mask & (1 << piece) != 0 {
+                continue;
+            }
+            let at = page * PAGE + piece * KERNEL_PAGE;
+            let since = crate::watch::written_since(at);
+            if since == Some(true) {
+                MERGE_CHECK[2].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let n = MERGE_CHECK[if since.is_some() { 1 } else { 3 }].fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    "VICTORY_MERGE_PIECES=check: title bytes changed outside the 4 KiB pages the journal named: a run of {m} \
+                     bytes at {from:#x} reaches the 4 KiB page at {at:#x} of the page at {:#x}; named {mask:#06x}; the copy \
+                     took the page at asking {taken}; the kernel {} ({n} such so far)",
+                    page * PAGE,
+                    if since.is_some() {
+                        "does not hold it as written since its last asking: a write the switch would leave behind"
+                    } else {
+                        "cannot say (not write-watched)"
+                    }
+                );
+            }
+        }
+    }
+}
+
 /// `runs` (in order) with those a gap of `gap` bytes or fewer apart made
 /// one run, the gap's bytes included.
 fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
@@ -3549,14 +3604,20 @@ impl Shadow {
                 // (`crate::watch::written_pieces`; a stamp with the echo mark is not a taking that rule covers).
                 // The journal is asked with the copy's lock let go.
                 let pieces = if taken & ECHO_BIT == 0 { crate::watch::written_pieces(page, taken) } else { None };
+                // `VICTORY_MERGE_PIECES=check`: the page whole after all, and what the look finds changed held
+                // against the 4 KiB pages named (`check_named`).
+                let named = pieces.filter(|_| crate::watch::merge_pieces_check());
                 let (stretches, count) = match pieces {
-                    Some(mask) => {
+                    Some(mask) if named.is_none() => {
                         MERGE_PIECES[0].fetch_add(1, Ordering::Relaxed);
                         MERGE_PIECES[1].fetch_add(u64::from(mask.count_ones()), Ordering::Relaxed);
                         piece_runs(mask)
                     }
-                    None => ([(0, PAGE / KERNEL_PAGE); 8], 1),
+                    _ => ([(0, PAGE / KERNEL_PAGE); 8], 1),
                 };
+                if named.is_some() {
+                    MERGE_CHECK[0].fetch_add(1, Ordering::Relaxed);
+                }
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
                 // title memory is read until the title's bytes are in: with
@@ -3587,7 +3648,11 @@ impl Shadow {
                         // SAFETY: inside the mapping of the copy's CPU side,
                         // which only the submitting thread writes.
                         let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                        let runs = joined_over(changed_runs(title, held), merge_gap());
+                        let changed = changed_runs(title, held);
+                        if let Some(mask) = named {
+                            check_named(page, lo, &changed, mask, taken);
+                        }
+                        let runs = joined_over(changed, merge_gap());
                         if runs.len() > *runs_left {
                             MERGE_GAVE_UP[2].fetch_add(1, Ordering::Relaxed);
                             return true;
@@ -3608,7 +3673,11 @@ impl Shadow {
                         // bytes at the copy's offsets (`writing`), and these
                         // are in a declared range.
                         let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                        for (r, m) in changed_runs(title, held) {
+                        let changed = changed_runs(title, held);
+                        if let Some(mask) = named {
+                            check_named(page, lo, &changed, mask, taken);
+                        }
+                        for (r, m) in changed {
                             // SAFETY: inside the copy's mapping. The card may be
                             // writing the copy beside these bytes; they are
                             // written here and nothing around them.
@@ -4676,7 +4745,7 @@ fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Opt
 
 #[cfg(all(test, windows))]
 mod merge_pieces_tests {
-    use super::{MERGE_PIECES, MERGED, PAGE, find, piece_runs, register, take_snapshots, unregister};
+    use super::{MERGE_PIECES, MERGED, PAGE, find, merge_check_stats, piece_runs, register, take_snapshots, unregister};
     use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
@@ -4715,7 +4784,7 @@ mod merge_pieces_tests {
         if crate::host::host().is_none() {
             return; // no host GPU
         }
-        crate::watch::TEST_MERGE_PIECES.set(Some(true));
+        crate::watch::TEST_MERGE_PIECES.set(Some(1));
         let len = 3 * PAGE;
         // SAFETY: a fresh write-watched allocation, freed at the end.
         let p = unsafe {
@@ -4754,6 +4823,27 @@ mod merge_pieces_tests {
         // Taken: a second look finds nothing stale.
         assert!(!shadow.merge_under_writes(p, len, &mut runs_left));
         assert_eq!(stats()[2], now[2], "no page looked at again");
+        // `=check`: the look stays whole and holds what it finds against the 4 KiB pages named. The title writes 4
+        // KiB page 6 of the first page, which the look's asking names; and the copy's reference is made to differ
+        // from title memory in 4 KiB page 11, which nothing wrote: bytes changed outside the pages named that the
+        // kernel does not hold as written, so what `=1` would have left behind.
+        crate::watch::TEST_MERGE_PIECES.set(Some(2));
+        title[6 * 4096 + 9] ^= 0x33;
+        {
+            let mut before = shadow.before.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the snapshot's allocation holds the copy's `len` bytes (`writing`; its length as a vector
+            // is not what says so).
+            unsafe { *before.as_mut().expect("the snapshot").as_mut_ptr().add(11 * 4096 + 1) ^= 0x44 };
+        }
+        let (checked, reads) = (merge_check_stats(), MERGED[0].load(Relaxed));
+        assert!(!shadow.merge_under_writes(p, len, &mut runs_left));
+        let after = merge_check_stats();
+        assert_eq!(after[0], 1, "one page the journal named 4 KiB pages for");
+        assert_eq!(MERGED[0].load(Relaxed) - reads, 1, "looked at whole");
+        assert_eq!(after[1] - checked[1], 1, "the 4 KiB page nothing wrote: left behind by the switch");
+        assert_eq!((after[2] - checked[2], after[3] - checked[3]), (0, 0), "none written later, none unknown");
+        assert_eq!(MERGE_PIECES[0].load(Relaxed), now[0], "no page done by its 4 KiB pages");
+        assert!(copy == &title[..], "the copy holds the title's bytes");
         crate::watch::TEST_MERGE_PIECES.set(None);
         drop(shadow);
         unregister(p, p as u64);
