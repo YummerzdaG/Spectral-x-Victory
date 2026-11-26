@@ -233,8 +233,13 @@ pub(crate) fn land(back: &Back) {
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            static FAILED: AtomicU64 = AtomicU64::new(0);
+            let failed = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if first_of(&back.layout.desc, false) {
+                tracing::warn!(?e, mip, slice, desc = ?back.layout.desc, at = format_args!("{at:#x}"), size, failed, "a texture copied back could not be tiled");
+            } else if failed.is_power_of_two() {
+                tracing::info!(failed, "texture readbacks that could not be tiled (left out of title memory)");
+            }
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
             return;
@@ -243,10 +248,25 @@ pub(crate) fn land(back: &Back) {
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    if first_of(&back.layout.desc, true) {
+        tracing::info!(desc = ?back.layout.desc, at = format_args!("{at:#x}"), size, "the first texture readback of this kind landed");
+    }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
     }
+}
+
+/// Whether this is the first readback of a texture of this description that
+/// landed (`ok`) or could not be tiled (diagnostics: which water kind it is).
+fn first_of(desc: &victory_formats::texture::Desc, ok: bool) -> bool {
+    static SEEN: Mutex<Vec<(victory_formats::texture::Desc, bool)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&(*desc, ok)) {
+        return false;
+    }
+    seen.push((*desc, ok));
+    true
 }
 
 
