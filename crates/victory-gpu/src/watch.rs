@@ -175,6 +175,29 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
+/// `VICTORY_ASK_WIDE_MB=<n>` (unset or 0: [`AHEAD_GAP`] and [`AHEAD_MAX`], as
+/// before): a submission's ranges are asked about together when they lie
+/// within `n` MiB of one another, and one asking covers up to `n` MiB (at
+/// least 1,024, at most 16,384). Each asking resets pages and with that has
+/// every core drop its address cache: a reservation asked about whole is
+/// one such call a submission. Ported by hand from Neptune VE 2026-11-25l
+/// (watch.rs `ahead_limits`), credit to it.
+fn ahead_limits() -> (usize, usize) {
+    static WIDE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let mb = *WIDE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_ASK_WIDE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(16384);
+        if mb > 0 {
+            tracing::info!(mb, "a submission's ranges within this many MiB are asked about together (VICTORY_ASK_WIDE_MB)");
+        }
+        mb
+    });
+    if mb == 0 {
+        (AHEAD_GAP, AHEAD_MAX)
+    } else {
+        ((mb << 20) / PAGE, (mb.max(1024) << 20) / PAGE)
+    }
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -212,14 +235,15 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     j.asked += 1;
     j.ahead_asked = j.asked;
     j.ahead.clear();
+    let (gap, most) = ahead_limits();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && pieces[k].0 <= last + gap
+            && last.max(pieces[k].1) - first <= most
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -300,6 +324,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
+    if quiet_frames() > 0 {
+        ask_once_quiet(ranges);
+        return;
+    }
     ask_ahead(ranges);
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let j = &mut *j;
@@ -333,6 +361,206 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         }
     }
     j.kept = !j.ahead.is_empty();
+}
+
+/// `VICTORY_ASK_QUIET=<frames>` (0 or unset: off): memory in which nothing
+/// was found written for that many frames is asked about once a frame, not
+/// once a submission. Ported by hand from Neptune VE 2026-11-25l (watch.rs
+/// `ask_once_quiet`, `ask_blocks`; its play.ps1 sets 8), credit to it, onto
+/// our journal: guarded views (and heaps, `VICTORY_HEAP_GUARD`) are left out
+/// as [`ask_once`] leaves them.
+///
+/// The kernel walks every page of a range it is asked about, and each of a
+/// frame's submissions asked about the ranges its lists refresh, mostly the
+/// same ones (11-26, nf1's set + ASYNC_PRESENT: some 2,200 askings a frame,
+/// 16 ms, over 6.6 GB, 98% unchanged, 8.7 submissions). Title memory is taken
+/// in blocks of 1 MiB, and a block is asked about whole. One in which a
+/// written page was found within the last `frames` frames is asked about at
+/// every submission that refreshes part of it, as before; any other at the
+/// first such submission of a frame, and the journal answers for it until
+/// the next frame. Blocks up to [`quiet_gap`] MiB apart are one asking.
+///
+/// What changes: a write into a quiet block that arrives after the frame's
+/// first asking is seen by the next frame, so a list later in the same
+/// frame draws from the bytes of before, once; from then on the block is
+/// asked about at every submission.
+fn quiet_frames() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        let frames = std::env::var("VICTORY_ASK_QUIET").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if frames > 0 {
+            tracing::info!(frames, "memory found unwritten that many frames is asked about once a frame (VICTORY_ASK_QUIET)");
+        }
+        frames
+    })
+}
+
+/// Blocks that may lie between two blocks of one asking
+/// (`VICTORY_ASK_QUIET_GAP_MB`, 32: Neptune's measure, a clean page walked
+/// is 4 nanoseconds, a call that resets pages some 50 microseconds).
+fn quiet_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| std::env::var("VICTORY_ASK_QUIET_GAP_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32))
+}
+
+/// Journal pages to a block of [`quiet_frames`].
+const QUIET_BLOCK: usize = (1 << 20) / PAGE;
+
+/// Of a block: the frame it was last asked about whole (`u64::MAX`: never),
+/// the last frame a written page was found in it (`u64::MAX`: never), and
+/// whether asking about it whole fails (it is not all inside one
+/// write-watched reservation).
+#[derive(Clone, Copy)]
+struct Quiet {
+    asked: u64,
+    written: u64,
+    partial: bool,
+}
+
+const NEVER: Quiet = Quiet {
+    asked: u64::MAX,
+    written: u64::MAX,
+    partial: false,
+};
+
+struct Blocks {
+    blocks: std::collections::HashMap<usize, Quiet>,
+    /// Since the last line in the log: frames, blocks asked about because
+    /// they were written lately, blocks asked about as the first of a
+    /// frame, ranges answered by the journal alone, ranges asked about on
+    /// their own.
+    told: [u64; 5],
+    frame: u64,
+}
+
+static BLOCKS: Mutex<Option<Blocks>> = Mutex::new(None);
+
+/// [`ask_once`] with [`quiet_frames`].
+fn ask_once_quiet(ranges: &[(usize, usize)]) {
+    let frame = crate::frame::current();
+    let keep = quiet_frames();
+    // Guarded memory is answered by the guards, as in `ask_once`.
+    let ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(start, end)| {
+            let keep = start < end && !known_view(start);
+            #[cfg(feature = "diagnostics")]
+            if start < end && !keep {
+                AHEAD_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            keep
+        })
+        .collect();
+    let mut held = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let state = held.get_or_insert_with(|| Blocks {
+        blocks: Default::default(),
+        told: [0; 5],
+        frame,
+    });
+    let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let j = &mut *j;
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    j.ahead.clear();
+    if state.frame != frame {
+        state.told[0] += frame.wrapping_sub(state.frame).min(1 << 20);
+        state.frame = frame;
+        if state.told[0] >= 512 {
+            let n = state.told[0] as f64;
+            tracing::info!(
+                "title memory asked about per frame (VICTORY_ASK_QUIET={keep}): {:.0} blocks of 1 MiB written lately, {:.0} \
+                 quiet ones as the first of a frame, {:.0} ranges answered from the journal, {:.0} ranges on their own; {} \
+                 blocks known",
+                state.told[1] as f64 / n,
+                state.told[2] as f64 / n,
+                state.told[3] as f64 / n,
+                state.told[4] as f64 / n,
+                state.blocks.len()
+            );
+            state.told = [0; 5];
+        }
+    }
+    // The blocks to ask about now.
+    let mut wanted: Vec<usize> = Vec::new();
+    for &(start, end) in &ranges {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        for block in first / QUIET_BLOCK..=(last - 1) / QUIET_BLOCK {
+            let q = *state.blocks.entry(block).or_insert(NEVER);
+            if q.partial {
+                continue;
+            }
+            let lately = q.written != u64::MAX && frame.wrapping_sub(q.written) <= keep;
+            if q.asked != frame || lately {
+                wanted.push(block);
+            }
+        }
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut i = 0;
+    while i < wanted.len() {
+        let mut k = i + 1;
+        // Blocks close together are one asking: the kernel walks the pages
+        // between them in less time than another call takes (and they count
+        // as asked about).
+        while k < wanted.len() && wanted[k] <= wanted[k - 1] + 1 + quiet_gap() && wanted[k] - wanted[i] < 4096 {
+            k += 1;
+        }
+        let run = &wanted[i..k];
+        let whole = ask_blocks(j, state, run[0], run[run.len() - 1] + 1, frame, keep);
+        if !whole && run.len() > 1 {
+            // One of them is not all write-watched memory: each on its own.
+            for &block in run {
+                if !ask_blocks(j, state, block, block + 1, frame, keep)
+                    && let Some(q) = state.blocks.get_mut(&block)
+                {
+                    q.partial = true;
+                }
+            }
+        } else if !whole && let Some(q) = state.blocks.get_mut(&run[0]) {
+            q.partial = true;
+        }
+        i = k;
+    }
+    // What the journal now answers for: a range whose blocks were all asked
+    // about this frame. Any other is asked about on its own, as without the
+    // switch.
+    for &(start, end) in &ranges {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let covered = (first / QUIET_BLOCK..=(last - 1) / QUIET_BLOCK)
+            .all(|block| state.blocks.get(&block).is_some_and(|q| !q.partial && q.asked == frame));
+        if covered {
+            state.told[3] += 1;
+            j.ahead.push((first, last));
+        } else if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
+            state.told[4] += 1;
+            j.ahead.push((first, last));
+            heap_mark(first, last);
+        }
+    }
+    j.kept = !j.ahead.is_empty();
+}
+
+/// Asks about blocks `[first, last)` whole and notes the answer in them;
+/// false if the kernel does not answer for all of it.
+fn ask_blocks(j: &mut Journal, state: &mut Blocks, first: usize, last: usize, frame: u64, keep: u64) -> bool {
+    let Some(count) = ask_kernel_found(j, first * QUIET_BLOCK, last * QUIET_BLOCK) else {
+        return false;
+    };
+    for block in first..last {
+        let q = state.blocks.entry(block).or_insert(NEVER);
+        let lately = q.written != u64::MAX && frame.wrapping_sub(q.written) <= keep;
+        state.told[if q.asked == frame || lately { 1 } else { 2 }] += 1;
+        q.asked = frame;
+    }
+    for k in 0..count {
+        let block = j.found[k] / PAGE / QUIET_BLOCK;
+        if let Some(q) = state.blocks.get_mut(&block) {
+            q.written = frame;
+        }
+    }
+    true
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -476,6 +704,12 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+    ask_kernel_found(j, first, last).is_some()
+}
+
+/// [`ask_kernel`], with how many written kernel pages it found (their
+/// addresses are the first entries of `j.found`).
+fn ask_kernel_found(j: &mut Journal, first: usize, last: usize) -> Option<usize> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -496,7 +730,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     } != 0;
     j.resets += 1;
     if failed {
-        return false;
+        return None;
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -509,7 +743,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     for (page, parts) in by_page(&j.found[..count]) {
         j.note(page, parts, now);
     }
-    true
+    Some(count)
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if
