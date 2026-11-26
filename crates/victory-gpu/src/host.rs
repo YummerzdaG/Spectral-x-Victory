@@ -7964,7 +7964,12 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
-        Self::update(&shadow, from, to);
+        // (`VICTORY_LIGHT_REFRESH`) Known to copy nothing: nothing asked.
+        if crate::watch::light() && shadow.nothing_new(from, to - from) {
+            crate::watch::LIGHT[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            Self::update(&shadow, from, to);
+        }
         Self::brought(&mut self.current, &shadow, from, to);
     }
 
@@ -8041,6 +8046,25 @@ impl Batch {
 
     fn flush(&mut self) {
         self.index.clear();
+        // (`VICTORY_LIGHT_REFRESH`, after cool_fox 2aa8134b59) Most of a flush's copies are as
+        // they were: they are told so here, from the bits and what the submission's asking
+        // found, before anything is asked and any thread woken. (Up to 256: past that the
+        // look itself is left to the refreshes.)
+        const FEW: usize = 256;
+        if crate::watch::light() && !self.refreshes.is_empty() && self.refreshes.len() <= FEW {
+            let started = std::time::Instant::now();
+            let all = self.refreshes.len();
+            let current = &mut self.current;
+            self.refreshes.retain(|(shadow, from, to)| {
+                let same = shadow.nothing_new(*from, *to - *from);
+                if same {
+                    Self::brought(current, shadow, *from, *to);
+                }
+                !same
+            });
+            crate::watch::LIGHT[1].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+            preparing(0, started.elapsed().as_micros() as u64);
+        }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
@@ -8595,6 +8619,15 @@ impl Meter {
         crate::queue2::line(frames);
         crate::list::thin::line(frames);
         recording_line(frames);
+        if crate::watch::light() && frames > 0.0 {
+            let l = crate::watch::LIGHT.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!(
+                "light refreshes per frame (VICTORY_LIGHT_REFRESH): {:.0} view askings answered by their bits, {:.0} refreshes \
+                 known to copy nothing",
+                l[0],
+                l[1]
+            );
+        }
         crate::plaincopy::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::backreads::line(frames);
