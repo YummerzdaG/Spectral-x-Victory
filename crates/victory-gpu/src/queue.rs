@@ -62,6 +62,17 @@ enum Held {
     /// what the queue holds before it: the host texture shown, the state
     /// the title's lists leave it in, and the frame's number.
     Present(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u64),
+    /// With `VICTORY_THIN=1` (`crate::list::thin`): a submission whose lists are being
+    /// translated; its parts take its place when they are. After Neptune VE /
+    /// avatarmanz/VIctory-7900XTX 3a99ee61.
+    Lists(std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>),
+}
+
+/// Lists in a line may have been translated (`crate::list::thin`): the thread that runs the
+/// lines looks again.
+#[cfg(windows)]
+pub(crate) fn line_moved() {
+    wake();
 }
 
 /// Presents that are in a queue's line and have not run ([`Held::Present`]).
@@ -255,6 +266,22 @@ fn submit_cut(this: This, lists: &[This]) {
     let Some(host) = crate::host::host() else {
         return;
     };
+    // (`VICTORY_THIN=1`) The lists' recordings go into the line as they are; the thread of
+    // ours that runs it takes their parts when they are translated.
+    if crate::list::thin::on() {
+        let recordings = crate::list::thin::submitted(lists);
+        if recordings.is_empty() {
+            return;
+        }
+        lock(&queue(this).held).push(Held::Lists(recordings));
+        let mut waiting = lock(&WAITING);
+        if !waiting.contains(&(this as usize)) {
+            waiting.push(this as usize);
+        }
+        drop(waiting);
+        release_held(false);
+        return;
+    }
     let first = if !behind() && lock(&queue(this).held).is_empty() {
         lists
             .iter()
@@ -788,10 +815,36 @@ fn release_held_now(all: bool) {
                     // The frame is shown behind the parts taken: they are
                     // sent first.
                     Some(Held::Present(..)) if !joined.is_empty() => break,
+                    Some(Held::Lists(recordings)) if !recordings.iter().all(|r| r.done()) => {
+                        if !all {
+                            // Its turn comes when they are translated ([`line_moved`]).
+                            break;
+                        }
+                        // Forced (a present): the lists are waited for, without the line's
+                        // lock (the title's calls for this queue go behind them).
+                        let recordings = recordings.clone();
+                        drop(held);
+                        recordings.iter().for_each(|r| r.wait());
+                        held = lock(line);
+                        continue;
+                    }
                     Some(_) => {}
                 }
                 match held.remove(base) {
                     Held::Wait(..) | Held::Running => {}
+                    Held::Lists(recordings) => {
+                        // Translated: the parts of the lists of ours they went to, in its
+                        // place in the line, as `submit_cut` gives a submission's.
+                        let backs: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+                        let mut pieces: Vec<Held> = Vec::new();
+                        for (waits, taken, order) in crate::list::detach_parts(&backs) {
+                            pieces.extend(waits.into_iter().map(Held::Value));
+                            pieces.push(Held::Run(taken, order));
+                        }
+                        held.splice(base..base, pieces);
+                        moved = true;
+                        continue;
+                    }
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.

@@ -859,13 +859,12 @@ fn resting(block: usize, rest: u64) -> bool {
     at != 0 && now_us().wrapping_sub(at) <= rest
 }
 
-/// Blocks found written and left open as they rest, since the start.
+/// Blocks found written and left open as they rest, since the last line in the log.
 static RESTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// [`RESTED`] (for tests and the log).
-#[allow(dead_code)]
-pub(crate) fn rested() -> u64 {
-    RESTED.load(std::sync::atomic::Ordering::Relaxed)
+/// [`RESTED`], taken; `None` without [`guard_rest`].
+pub(crate) fn rested() -> Option<u64> {
+    (guard_rest() > 0).then(|| RESTED.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in
@@ -1448,6 +1447,23 @@ fn writable(at: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// `VICTORY_GUARD_REST`: a block a write fault opened rests for the time given, and not
+    /// after; one the runtime remaps does not rest.
+    #[test]
+    fn a_block_rests_only_for_its_time() {
+        use super::*;
+        let block = (1usize << 40) / BLOCK + 7;
+        assert!(!resting(block, 1_000_000));
+        rest_note(block);
+        assert!(resting(block, 1_000_000));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(!resting(block, 1_000));
+        if let Some(part) = rest_part(block, false) {
+            part.0[block % REST_PART].store(0, std::sync::atomic::Ordering::Release);
+        }
+        assert!(!resting(block, 1_000_000));
+    }
+
     use super::*;
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,

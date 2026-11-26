@@ -2365,7 +2365,33 @@ pub(crate) fn declare_once() -> bool {
     })
 }
 
-/// Of [`declare_once`], since the start: ranges shaders write declared again and left out,
+/// The frame-rate line of the recording-thread switches (`VICTORY_DECLARE_ONCE`,
+/// `VICTORY_LIST_VIEWS`, `VICTORY_GUARD_REST`), when any is on: what each left out per frame.
+fn recording_line(frames: f64) {
+    if frames <= 0.0 {
+        return;
+    }
+    let once = declare_once();
+    let views = crate::descriptor::host::list_views();
+    let rested = crate::watch::rested();
+    if !once && !views && rested.is_none() {
+        return;
+    }
+    let said = SAID_ONCE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    let listed = crate::descriptor::host::LISTED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    tracing::info!(
+        "recording per frame: declared once (VICTORY_DECLARE_ONCE {once}): {:.0} shader-written ranges, {:.0} scratch fills,          {:.0} target settings, {:.0} pipeline keeps left out; views made once a list (VICTORY_LIST_VIEWS {views}): {:.0}          slots copied, {:.0} views made; blocks left open as they rest (VICTORY_GUARD_REST): {:.0}",
+        said[0],
+        said[1],
+        said[2],
+        said[3],
+        listed[0],
+        listed[1],
+        rested.unwrap_or(0) as f64 / frames
+    );
+}
+
+/// Of [`declare_once`], since the last frame-rate line: ranges shaders write declared again and left out,
 /// scratch fills left out, settings of render targets the host list had, pipelines bound
 /// again and not kept again.
 pub(crate) static SAID_ONCE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -8567,6 +8593,8 @@ impl Meter {
         late_line(frames);
         let busy = card_clock_line(frames, ms);
         crate::queue2::line(frames);
+        crate::list::thin::line(frames);
+        recording_line(frames);
         crate::plaincopy::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::backreads::line(frames);

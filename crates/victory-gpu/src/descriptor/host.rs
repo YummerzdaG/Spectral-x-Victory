@@ -4504,7 +4504,7 @@ thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Since the start: slots of tables made by copying a descriptor the list had made, and
+/// Since the last frame-rate line: slots of tables made by copying a descriptor the list had made, and
 /// views made for a list the first time (`VICTORY_LIST_VIEWS=1`).
 pub(crate) static LISTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
