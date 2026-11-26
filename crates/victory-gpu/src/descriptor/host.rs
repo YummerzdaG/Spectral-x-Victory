@@ -63,6 +63,14 @@ pub(crate) struct HostHeap {
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
     /// buffers from the whole heap.
     buffers: Mutex<std::collections::BTreeSet<u32>>,
+    /// The heap's buffer sweep (`crate::draw`'s pass over buffers shaders
+    /// pick by index): passes so far and, by slot, the copy and range each
+    /// view showed at the last one. On the heap, not in a map keyed by the
+    /// heap's address, which a heap made later can take over (after
+    /// codec-d/cool_fox 18bdf7932b).
+    pub(crate) buffer_sweep: Mutex<(u64, std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>)>,
+    /// The frame of the heap's last sweep (`VICTORY_HEAP_SCOPE=1`).
+    pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
@@ -1032,6 +1040,8 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Mutex::default(),
+            buffer_sweep: Mutex::default(),
+            buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             changed: Mutex::default(),
             textures: Mutex::default(),
             tabled: (0..if sampler { 0 } else { count })
