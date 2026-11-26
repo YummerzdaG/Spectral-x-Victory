@@ -1455,6 +1455,24 @@ struct Workers {
     more: std::sync::Condvar,
 }
 
+/// How many threads are kept for [`wide`]: a quarter of the logical
+/// processors the process may use, 2 to 6 (2 on an 8-thread i3, 6 on a
+/// 32-thread 9950X3D). `VICTORY_WIDE_THREADS=<n>` (1 to 32) sets it, as
+/// the Neptune build's switch of that name (its play.ps1 sets 12; an i3
+/// player credits it with 12 fps in a busy mission).
+fn wide_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+    let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok());
+    let n = asked.map_or_else(|| if cores == 0 { 4 } else { cores / 4 }.clamp(2, 6), |n| n.clamp(1, 32));
+    tracing::info!(
+        threads = n,
+        logical_processors = cores,
+        "threads kept for the copies and compares of title memory ({})",
+        if asked.is_some() { "VICTORY_WIDE_THREADS" } else { "a quarter of the logical processors, 2 to 6" }
+    );
+    n
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1463,7 +1481,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = wide_threads();
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 let workers = WORKERS.get().expect("made above");
