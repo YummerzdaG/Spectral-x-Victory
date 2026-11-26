@@ -94,6 +94,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     [branch]
     if ((has_count & 4u) != 0) {
         src_at = count_buf.Load(count_offset + id.x * 4u);
+        // A slot no draw has taken: the table of a run is filled while
+        // the list is recorded, after this pass was (`gather_runs`).
+        if (src_at == 0xffffffffu) {
+            active = false;
+        }
     }
     uint dst_at = id.x * stride;
     uint cost = 0;
@@ -567,6 +572,8 @@ pub(crate) struct GatherSet {
     pub(crate) scratch: ID3D12Resource,
     table_gpu: u64,
     table: usize,
+    /// The slots its table and scratch buffer hold.
+    most: u32,
     /// A record's offset in the buffer, and its slot.
     slots: std::collections::HashMap<u32, u32>,
 }
@@ -577,7 +584,21 @@ unsafe impl Send for GatherSet {}
 
 impl GatherSet {
     pub(crate) fn new(src: ID3D12Resource, src_id: u64, (kind, stride): (u32, u32), scratch: ID3D12Resource, (table_gpu, table): (u64, *mut u8)) -> Self {
-        Self { src, src_id, kind, stride, scratch, table_gpu, table: table as usize, slots: Default::default() }
+        Self { src, src_id, kind, stride, scratch, table_gpu, table: table as usize, most: GATHER_MOST, slots: Default::default() }
+    }
+
+    /// A set of one run inside a list ([`gather_runs`]): `RUN_MOST` slots,
+    /// its table all "no record" until draws take slots.
+    pub(crate) fn new_run(src: ID3D12Resource, src_id: u64, (kind, stride): (u32, u32), scratch: ID3D12Resource, (table_gpu, table): (u64, *mut u8)) -> Self {
+        // SAFETY: the table holds `RUN_MOST` words of the list's upload memory.
+        unsafe { std::ptr::write_bytes(table, 0xff, RUN_MOST as usize * 4) };
+        Self { src, src_id, kind, stride, scratch, table_gpu, table: table as usize, most: RUN_MOST, slots: Default::default() }
+    }
+
+    /// Whether the set is of `src` (its number `src_id`), `kind` and `stride`.
+    pub(crate) fn is_of(&self, src: &ID3D12Resource, src_id: u64, (kind, stride): (u32, u32)) -> bool {
+        use windows::core::Interface;
+        self.src_id == src_id && self.kind == kind && self.stride == stride && self.src.as_raw() == src.as_raw()
     }
 
     /// The records gathered so far.
@@ -592,10 +613,10 @@ impl GatherSet {
             return Some(slot);
         }
         let slot = self.slots.len() as u32;
-        if slot >= GATHER_MOST {
+        if slot >= self.most {
             return None;
         }
-        // SAFETY: the table holds `GATHER_MOST` words.
+        // SAFETY: the table holds `most` words.
         unsafe { (self.table as *mut u32).add(slot as usize).write_volatile(offset) };
         self.slots.insert(offset, slot);
         Some(slot)
@@ -635,7 +656,11 @@ pub(crate) fn gatherable(src_gpu: u64, offset: u64, (kind, stride): (u32, u32)) 
 /// about 1,450 draws a frame each had a compute pass of ours in front of
 /// them: the card left drawing for compute and came back, about nine
 /// microseconds each (run 243, and the windows' own measurement).
-pub(crate) fn gather(list: &HostList, (src, src_id): (&ID3D12Resource, u64), offset: u64, spec: (u32, u32)) -> Option<(ID3D12Resource, u64)> {
+///
+/// The third value: a pass was recorded in the list for it just now (the
+/// first record of a run, [`gather_runs`]), which replaced the list's
+/// compute root signature and pipeline.
+pub(crate) fn gather(list: &HostList, (src, src_id): (&ID3D12Resource, u64), offset: u64, spec: (u32, u32)) -> Option<(ID3D12Resource, u64, bool)> {
     clamp()?;
     // SAFETY: a live D3D12 buffer resource.
     let Some(offset) = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec) else {
@@ -643,6 +668,117 @@ pub(crate) fn gather(list: &HostList, (src, src_id): (&ID3D12Resource, u64), off
         return None;
     };
     list.gather_slot(src, src_id, offset, spec)
+}
+
+/// `VICTORY_GATHER_BY_COPY`: 0 off, 1 on, 2 in turn.
+fn gather_by_copy_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_GATHER_BY_COPY").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether the copies a list's shaders were declared to write are noted
+/// (`HostList::gather_wrote`): with the switch on, and in both phases of
+/// `alt`, so that the phase that uses the notes finds them whole.
+pub(crate) fn gather_by_copy_kept() -> bool {
+    gather_by_copy_mode() != 0
+}
+
+/// Whether a list stops gathering copy by copy, not whole
+/// (`VICTORY_GATHER_BY_COPY=1`, with `VICTORY_INDIRECT_GATHER=1`; off by
+/// default; `alt`: twenty seconds with, twenty without, in turn, each
+/// change said in the log).
+///
+/// A list's prelude reads the records it gathered before the list runs.
+/// So a record must not be gathered once something recorded in the list
+/// may write it. As before: the first dispatch, and the first draw whose
+/// shaders can store to buffers, ended the list's gathering for every
+/// argument buffer, whatever those shaders write. In the world that left
+/// 1,950 to 2,300 single records a frame with a pass of the layer's own
+/// each, between two waits for every earlier shader write (run 281: "the
+/// list had stopped gathering").
+///
+/// With the switch a record of an argument buffer's host copy is refused
+/// only once the list's shaders were declared to write THAT copy: every
+/// buffer a program is given to write is declared, view by view, root
+/// view by root view and window by window, where the program is prepared
+/// (`Shadow::gpu_writes`; the copy back into title memory depends on the
+/// same declarations), and a write to another host copy of the same bytes
+/// is not seen through this one on the card either way. A pipeline the
+/// layer does not know still ends the gathering whole.
+///
+/// NOT PROVEN EXACT (an independent review, 2026-11-26): three kinds of
+/// shader write are declared nowhere. (1) A buffer the shader picks from
+/// the view heap by an index it computes, and (2) title memory by address
+/// through a copy another list numbered: for programs that can do either
+/// the gathering still ends whole (`State::gather_ends`). (3) An entry of
+/// a descriptor array past the program's used-resource list, and a picked
+/// view that needs no stride: NOT covered. Before this switch is used for
+/// play, a run with it in turn and `VICTORY_INDIRECT_WINDOW_CHECK=1` must
+/// show that "differed" does not grow in the phases with it.
+pub(crate) fn gather_by_copy() -> bool {
+    match gather_by_copy_mode() {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "a list stops gathering indirect records copy by copy from now (VICTORY_GATHER_BY_COPY=alt): {}",
+                    if on { "ON" } else { "off, whole at the first dispatch or storing draw as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// The slots of a run's set ([`gather_runs`]): a pass of four groups.
+pub(crate) const RUN_MOST: u32 = 256;
+
+/// Whether records are also gathered by runs inside a list
+/// (`VICTORY_INDIRECT_GATHER_RUNS=1`; needs [`gather`]). Off by default here
+/// (fxceless PR #1171 by KyleS98 has it on; taken as a switch to arm first).
+///
+/// A list's prelude can only clamp the records its draws read before
+/// anything in the list may write arguments: after the list's first
+/// dispatch (or draw whose shaders store to buffers) every single record
+/// had a pass of ours in front of its draw again, about 1,090 a frame in
+/// the prologue cell. Each is a wait for every shader write, a compute
+/// dispatch and another wait between two mesh draws; run as the title
+/// wrote them, with no pass (timing only: `VICTORY_INDIRECT_TRUST=draws`),
+/// the title's lists took 42.8 ms of card time a frame instead of 56.
+///
+/// Here the first such record after a dispatch records one pass where it
+/// stands, which is behind that dispatch, for a table of `RUN_MOST` slots
+/// in the list's upload memory that says "no record" everywhere. It and
+/// the single records after it take slots as the list is recorded: the
+/// card reads the table when the pass runs, which is after the list was
+/// recorded. The run ends where the prelude's gathering ends, at the next
+/// dispatch or storing draw; a full table starts another pass.
+pub(crate) fn gather_runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_GATHER_RUNS").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: passes recorded for runs, and the records that
+/// took slots of them.
+pub(crate) static GATHER_RUNS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Records in `l`, where it stands, the pass that clamps a run's set
+/// `set` into its scratch buffer (in state `before`), charged to the
+/// list's budget word at `budget`; the scratch buffer is left readable as
+/// indirect arguments. False, with nothing recorded, if it cannot be.
+pub(crate) fn record_run(l: &ID3D12GraphicsCommandList, set: &GatherSet, before: D3D12_RESOURCE_STATES, budget: u64) -> bool {
+    let Some(c) = clamp() else {
+        return false;
+    };
+    record_gather_as(c, l, (&set.scratch, before), budget, &set.src, set.table_gpu, (set.kind, set.stride, RUN_MOST))
 }
 
 /// Since the last line: records that got no slot because they do not fit

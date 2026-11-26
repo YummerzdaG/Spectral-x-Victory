@@ -327,6 +327,12 @@ pub(crate) static WINDOW_WHY: [std::sync::atomic::AtomicU64; 14] = [const { std:
 pub(crate) fn window_line(frames: f64) {
     let n: Vec<f64> = WINDOW_WHY.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
     let g: Vec<f64> = crate::indirect::GATHER_NONE.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    let r: Vec<f64> = crate::indirect::GATHER_RUNS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    tracing::info!(
+        "indirect records gathered by runs inside their lists per frame (VICTORY_INDIRECT_GATHER_RUNS): {:.0} records in {:.0} passes",
+        r[1],
+        r[0]
+    );
     tracing::info!(
         "indirect commands per frame by their clamp: {:.0} read from a window (no pass of ours); a pass of ours for {:.0}: {:.0} dispatches, {:.0} of more than one record, {:.0} with a count \
          buffer, {:.0} whose shaders can store to buffers, {:.0} first on their list, {:.0} with no window on their argument buffer, {:.0} off the window's walk, {:.0} past the window's end; \
@@ -2393,11 +2399,44 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores))
     }
 
+    /// What is about to be recorded may write arguments (`stores`: a
+    /// dispatch, or shaders that can store to buffers): the list's
+    /// gathering ends, whole, or with `crate::indirect::gather_by_copy`
+    /// only for the copies the shaders are declared to write as they are
+    /// prepared (`HostList::gather_wrote`), and whole only for a pipeline
+    /// the layer does not know.
+    fn gather_ends(&self, list: &HostList, stores: bool) {
+        if !stores {
+            return;
+        }
+        // Whole, as before: without the switch, for a pipeline the layer
+        // does not know, and for shaders that can store through a view
+        // that is NOT declared where they are prepared: a buffer picked
+        // from the view heap by an index the shader computes
+        // (`State::heap_buffers`: what such a shader writes through a
+        // picked unordered access view is declared nowhere), and title
+        // memory by address (`crate::memory::ready` declares the numbered
+        // copies once per list; a copy another list numbers after that is
+        // reached through the directory and not declared in this list).
+        let whole = !crate::indirect::gather_by_copy()
+            || crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| {
+                p.stages.iter().any(|stage| {
+                    let t = stage.translated();
+                    t.stores
+                        && (t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES)
+                            || t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY))
+                })
+            });
+        if whole {
+            list.gather_close();
+        }
+    }
+
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
-        list.gather_close();
+        self.gather_ends(list, true);
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2724,9 +2763,7 @@ impl State {
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         self.window = None;
-        if self.may_store() {
-            list.gather_close();
-        }
+        self.gather_ends(list, self.may_store());
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -3122,9 +3159,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
-        if self.may_store() {
-            list.gather_close();
-        }
+        self.gather_ends(list, self.may_store());
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -3230,9 +3265,7 @@ impl State {
         first_instance: u32,
     ) {
         self.window = None;
-        if self.may_store() {
-            list.gather_close();
-        }
+        self.gather_ends(list, self.may_store());
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -3386,7 +3419,7 @@ impl State {
         if !windowed {
             // A dispatch, or shaders that store to buffers: arguments may
             // be written from here on.
-            list.gather_close();
+            self.gather_ends(list, true);
         }
         // Diagnostics: why this command gets a pass of ours, if it does.
         #[cfg(feature = "diagnostics")]
@@ -3453,10 +3486,16 @@ impl State {
                 }
                 (scratch, at)
             }
-            (None, Some((scratch, at))) => {
+            (None, Some((scratch, at, recorded))) => {
                 // The record's bytes are up to date when the list is
                 // submitted, as for a record clamped in the list.
                 args.refresh(list, arguments, len);
+                // A run's pass was recorded for it: the pass bound a
+                // compute pipeline and root signature of its own.
+                if recorded {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
                 // Diagnostics of windows, for gathered records too: the
                 // record clamped again here and compared.
                 if crate::indirect::window_check() && crate::indirect::check_hit(list, (&args.buffer, offset), (kind, stride), &scratch, at) {
@@ -3464,6 +3503,13 @@ impl State {
                     self.host_roots[1] = 0;
                 }
                 (scratch, at)
+            }
+            // For timing (`indirect_trust`): the record is run as the title
+            // wrote it, with no pass of ours in front of it.
+            (None, None) if max == 1 && counter.is_none() && indirect_trust(kind == DISPATCH) => {
+                self.window = None;
+                args.refresh(list, arguments, len);
+                (args.buffer.clone(), offset)
             }
             (None, None) => {
                 // A window opened at the remembered step that no draw read
@@ -3638,6 +3684,22 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(victory_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// `VICTORY_INDIRECT_TRUST=1` (`draws`, `dispatches`: those alone), for
+/// timing only: a single indirect record that would get a clamp pass of
+/// its own is executed from the title's argument buffer as it is. Unsafe: a record a dropped pass left as it
+/// was can ask for more than the host runs before it resets the driver.
+fn indirect_trust(dispatch: bool) -> bool {
+    /// Bit 0: draws and mesh dispatches; bit 1: compute dispatches.
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_TRUST").as_deref() {
+        Ok("1") => 3,
+        Ok("draws") => 1,
+        Ok("dispatches") => 2,
+        _ => 0,
+    });
+    on & (1 << u8::from(dispatch)) != 0
 }
 
 /// The host command signature for one argument of `kind` with records

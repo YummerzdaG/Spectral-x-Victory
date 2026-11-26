@@ -1091,12 +1091,22 @@ struct Gather {
     /// gathered from here on (the ones gathered before are read before
     /// the list runs, which is before that).
     closed: bool,
+    /// With `crate::indirect::gather_by_copy`: the host copies (their
+    /// numbers) the list's shaders were declared to write so far
+    /// (`Shadow::gpu_writes`): no record of those is gathered from then on.
+    written: std::collections::HashSet<u64>,
     /// One set per argument buffer, kind and stride.
     sets: Vec<crate::indirect::GatherSet>,
     /// The budget words the gathered records are charged to.
     budget: Option<ID3D12Resource>,
     /// Scratch buffers of earlier recordings, kept for the next sets.
     spare: Vec<ID3D12Resource>,
+    /// The sets of the run the list is in (`crate::indirect::gather_runs`):
+    /// their passes are recorded in the list, behind what closed it.
+    runs: Vec<crate::indirect::GatherSet>,
+    /// Scratch buffers of runs that ended, and whether a pass of this
+    /// recording left them readable as indirect arguments.
+    run_spare: Vec<(ID3D12Resource, bool)>,
 }
 
 /// The most argument buffers a list gathers from.
@@ -6599,6 +6609,18 @@ impl HostList {
         self.card_budget_out();
         // The scratch buffers its prelude fills and leaves readable as
         // arguments: common again behind the list, as every scratch buffer.
+        {
+            let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+            let Gather { runs, run_spare, .. } = &mut *gather;
+            run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
+            for (scratch, readable) in run_spare.iter_mut().filter(|s| s.1) {
+                // SAFETY: an open list and a live buffer.
+                unsafe {
+                    self.list.ResourceBarrier(&[transition(scratch, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                *readable = false;
+            }
+        }
         for set in self.gather.lock().unwrap_or_else(|e| e.into_inner()).sets.iter().filter(|s| s.records() > 0) {
             // SAFETY: an open list and a live buffer.
             unsafe {
@@ -6646,12 +6668,18 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-            let Gather { closed, sets, spare, .. } = &mut *gather;
+            let Gather { closed, written, sets, spare, runs, run_spare, .. } = &mut *gather;
             *closed = false;
+            written.clear();
             for set in sets.drain(..) {
                 if spare.len() < GATHER_SETS {
                     spare.push(set.into_scratch());
                 }
+            }
+            run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), false)));
+            run_spare.truncate(GATHER_SETS);
+            for spare in run_spare.iter_mut() {
+                spare.1 = false;
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -7112,19 +7140,92 @@ impl HostList {
     /// From here on the list gathers no records (`crate::indirect::gather`):
     /// what is about to be recorded may write arguments.
     pub(crate) fn gather_close(&self) {
-        self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        gather.closed = true;
+        // The run ends too: its records were read by the passes before here.
+        let Gather { runs, run_spare, .. } = &mut *gather;
+        run_spare.extend(runs.drain(..).map(|set| (set.into_scratch(), true)));
+    }
+
+    /// [`HostList::gather_slot`] in a list that no longer gathers for its
+    /// prelude: a slot of the run's set, whose pass is recorded here when
+    /// the set is new (`crate::indirect::gather_runs`).
+    fn gather_run_slot(&self, src: &ID3D12Resource, src_id: u64, offset: u32, (kind, stride): (u32, u32)) -> Option<(ID3D12Resource, u64, bool)> {
+        let none = |why: usize| {
+            crate::indirect::GATHER_NONE[why].fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        // (before the lock: it takes the list's other locks)
+        let Some(budget) = self.budget() else {
+            return none(4);
+        };
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        for set in gather.runs.iter_mut().filter(|s| s.is_of(src, src_id, (kind, stride))) {
+            if let Some(slot) = set.slot(offset) {
+                crate::indirect::GATHER_RUNS[1].fetch_add(1, Ordering::Relaxed);
+                return Some((set.scratch.clone(), u64::from(slot) * u64::from(stride), false));
+            }
+        }
+        // None of the run yet for this buffer, or it is full: a pass here.
+        let (scratch, readable) = match gather.run_spare.pop() {
+            Some(spare) => spare,
+            None => {
+                let Some(scratch) = host().and_then(|h| h.uav_buffer(u64::from(crate::indirect::RUN_MOST) * u64::from(crate::indirect::GATHER_STRIDE))) else {
+                    return none(4);
+                };
+                name(&scratch, || "indirect arguments, gathered by runs".to_owned());
+                (scratch, false)
+            }
+        };
+        let Some(table) = self.scratch(u64::from(crate::indirect::RUN_MOST) * 4) else {
+            gather.run_spare.push((scratch, readable));
+            return none(4);
+        };
+        let mut set = crate::indirect::GatherSet::new_run(src.clone(), src_id, (kind, stride), scratch, table);
+        let before = if readable { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT } else { D3D12_RESOURCE_STATE_COMMON };
+        if !crate::indirect::record_run(&self.list, &set, before, budget) {
+            gather.run_spare.push((set.into_scratch(), readable));
+            return none(0);
+        }
+        crate::indirect::GATHER_RUNS[0].fetch_add(1, Ordering::Relaxed);
+        crate::indirect::GATHER_RUNS[1].fetch_add(1, Ordering::Relaxed);
+        let slot = set.slot(offset)?;
+        let scratch = set.scratch.clone();
+        gather.runs.push(set);
+        Some((scratch, u64::from(slot) * u64::from(stride), true))
+    }
+
+    /// Shaders of the list were declared to write the host copy numbered
+    /// `copy` (`Shadow::gpu_writes`): with
+    /// `crate::indirect::gather_by_copy`, no record of that copy is
+    /// gathered from here on. (Without the switch nothing is noted: the
+    /// list stops gathering whole, as before.)
+    pub(crate) fn gather_wrote(&self, copy: u64) {
+        if crate::indirect::gather_by_copy_kept() {
+            self.gather.lock().unwrap_or_else(|e| e.into_inner()).written.insert(copy);
+        }
     }
 
     /// A slot for the record at `offset` of the host copy `src` in the
     /// scratch buffer the list's prelude fills (`crate::indirect::gather`,
     /// which checked the record): the buffer and the slot's place in it.
-    pub(crate) fn gather_slot(&self, src: &ID3D12Resource, src_id: u64, offset: u32, (kind, stride): (u32, u32)) -> Option<(ID3D12Resource, u64)> {
+    pub(crate) fn gather_slot(&self, src: &ID3D12Resource, src_id: u64, offset: u32, (kind, stride): (u32, u32)) -> Option<(ID3D12Resource, u64, bool)> {
         let none = |why: usize| {
             crate::indirect::GATHER_NONE[why].fetch_add(1, Ordering::Relaxed);
             None
         };
         let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        // A copy the list's shaders were declared to write (fx's
+        // `VICTORY_GATHER_BY_COPY`): no record of it is gathered, by runs
+        // either; a single pass in front of its draw clamps it.
+        if gather.written.contains(&src_id) {
+            return none(1);
+        }
         if gather.closed {
+            if crate::indirect::gather_runs() {
+                drop(gather);
+                return self.gather_run_slot(src, src_id, offset, (kind, stride));
+            }
             return none(1);
         }
         let found = gather
@@ -7173,7 +7274,7 @@ impl HostList {
         let Some(slot) = set.slot(offset) else {
             return none(3);
         };
-        Some((set.scratch.clone(), u64::from(slot) * u64::from(stride)))
+        Some((set.scratch.clone(), u64::from(slot) * u64::from(stride), false))
     }
 
     /// Notes what the command about to be recorded does, as a marker
