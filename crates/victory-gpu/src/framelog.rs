@@ -204,6 +204,79 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
     sets
 }
 
+/// The bytes of the largest cache (the last level's) each logical
+/// processor of group 0 shares, by its index (none known: all 0).
+fn l3_by_processor() -> [u32; 64] {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+    let mut by_processor = [0u32; 64];
+    let mut bytes = 0u32;
+    // SAFETY: a size query, then the call into a buffer of that size.
+    unsafe { GetLogicalProcessorInformationEx(RelationCache, std::ptr::null_mut(), &mut bytes) };
+    let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+    // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+    let ok = unsafe { GetLogicalProcessorInformationEx(RelationCache, buffer.as_mut_ptr().cast(), &mut bytes) };
+    let mut at = 0usize;
+    while ok != 0 && at + size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= bytes as usize {
+        // SAFETY: a record inside the buffer; each says its own size.
+        let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()) };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Relationship == RelationCache {
+            // SAFETY: a cache record (asked for), with at least its first
+            // group mask.
+            let cache = unsafe { &info.Anonymous.Cache };
+            // SAFETY: as above.
+            let mask = unsafe { cache.Anonymous.GroupMask };
+            if mask.Group == 0 {
+                for (p, size) in by_processor.iter_mut().enumerate() {
+                    if mask.Mask >> p & 1 != 0 {
+                        *size = (*size).max(cache.CacheSize);
+                    }
+                }
+            }
+        }
+        at += info.Size as usize;
+    }
+    by_processor
+}
+
+/// Whether, where all cores are of one class, those of the largest
+/// last-level cache count as the fast ones (`VICTORY_CACHE_CORES=1`; off
+/// by default). Ported by hand from avatarmanz/VIctory-7900XTX #147
+/// (cores.rs `fast_by_cache`, `l3_of_sets`), credit to it.
+///
+/// On a processor with two core complexes of which one has the stacked
+/// cache (Ryzen 7900X3D, 7950X3D, 9900X3D, 9950X3D: the owner's) every core
+/// reports the same efficiency class, so [`keep_on_fast_cores`] asked for
+/// nothing and our submitting, relay and late-wait threads ran on either
+/// complex. Their work (copies, compares, hashes, the guards' and the
+/// journal's trees) is what the larger cache serves. avatarmanz on a
+/// 9950X3D: median frame -1.3%, p90 -12.2%; the whole process pinned there
+/// was slower, so only our threads ask, softly, as before. Nothing changes
+/// with two kinds of cores, one cache, or caches alike.
+fn cache_cores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_CORES").is_some_and(|v| v == "1"))
+}
+
+/// Of `sets` (id, logical processor, class): the ids on the largest
+/// last-level cache (`l3`: bytes by logical processor), if another is
+/// smaller and the largest serves at least eight sets; else none.
+fn fast_by_cache(sets: &[(u32, u8, u8)], l3: &[u32]) -> Vec<u32> {
+    let size = |p: u8| l3.get(p as usize).copied().unwrap_or(0);
+    let (Some(most), Some(least)) = (sets.iter().map(|s| size(s.1)).max(), sets.iter().map(|s| size(s.1)).min()) else {
+        return Vec::new();
+    };
+    if least == 0 || least == most {
+        return Vec::new();
+    }
+    let fast: Vec<u32> = sets.iter().filter(|s| size(s.1) == most).map(|s| s.0).collect();
+    if fast.len() < 8 { Vec::new() } else { fast }
+}
+
 /// The slow logical processors of group 0 as a mask (a lower efficiency
 /// class than the best): 0 where all cores are alike.
 pub fn slow_processors() -> usize {
@@ -229,7 +302,13 @@ pub fn keep_on_fast_cores(what: &str) {
     }
     let sets = cpu_sets();
     let best = sets.iter().map(|c| c.2).max().unwrap_or(0);
-    let fast: Vec<u32> = sets.iter().filter(|c| c.2 == best).map(|c| c.0).collect();
+    let mut fast: Vec<u32> = sets.iter().filter(|c| c.2 == best).map(|c| c.0).collect();
+    // All of one class: with `cache_cores`, those of the largest cache.
+    let mut by_cache = false;
+    if fast.len() == sets.len() && cache_cores() {
+        fast = fast_by_cache(&sets, &l3_by_processor());
+        by_cache = !fast.is_empty();
+    }
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() || fast.len() == sets.len() {
         return;
@@ -239,7 +318,13 @@ pub fn keep_on_fast_cores(what: &str) {
     if ok == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on the fast cores");
     } else {
-        tracing::info!(what, fast = fast.len(), of = sets.len(), "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not)");
+        tracing::info!(
+            what,
+            fast = fast.len(),
+            of = sets.len(),
+            by_cache,
+            "the thread is kept on the fast cores (VICTORY_FAST_CORES=0: not; by_cache: those of the largest cache, VICTORY_CACHE_CORES=1)"
+        );
     }
 }
 
@@ -651,5 +736,46 @@ mod tests {
         here(H::PaceUs, 5);
         here(H::PaceUs, 6);
         assert_eq!(HERE.with(|c| c.get())[H::PaceUs as usize], 11);
+    }
+}
+
+#[cfg(test)]
+mod cache_cores_tests {
+    use super::fast_by_cache;
+
+    const MB: u32 = 1 << 20;
+
+    /// `n` sets of one class, from id 256 on processors 0..n.
+    fn alike(n: u8) -> Vec<(u32, u8, u8)> {
+        (0..n).map(|p| (256 + u32::from(p), p, 0)).collect()
+    }
+
+    /// After avatarmanz #147's tests: the larger cache is fast only where
+    /// the caches differ and it serves eight sets or more.
+    #[test]
+    fn the_largest_cache_is_fast_only_where_the_caches_differ() {
+        let sets = alike(32);
+        // Two complexes, the stacked cache on the first (9950X3D).
+        let l3: Vec<u32> = (0..32).map(|p| if p < 16 { 96 * MB } else { 32 * MB }).collect();
+        assert_eq!(fast_by_cache(&sets, &l3), (256..272).collect::<Vec<_>>());
+        // On the second.
+        let flipped: Vec<u32> = (0..32).map(|p| if p < 16 { 32 * MB } else { 96 * MB }).collect();
+        assert_eq!(fast_by_cache(&sets, &flipped), (272..288).collect::<Vec<_>>());
+        // Two alike (9950X), one (9800X3D), unknown, a large one of four.
+        assert!(fast_by_cache(&sets, &[32 * MB; 32]).is_empty());
+        assert!(fast_by_cache(&alike(16), &[96 * MB; 16]).is_empty());
+        assert!(fast_by_cache(&sets, &[]).is_empty());
+        assert!(fast_by_cache(&sets, &l3[..16]).is_empty());
+        let few: Vec<u32> = (0..32).map(|p| if p < 4 { 64 * MB } else { 32 * MB }).collect();
+        assert!(fast_by_cache(&sets, &few).is_empty());
+    }
+
+    /// This PC's own answer, said (not asserted: it is the machine's).
+    #[test]
+    fn this_machines_caches_are_read() {
+        let l3 = super::l3_by_processor();
+        let sets = super::cpu_sets();
+        assert!(!sets.is_empty());
+        println!("l3 by processor: {:?}; by cache: {:?}", &l3[..sets.len().min(64)], fast_by_cache(&sets, &l3));
     }
 }

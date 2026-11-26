@@ -1298,6 +1298,7 @@ extern "system" fn present(
     {
         crate::framelog::add(crate::framelog::T::PresentUs, presenting.elapsed().as_micros() as u64);
         crate::framelog::frame();
+        crate::watch::look_at_holes();
         #[cfg(feature = "diagnostics")]
         crate::fence::pace::frame();
     }
