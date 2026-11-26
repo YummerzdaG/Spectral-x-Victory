@@ -3772,7 +3772,24 @@ impl Shadow {
             // changes the guards and the journal.
             #[cfg(feature = "diagnostics")]
             let (asking, known) = (std::time::Instant::now(), refresh_count() && self.unchanged_known(from, to));
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            // The asking, and the journal's last writes of the range. With `VICTORY_JOURNAL_TABLES=1`: the asking
+            // alone, then from the journal's tables only the pages this copy has to hear of
+            // (`crate::watch::newer`), read under the copy's lock. `=check` goes by the whole list as ever and has
+            // `newer` hold its own answer against the tree's.
+            let tables = crate::watch::journal_tables();
+            let asked = if tables && !crate::watch::journal_tables_check() {
+                crate::watch::asking(from, to, true).map(|now| {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    (now, crate::watch::newer(from, to, self.start as usize / PAGE, &copied))
+                })
+            } else {
+                crate::watch::writes(from, to, true)
+            };
+            if let Some((now, written)) = asked {
+                if tables && crate::watch::journal_tables_check() {
+                    let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::watch::newer(from, to, self.start as usize / PAGE, &copied);
+                }
                 self.watched.store(1, Ordering::Relaxed);
                 // With `VICTORY_DIRTY_4K`: the 4 KiB pages the kernel found, read before the copy's lock.
                 let subs = crate::watch::subpages(from, to);
@@ -4393,11 +4410,11 @@ impl Shadow {
 /// In a page's stamp (`Shadow::copied`): the page is current as long as the
 /// journal's last write of it is exactly the asking in the other bits
 /// ([`Shadow::write_back_quiet`]).
-const ECHO_BIT: u64 = 1 << 63;
+pub(crate) const ECHO_BIT: u64 = 1 << 63;
 
 /// A page stamped `at` (the asking of its last copy; 0 never copied) is
 /// stale if the journal found it written by asking `write` since.
-fn page_stale(at: u64, write: u64) -> bool {
+pub(crate) fn page_stale(at: u64, write: u64) -> bool {
     if at & ECHO_BIT != 0 {
         return write != at & !ECHO_BIT;
     }
@@ -4849,6 +4866,60 @@ mod merge_pieces_tests {
         unregister(p, p as u64);
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// With `VICTORY_JOURNAL_TABLES` a refresh copies the pages the title wrote and only those, whole or a part of
+    /// the copy, as without it; `=check` finds the tables' answers to be the tree's.
+    #[test]
+    fn a_refresh_by_the_journals_tables_copies_what_the_title_wrote() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        const PAGES: usize = 300;
+        let len = PAGES * PAGE;
+        let differences = || [3, 4, 5].map(|i| crate::watch::JOURNAL_TABLES[i].load(Relaxed));
+        let before = differences();
+        for mode in [0u8, 1, 2] {
+            crate::watch::TEST_JOURNAL_TABLES.set(Some(mode));
+            // SAFETY: a fresh write-watched allocation, freed at the end.
+            let p = unsafe {
+                VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            } as usize;
+            assert_ne!(p, 0);
+            // SAFETY: committed memory of ours, `len` bytes.
+            let title = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, len) };
+            for (i, b) in title.iter_mut().enumerate() {
+                *b = (i * 13 + i / 4093) as u8;
+            }
+            register(p, p as u64, len as u64);
+            let shadow = find(p as u64, len as u64).expect("a host copy");
+            // SAFETY: the copy's mapping holds `len` bytes.
+            let copy = unsafe { std::slice::from_raw_parts(shadow.data, len) };
+            assert_eq!(shadow.update(p, len), len, "mode {mode}: never taken, all of it is copied");
+            assert!(copy == &title[..], "mode {mode}");
+            assert_eq!(shadow.update(p, len), 0, "mode {mode}: nothing written since");
+            // The title writes three pages, two of them in the second table.
+            for at in [3 * PAGE + 17, 280 * PAGE + 5, 281 * PAGE + 4095] {
+                title[at] ^= 0x5A;
+            }
+            assert_eq!(shadow.update(p, len), 3 * PAGE, "mode {mode}: the three written pages");
+            assert!(copy == &title[..], "mode {mode}");
+            // A part of the copy: one page written inside it and one outside, which waits for its own refresh.
+            title[100 * PAGE] ^= 1;
+            title[200 * PAGE + 9] ^= 1;
+            assert_eq!(shadow.update(p + 90 * PAGE, 20 * PAGE), PAGE, "mode {mode}: the page in the part");
+            assert!(copy[90 * PAGE..110 * PAGE] == title[90 * PAGE..110 * PAGE], "mode {mode}");
+            assert!(copy[200 * PAGE + 9] != title[200 * PAGE + 9], "mode {mode}: outside the part, not taken yet");
+            assert_eq!(shadow.update(p, len), PAGE, "mode {mode}: the page left over");
+            assert!(copy == &title[..], "mode {mode}");
+            assert_eq!(shadow.update(p, len), 0, "mode {mode}");
+            drop(shadow);
+            unregister(p, p as u64);
+            // SAFETY: our allocation.
+            unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        }
+        crate::watch::TEST_JOURNAL_TABLES.set(None);
+        assert_eq!(differences(), before, "the tables' answers were the tree's");
     }
 }
 
