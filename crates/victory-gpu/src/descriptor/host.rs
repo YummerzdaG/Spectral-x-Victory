@@ -8,11 +8,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Each host heap's identity, handed out in order: a range of dynamic slots
-/// is given back to the heap that took it, and a heap made later at the same
-/// address is not that heap ([`HostHeap::release`]; fx pull request #1324).
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Give-backs of dynamic slots refused because another heap took them
 /// ([`HostHeap::release`]): before #1324 these freed the later heap's
 /// slots under live tables.
@@ -29,6 +24,11 @@ use crate::host::host;
 /// behind different locks on purpose: the recording threads take their
 /// tables' dynamic slots from one ring, next to one another.
 const KEPT_PIECES: u32 = 64;
+
+/// Each host heap's identity, handed out in order: a range of dynamic slots
+/// is given back to the heap that took it, and a heap made later at the same
+/// address is not that heap ([`HostHeap::release`]).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Whether the recording threads are spared the heap's two busiest locks
 /// (`VICTORY_HEAP_LOCKS=1`; after fork pull request #1146, part 1; OFF
@@ -4780,9 +4780,17 @@ mod tests {
         let first = a.dynamic(2).expect("two dynamic slots");
         let free = a.free.load(Relaxed);
         a.release(b.id(), first, 2);
-        assert_eq!(a.free.load(Relaxed), free, "another heap's identity gave the range back");
+        assert_eq!(
+            a.free.load(Relaxed),
+            free,
+            "another heap's identity gave the range back"
+        );
         a.release(a.id(), first, 2);
-        assert_eq!(a.free.load(Relaxed), free + 2, "their own heap did not get the range back");
+        assert_eq!(
+            a.free.load(Relaxed),
+            free + 2,
+            "their own heap did not get the range back"
+        );
     }
 
     /// A constant view is made in 256-byte steps and at most 64 KiB, the

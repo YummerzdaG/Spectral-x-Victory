@@ -49,6 +49,8 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/diff_tests.rs"),
+        include_str!("emit/dispatch_threads.rs"),
+        include_str!("emit/halves.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/intersect_tests.rs"),
