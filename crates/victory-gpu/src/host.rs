@@ -9179,6 +9179,18 @@ impl Host {
         planes: &[(&ID3D12Resource, u32)],
         frame: u64,
     ) -> Option<bool> {
+        // The frame log's "copy and show", as for one plane.
+        let showing = std::time::Instant::now();
+        let shown = self.present_planes_now(planes, frame);
+        crate::framelog::add(crate::framelog::T::PresentShowUs, showing.elapsed().as_micros() as u64);
+        shown
+    }
+
+    fn present_planes_now(
+        &self,
+        planes: &[(&ID3D12Resource, u32)],
+        frame: u64,
+    ) -> Option<bool> {
         let planes = &planes[..planes.len().min(MAX_PLANES)];
         // SAFETY: live resources.
         let descs: Vec<D3D12_RESOURCE_DESC> =

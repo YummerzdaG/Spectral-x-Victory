@@ -62,6 +62,11 @@ enum Held {
     /// what the queue holds before it: the host texture shown, the state
     /// the title's lists leave it in, and the frame's number.
     Present(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32, u64),
+    /// As [`Held::Present`] for a present of several planes (a Series S
+    /// title's scene and interface): each plane's host texture and the
+    /// state the title's lists leave it in, the bottom plane first, and
+    /// the frame's number.
+    Planes(Vec<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)>, u64),
 }
 
 /// Presents that are in a queue's line and have not run ([`Held::Present`]).
@@ -139,16 +144,17 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     if this.is_null() || planes == 0 || PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
         return false;
     }
-    // Several planes are drawn over each other by the old way: what goes
-    // behind the line shows one texture.
-    if first_resources(planes, plane_parameters).len() != 1 {
-        return false;
-    }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
     // A frame that is saved or listed is read back at once.
     #[cfg(feature = "diagnostics")]
     if crate::capture::wanted(frame) || crate::capture::listed(frame) {
         return false;
+    }
+    // Several planes go behind the line together: our thread draws them
+    // over each other when it gets there ([`Held::Planes`]).
+    let sources = first_resources(planes, plane_parameters);
+    if sources.len() > 1 {
+        return send_planes_behind(this, &sources, frame);
     }
     // SAFETY: the title passes `planes` plane descriptions.
     let Some(plane) = (unsafe { plane_parameters.as_ref() }) else {
@@ -171,6 +177,35 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     let sent = hold(this, || {
         PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
         Held::Present(texture, state, frame)
+    });
+    if sent {
+        PRESENTS_BEHIND.fetch_add(1, Ordering::Relaxed);
+        wake();
+    }
+    sent
+}
+
+/// [`send_behind`] for a present of several planes, `sources` being each
+/// plane's first resource, the bottom plane first. False if it has to run
+/// the old way (a plane without a host copy, or a line with nothing in it).
+#[cfg(windows)]
+fn send_planes_behind(this: This, sources: &[This], frame: u64) -> bool {
+    const COPY_SOURCE: u32 = 0x800;
+    let mut shown = Vec::with_capacity(sources.len());
+    for &resource in sources {
+        let Some(texture) = crate::resource::host_resource(resource) else {
+            return false;
+        };
+        // The state the lists recorded so far leave the plane in: what our
+        // thread finds it in when it draws the planes behind them (looked
+        // at, not changed), as for one plane.
+        let state = crate::resource::host_transition(resource, COPY_SOURCE).map_or(COPY_SOURCE, |(_, before)| before);
+        crate::resource::host_transition(resource, state);
+        shown.push((texture.clone(), state));
+    }
+    let sent = hold(this, || {
+        PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
+        Held::Planes(shown, frame)
     });
     if sent {
         PRESENTS_BEHIND.fetch_add(1, Ordering::Relaxed);
@@ -792,7 +827,7 @@ fn release_held_now(all: bool) {
                     Some(Held::Value(wait)) if !all && !value_met(wait) => break,
                     // The frame is shown behind the parts taken: they are
                     // sent first.
-                    Some(Held::Present(..)) if !joined.is_empty() => break,
+                    Some(Held::Present(..) | Held::Planes(..)) if !joined.is_empty() => break,
                     Some(_) => {}
                 }
                 match held.remove(base) {
@@ -907,6 +942,28 @@ fn release_held_now(all: bool) {
                         } else {
                             // The line is open while the frame is shown,
                             // as it is while a submission is prepared.
+                            held.insert(0, Held::Running);
+                            drop(held);
+                            show();
+                            held = lock(line);
+                            if matches!(held.first(), Some(Held::Running)) {
+                                held.remove(0);
+                            }
+                        }
+                        PRESENTS_HELD.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    Held::Planes(planes, frame) => {
+                        let show = || {
+                            if let Some(host) = crate::host::host() {
+                                let shown: Vec<_> = planes.iter().map(|(texture, state)| (texture, *state)).collect();
+                                let _ = host.present_planes(&shown, frame);
+                            }
+                        };
+                        if all {
+                            show();
+                        } else {
+                            // The line is open while the frame is shown,
+                            // as for one plane.
                             held.insert(0, Held::Running);
                             drop(held);
                             show();
