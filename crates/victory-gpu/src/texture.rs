@@ -544,7 +544,41 @@ fn hashed(why: Why, size: usize) {
 }
 
 /// A guarded texture nothing wrote is hashed at every this many checks.
-pub(crate) const HASH_EVERY: u64 = 8;
+const HASH_EVERY: u64 = 8;
+
+/// The same, as `VICTORY_TEXTURE_HASH_EVERY=<n>` sets it: unset or not a
+/// number is 8, as always; a larger number hashes by turn that much more
+/// seldom, 0 never. Only the hash by turn goes by it: a write the guards
+/// report, the frames after a change they did not see, a movie's picture
+/// and a partly mapped texture are hashed as before.
+// shortcut: with a larger number (or 0) a write the guards cannot see (to
+// the same pages through another view) shows that much later (or never,
+// until something else has the texture hashed).
+pub(crate) fn hash_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = hash_every_of(std::env::var("VICTORY_TEXTURE_HASH_EVERY").ok().as_deref());
+        if every == 0 {
+            tracing::info!("textures nothing wrote are never hashed by turn (VICTORY_TEXTURE_HASH_EVERY=0)");
+        } else if every != HASH_EVERY {
+            tracing::info!(
+                "textures nothing wrote are hashed by turn at every {every} checks, not every {HASH_EVERY} (VICTORY_TEXTURE_HASH_EVERY)"
+            );
+        }
+        every
+    })
+}
+
+/// What the switch's value means.
+fn hash_every_of(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(HASH_EVERY)
+}
+
+/// Whether the texture at `start` is hashed by turn in `frame`, one turn
+/// in `every` (none with 0): by its address, so the textures take turns.
+fn its_turn(frame: u64, start: usize, every: u64) -> bool {
+    every != 0 && frame.wrapping_add((start >> 16) as u64).is_multiple_of(every)
+}
 
 fn through_copy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1161,7 +1195,7 @@ impl Staging {
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY)
+            let turn = its_turn(frame, start, hash_every())
                 && last.ahead.is_none_or(|at| frame > at + 1);
             // Linear pictures of one level are what the processor draws (the
             // planes of a movie), through a view of its own.
@@ -1779,6 +1813,34 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    /// The hash by turn: unset or not a number is every eighth check, by
+    /// the texture's address, as before the switch; a larger number is that
+    /// much more seldom; 0 is never.
+    #[test]
+    fn a_texture_s_turn_goes_by_the_switch() {
+        use super::{HASH_EVERY, hash_every_of, its_turn};
+        assert_eq!(HASH_EVERY, 8);
+        for unset in [None, Some(""), Some("often"), Some("-1"), Some("8"), Some(" 8 ")] {
+            assert_eq!(hash_every_of(unset), 8, "{unset:?}");
+        }
+        assert_eq!(hash_every_of(Some("0")), 0);
+        assert_eq!(hash_every_of(Some("64")), 64);
+        for start in [0usize, 0x1_0000, 0x7_0000, 0x1234_5678, 0x7ff0_0000_0000] {
+            for frame in 0..256u64 {
+                // What the code did before the switch.
+                let before = frame.wrapping_add((start >> 16) as u64).is_multiple_of(8);
+                assert_eq!(its_turn(frame, start, 8), before);
+                assert!(!its_turn(frame, start, 0), "never by turn");
+            }
+            assert_eq!((0..256u64).filter(|&f| its_turn(f, start, 8)).count(), 32);
+            assert_eq!((0..256u64).filter(|&f| its_turn(f, start, 64)).count(), 4);
+            assert_eq!((0..256u64).filter(|&f| its_turn(f, start, 1)).count(), 256);
+        }
+        // Textures 64 KiB apart take different turns.
+        assert!(its_turn(8, 0, 8) && !its_turn(8, 0x1_0000, 8) && its_turn(7, 0x1_0000, 8));
+        assert!(!its_turn(u64::MAX, 0x1_0000, 0));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

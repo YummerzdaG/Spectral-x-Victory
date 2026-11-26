@@ -1247,7 +1247,7 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexFilmBytes as usize]),
         c[C::TexTurn as usize],
         mb(c[C::TexTurnBytes as usize]),
-        crate::texture::HASH_EVERY,
+        crate::texture::hash_every(),
         c[C::TexNoGuard as usize],
         mb(c[C::TexNoGuardBytes as usize]),
         c[C::TexPartial as usize],

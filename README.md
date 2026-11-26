@@ -171,6 +171,10 @@ numbers are estimates until a run carries them.**
 - **`VICTORY_FILLS_PLAIN=1`** (with `VICTORY_COPY_PLAIN=1`): a list's fills of under 256 bytes are
   copied in place. There are 8,000 to 12,000 a frame and each was a kernel call of about 400 ns; in
   place it is about 30 ns (timed offline). Expected: about 3 ms off the submitting thread a frame.
+- **`VICTORY_TEXTURE_HASH_EVERY=<n>`**: a guarded texture nothing wrote is hashed by turn at every
+  n-th check instead of every eighth (unset is 8; 0 is never). Writes the guards report, movie
+  pictures and partly mapped textures are hashed as before. The diagnostics line "textures hashed
+  per frame, by what had them hashed" says how much the turns are. Not run in a game yet.
 - **`VICTORY_STEP_INDEX=1`**: the passes over a submission's steps find a step's copy by an index
   instead of a lock and a search per step (20,000 to 43,000 refresh steps a frame). Expected: 1.5
   to 4 ms a frame.
