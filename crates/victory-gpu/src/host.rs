@@ -4154,6 +4154,87 @@ mod fill_ahead {
 
 pub(crate) use fill_ahead::wrote as shaders_write;
 
+/// Diagnostics (lod-streaming 11-26, the measure before porting upstream
+/// #3338): fills of upload memory that read title memory shaders of the
+/// SAME submission may write. A fill copies title memory on the CPU when
+/// the submission is prepared, before any of its lists runs, so such a fill
+/// takes the bytes from before the shaders (flights of earlier submissions
+/// are `fill_ahead`'s and `fill_check`'s). `list::copy_texture_region`'s
+/// buffer-to-texture copies name their fills here ([`texture_copy`]); the
+/// rest are other fills (a constant buffer a table names, copied into the
+/// list's own memory). Counted: texture copies, texture copies under such
+/// writes, other fills, other fills under such writes. Nothing changes.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod gpu_fills {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Buffer-to-texture copies recorded, not yet run: (the fill's
+    /// destination in upload memory, the texture it is for).
+    static TEXTURE_COPIES: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+    static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    /// `list::copy_texture_region` filled `staging` from title memory for a
+    /// copy into `texture`.
+    pub(crate) fn texture_copy(staging: usize, texture: String) {
+        let mut copies = TEXTURE_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        if copies.len() >= 4096 {
+            copies.remove(0);
+        }
+        copies.push((staging, texture));
+    }
+
+    /// A fill of `len` bytes from `src` into `dst` runs now; `written`: the
+    /// title memory shaders of this submission may write, as far as its steps
+    /// have run.
+    pub(super) fn fill(dst: usize, src: usize, len: usize, written: &[(usize, usize)]) {
+        let texture = {
+            let mut copies = TEXTURE_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+            copies.iter().rposition(|c| c.0 == dst).map(|i| copies.swap_remove(i).1)
+        };
+        let end = src.saturating_add(len);
+        let under = written.iter().find(|&&(a, e)| a < end && src < e).copied();
+        let frame = crate::frame::current();
+        match texture {
+            Some(texture) => {
+                let all = COUNTS[0].fetch_add(1, Relaxed) + 1;
+                if let Some((a, e)) = under {
+                    let n = COUNTS[1].fetch_add(1, Relaxed) + 1;
+                    if n <= 24 || n.is_multiple_of(512) {
+                        tracing::warn!(
+                            "a buffer-to-texture copy takes title memory that shaders of the same submission may write \
+                             (upstream #3338's case): {texture}, {len} bytes at {src:#x}, the write {a:#x}+{:#x}; {n} of {all} \
+                             such copies so far; frame {frame}",
+                            e - a
+                        );
+                    }
+                } else if all <= 4 || all.is_multiple_of(4096) {
+                    tracing::info!(
+                        "buffer-to-texture copies so far: {all}, under writes of the same submission {} (upstream #3338's \
+                         case); other fills under them {} of {}; this one {texture}, {len} bytes; frame {frame}",
+                        COUNTS[1].load(Relaxed),
+                        COUNTS[3].load(Relaxed),
+                        COUNTS[2].load(Relaxed)
+                    );
+                }
+            }
+            None => {
+                COUNTS[2].fetch_add(1, Relaxed);
+                if let Some((a, e)) = under {
+                    let n = COUNTS[3].fetch_add(1, Relaxed) + 1;
+                    if n <= 8 || n.is_multiple_of(4096) {
+                        tracing::warn!(
+                            "a fill of upload memory (not a texture copy) takes title memory that shaders of the same \
+                             submission may write: {len} bytes at {src:#x}, the write {a:#x}+{:#x}; {n} so far; frame {frame}",
+                            e - a
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Diagnostics: the fills of upload memory that made a submission wait for
 /// flights (`blocked_by`), which one they are, and whether the wait was
 /// needed: the bytes the fill reads are kept when it blocks and compared
@@ -9260,6 +9341,7 @@ impl HostList {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
                         fill_check::runs(src, len);
+                        gpu_fills::fill(dst, src, len, &batch.gpu_written);
                     }
                     #[cfg(feature = "diagnostics")]
                     let _reads_as = crate::backreads::reading_as(crate::backreads::TITLE_COPY, 0);
@@ -9327,6 +9409,7 @@ impl HostList {
                     {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                        batch.gpu_written.push((*address, *address + *len));
                     }
                     continue;
                 }
@@ -9478,6 +9561,10 @@ struct Batch {
     /// staging buffers in `textures`, by the same key. A texture without
     /// an entry is checked again after any write of ours.
     texture_spans: std::collections::HashMap<usize, (usize, usize)>,
+    /// Diagnostics ([`gpu_fills`]): the title memory (address, end) that
+    /// shaders of this submission's lists may write, as their steps are run.
+    #[cfg(feature = "diagnostics")]
+    gpu_written: Vec<(usize, usize)>,
 }
 
 impl Batch {

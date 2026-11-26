@@ -1017,6 +1017,17 @@ extern "system" fn copy_texture_region(
             // The list owns this mapped D3D12 upload buffer. Wine can report
             // its address as MEM_FREE, so use the host-upload path.
             list.defer_fill(staging, data, bytes as usize);
+            // Diagnostics: this fill is a texture copy's (`host::gpu_fills`,
+            // the measure before porting upstream #3338).
+            #[cfg(feature = "diagnostics")]
+            {
+                // SAFETY: a live texture.
+                let d = unsafe { to.GetDesc() };
+                crate::host::gpu_fills::texture_copy(
+                    staging as usize,
+                    format!("{}x{} f{} mips {} sub {}", d.Width, d.Height, d.Format.0, d.MipLevels, dst.footprint.offset),
+                );
+            }
             from.resource = buffer.as_raw().cast_const().cast();
             from.footprint.offset = 0;
             #[cfg(feature = "diagnostics")]
