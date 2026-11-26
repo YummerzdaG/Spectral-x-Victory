@@ -127,6 +127,49 @@ pub(crate) fn windows_default(m: Machine) -> u64 {
     (copies_room(m) - buffers_default(m)).min(4 << 30) & !((1 << 20) - 1)
 }
 
+/// Whether sizes set by switch (`VICTORY_CARD_BUFFERS_MB`,
+/// `VICTORY_CARD_WINDOWS_MB`, `VICTORY_CARD_BUFFERS_MIN_KB`) are held to
+/// the card's budget ([`copies_room`]); `VICTORY_CARD_COPIES_FIT=0` takes
+/// them as given. The launcher sets 1,536 MB of title buffers and every
+/// title buffer on the card (64 KiB): on the 32 GB card that fits, and on
+/// a 12 GB card the same set drew a black world (RyanCase94, 1,280 MB with
+/// MIN_KB=64). Held to the budget, the same launcher set runs on both.
+fn fit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES_FIT").is_none_or(|v| v != "0"))
+}
+
+/// The most bytes of title buffers' card copies: the switch's size held to
+/// [`copies_room`], else [`buffers_default`].
+pub(crate) fn buffers_most(m: Machine, asked: Option<u64>) -> u64 {
+    match asked {
+        Some(b) if fit() && m.budget > 0 => b.min(copies_room(m)) & !((1 << 20) - 1),
+        Some(b) => b,
+        None => buffers_default(m),
+    }
+}
+
+/// The most bytes of windows' card copies: what [`copies_room`] leaves
+/// after the buffers' `buffers` (the switch's size at most, else 4,096 MB).
+pub(crate) fn windows_most(m: Machine, asked: Option<u64>, buffers: u64) -> u64 {
+    match asked {
+        Some(w) if fit() && m.budget > 0 => w.min(copies_room(m).saturating_sub(buffers)) & !((1 << 20) - 1),
+        Some(w) => w,
+        None => windows_default(m),
+    }
+}
+
+/// What every title buffer under 1 MiB on the card takes there besides
+/// the buffers' most: some 3,700 copies of 64 KiB each, twice for those
+/// shaders write (run 274).
+const SMALL_COPIES: u64 = 512 << 20;
+
+/// Whether `VICTORY_CARD_BUFFERS_MIN_KB` under 1 MiB is kept: when
+/// [`copies_room`] holds the buffers' `buffers` and [`SMALL_COPIES`] more.
+pub(crate) fn small_copies_fit(m: Machine, buffers: u64) -> bool {
+    !fit() || m.budget == 0 || copies_room(m) >= buffers + SMALL_COPIES
+}
+
 /// Where mapped host buffers were made (diagnostics: which code holds the
 /// PC memory the driver hands out for upload and shared buffers). Each
 /// buffer's CPU address with its bytes and the code that asked for it;
@@ -221,5 +264,14 @@ mod tests {
         assert_eq!(windows_default(mb(12_288)), 1331 << 20);
         assert_eq!(windows_default(mb(16_384)), 4096 << 20);
         assert_eq!(windows_default(mb(31_419)), 4096 << 20);
+        let launcher = (Some(1536u64 << 20), Some(4096u64 << 20));
+        let held = |b: u64| {
+            let buffers = buffers_most(mb(b), launcher.0);
+            (buffers >> 20, windows_most(mb(b), launcher.1, buffers) >> 20, small_copies_fit(mb(b), buffers))
+        };
+        assert_eq!(held(8192), (0, 0, false));
+        assert_eq!(held(11_000), (1196, 0, false));
+        assert_eq!(held(12_288), (1536, 819, true));
+        assert_eq!(held(31_419), (1536, 4096, true));
     }
 }
