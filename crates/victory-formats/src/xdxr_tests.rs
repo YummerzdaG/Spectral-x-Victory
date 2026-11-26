@@ -816,3 +816,57 @@ fn rehydration_refuses_what_it_cannot_read() {
     put_u32(&mut runtime, 0, 0x8002_0006);
     assert_eq!(rehydrate(&runtime, &[&grid]).err(), Some("not dehydrated"));
 }
+
+#[test]
+fn a_bottom_level_built_in_a_kept_order_is_the_sorted_one_until_the_mesh_moves_and_right_after() {
+    let mut rng = Rng(41);
+    for n in [0usize, 1, 4, 5, 6, 7, 9, 17, 64, 333, 2000] {
+        let tris = scatter(&mut rng, n, 4.0, 2);
+        let (sorted, order) = build_blas_in(&tris, None).unwrap();
+        assert_eq!(order.len(), n);
+        assert_eq!(sorted, build_blas(&tris).unwrap(), "{n} triangles");
+        // Nothing moved: the same bytes, with nothing sorted.
+        let (again, same) = build_blas_in(&tris, Some(&order)).unwrap();
+        assert!(again == sorted, "{n} triangles: the kept order makes another structure");
+        assert_eq!(same, order);
+        // Into a buffer that held something else, longer than needed.
+        let dirty = vec![0xABu8; sorted.len() + 4096];
+        let (into, _) = build_blas_into(&tris, Some(&order), dirty).unwrap();
+        assert!(into == sorted, "{n} triangles: a used buffer shows through");
+        // The mesh moved (every vertex its own way, some far): the structure
+        // in the old order is whole and traces like brute force.
+        let moved: Vec<Triangle> = tris
+            .iter()
+            .map(|t| Triangle {
+                v: t.v.map(|v| std::array::from_fn(|k| v[k] * 1.3 + rng.f(-1.5, 1.5))),
+                ..*t
+            })
+            .collect();
+        let (kept, _) = build_blas_in(&moved, Some(&order)).unwrap();
+        assert_eq!(validate_runtime(&kept), Vec::<String>::new(), "{n} triangles");
+        let fresh = build_blas(&moved).unwrap();
+        assert_eq!(kept.len(), fresh.len());
+        let h = Header::read(&kept).unwrap();
+        assert_eq!(h.bounds, Header::read(&fresh).unwrap().bounds, "{n} triangles");
+        // The triangles themselves are stored alike; only the nodes differ.
+        let leaves = h.elements_off as usize..h.nodes_off as usize;
+        assert!(kept[leaves.clone()] == fresh[leaves], "{n} triangles: leaves differ");
+        let mut mem = Mem::default();
+        mem.regions.push((0x10_0000, kept));
+        let (bad, hits) = compare(&mem, 0x10_0000, &[(None, &moved)], 300, n as u64 + 3);
+        assert_eq!(bad, 0, "{n} triangles: rays that differ");
+        if n >= 64 {
+            assert!(hits >= 10, "{n} triangles: only {hits} hits");
+        }
+    }
+}
+
+#[test]
+fn an_order_of_another_count_is_not_used() {
+    let mut rng = Rng(43);
+    let (_, order) = build_blas_in(&scatter(&mut rng, 40, 4.0, 0), None).unwrap();
+    let other = scatter(&mut rng, 41, 4.0, 0);
+    let (built, new) = build_blas_in(&other, Some(&order)).unwrap();
+    assert!(built == build_blas(&other).unwrap());
+    assert_eq!(new.len(), 41);
+}

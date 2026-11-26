@@ -105,9 +105,13 @@ enum C {
     StoredBytes,
     SameDest,
     SameCount,
+    InOrder,
+    InOrderTriangles,
+    InOrderUs,
+    SortedUs,
 }
 
-const NAMES: [&str; 23] = [
+const NAMES: [&str; 27] = [
     "bottom",
     "top",
     "rehydrated",
@@ -131,9 +135,13 @@ const NAMES: [&str; 23] = [
     "stored_bytes",
     "same_dest",
     "same_count",
+    "in_order",
+    "in_order_triangles",
+    "in_order_us",
+    "sorted_us",
 ];
 
-static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
+static COUNTS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 
 /// `VICTORY_BVH_REUSE=1`: a bottom level built again at the same destination
 /// from the same triangles is not built and written again, while the header
@@ -142,6 +150,124 @@ static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 fn reuse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BVH_ORDER=0`: every bottom level sorts its triangles into its
+/// tree, as before. Otherwise a mesh built a third time (the title's
+/// per-frame rebuilds of meshes that move) is built in the order of the tree
+/// its last sorted build made: the same triangles under the same nodes,
+/// every box that of the triangles as they are now. Sorting is most of a
+/// build's time.
+fn keeps_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// Trees' orders by what their bottom levels are built from ([`topology`]),
+/// kept from a mesh's second build on.
+#[derive(Default)]
+struct Orders {
+    /// Meshes built once.
+    once: std::collections::HashSet<u64>,
+    /// Meshes built more often: the order of the last sorted build, and the
+    /// builds since the first.
+    kept: std::collections::HashMap<u64, (Arc<xdxr::Order>, u32)>,
+    /// Elements in all kept orders.
+    elements: usize,
+}
+
+static ORDERS: Mutex<Option<Orders>> = Mutex::new(None);
+
+/// Builds of a mesh between two that sort it: a mesh far from the pose its
+/// order is of has a looser tree (rays cost more, none goes wrong).
+const SORT_EVERY: u32 = 64;
+/// Elements in kept orders (four bytes each) past which all are dropped.
+const ORDERS_MOST: usize = 16 << 20;
+
+/// What a bottom level is built from, apart from where its vertices lie and
+/// what they hold: a mesh built again in another pose has the same.
+fn topology(geoms: &[Geometry]) -> u64 {
+    fnv(geoms.iter().flat_map(|g| {
+        [
+            u64::from(g.index_format) | u64::from(g.vertex_format) << 32,
+            u64::from(g.index_count) | u64::from(g.vertex_count) << 32,
+            g.indices,
+            u64::from(g.flags),
+        ]
+    }))
+}
+
+/// The kept order for a mesh of `count` triangles, unless it is this
+/// build's turn to sort (each mesh at its own count, so the meshes of a
+/// frame do not all sort in one).
+fn order_for(key: u64, count: usize) -> Option<Arc<xdxr::Order>> {
+    if !keeps_order() {
+        return None;
+    }
+    let mut orders = ORDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let (order, builds) = orders.as_mut()?.kept.get_mut(&key)?;
+    if order.len() != count {
+        return None;
+    }
+    *builds = builds.wrapping_add(1);
+    (builds.wrapping_add(key as u32) % SORT_EVERY != 0).then(|| order.clone())
+}
+
+/// A sorted build's order: kept if the mesh was built before.
+fn order_keep(key: u64, order: xdxr::Order) {
+    if !keeps_order() {
+        return;
+    }
+    let mut orders = ORDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let orders = orders.get_or_insert_with(Default::default);
+    if let Some((kept, _)) = orders.kept.get_mut(&key) {
+        orders.elements = orders.elements - kept.len() + order.len();
+        *kept = Arc::new(order);
+        return;
+    }
+    if orders.once.len() >= 1 << 20 {
+        orders.once.clear();
+    }
+    if orders.once.insert(key) {
+        return;
+    }
+    if orders.elements + order.len() > ORDERS_MOST {
+        orders.kept.clear();
+        orders.elements = 0;
+    }
+    orders.elements += order.len();
+    orders.kept.insert(key, (Arc::new(order), 0));
+}
+
+/// Buffers of stored structures, to build the next ones into: fresh memory
+/// of a large structure's size costs its build a page fault every four
+/// kilobytes.
+static SPARE: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// A spare buffer, of `len` bytes or more if there is one.
+fn spare(len: usize) -> Vec<u8> {
+    let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = all
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.capacity() >= len)
+        .min_by_key(|(_, b)| b.capacity())
+        .map(|(i, _)| i);
+    match at {
+        Some(i) => all.swap_remove(i),
+        None => all.pop().unwrap_or_default(),
+    }
+}
+
+/// `b` is no longer needed: kept as a spare unless enough are.
+fn spared(b: Vec<u8>) {
+    const MOST: usize = 64;
+    const MOST_BYTES: usize = 96 << 20;
+    let mut all = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let held: usize = all.iter().map(Vec::capacity).sum();
+    if all.len() < MOST && b.capacity() <= 16 << 20 && held + b.capacity() <= MOST_BYTES {
+        all.push(b);
+    }
 }
 
 /// Per bottom-level destination: the hash of the triangles last built
@@ -204,11 +330,12 @@ fn built(c: C) {
 }
 
 /// Structures of each kind checked so far, and those with problems.
-static CHECKED: [[AtomicU64; 2]; 3] = [const { [const { AtomicU64::new(0) }; 2] }; 3];
+static CHECKED: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
 const CHECK_FIRST: u64 = 32;
 
 /// Checks the first few structures of each kind (0 bottom, 1 top, 2
-/// rehydrated) with `xdxr::validate_runtime` and logs what it finds. A
+/// rehydrated, 3 bottom in a kept order) with `xdxr::validate_runtime` and
+/// logs what it finds. A
 /// rehydrated box may be tighter than its child's (the console's stored
 /// overrides), so that report does not count there. Whether it found some.
 fn check(kind: usize, out: &[u8]) -> bool {
@@ -225,7 +352,7 @@ fn check(kind: usize, out: &[u8]) -> bool {
     if !problems.is_empty() || n + 1 == CHECK_FIRST {
         tracing::info!(
             target: "bvh",
-            kind = ["bottom", "top", "rehydrated"][kind],
+            kind = ["bottom", "top", "rehydrated", "bottom in a kept order"][kind],
             checked = n + 1,
             with_problems = bad,
             bytes = out.len(),
@@ -509,7 +636,7 @@ impl Mesh for TitleMesh {
 /// The triangles of a bottom-level build's geometries; vertices past their
 /// geometry make the triangle inactive.
 fn triangles(geoms: &[Geometry]) -> Result<Vec<Triangle>, String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(geoms.iter().map(|g| g.triangles() as usize).sum());
     for (gi, g) in geoms.iter().enumerate() {
         let mesh = TitleMesh::new(g).map_err(|e| format!("geometry {gi}: {e}"))?;
         for prim in 0..g.triangles() {
@@ -684,10 +811,11 @@ fn on_workers(
         let out = done.as_mut().and_then(Option::take);
         drop(done);
         WAIT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if let Some(out) = out
-            && out.len() <= len
-        {
-            store(dest, &out);
+        if let Some(out) = out {
+            if out.len() <= len {
+                store(dest, &out);
+            }
+            spared(out);
         }
     });
 }
@@ -726,6 +854,7 @@ fn at_submission(
         if out.len() <= len {
             store(dest, &out);
         }
+        spared(out);
     });
 }
 
@@ -855,6 +984,7 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
             }
         }
         let place = if threads() > 1 { on_workers } else { at_submission };
+        let mesh = topology(&geoms);
         place(hl, C::BottomUs, dest, size, move || {
             let started = std::time::Instant::now();
             match triangles(&geoms) {
@@ -882,16 +1012,27 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
                             return None;
                         }
                     }
-                    let out = xdxr::build_blas(&tris);
-                    if let Some(o) = &out {
-                        built(C::Bottom);
-                        check(0, o);
-                        LAST.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get_or_insert_with(Default::default)
-                            .insert(dest, (input, header_hash(o), tris.len()));
+                    let kept = order_for(mesh, tris.len());
+                    let building = std::time::Instant::now();
+                    let (out, order) =
+                        xdxr::build_blas_into(&tris, kept.as_deref(), spare(size))?;
+                    let us = building.elapsed().as_micros() as u64;
+                    built(C::Bottom);
+                    if kept.is_some() {
+                        add(C::InOrder, 1);
+                        add(C::InOrderTriangles, tris.len() as u64);
+                        add(C::InOrderUs, us);
+                        check(3, &out);
+                    } else {
+                        add(C::SortedUs, us);
+                        check(0, &out);
+                        order_keep(mesh, order);
                     }
-                    out
+                    LAST.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_or_insert_with(Default::default)
+                        .insert(dest, (input, header_hash(&out), tris.len()));
+                    Some(out)
                 }
                 Err(e) => {
                     failed(C::Unsupported, || format!("bottom level at {dest:#x}: {e}"));
@@ -1211,5 +1352,75 @@ mod tests {
         assert_eq!(by_pointer, list[..2]);
         let tlas = xdxr::build_tlas(&list).unwrap();
         assert!(xdxr::validate_runtime(&tlas).is_empty());
+    }
+
+    /// A mesh's order is kept from its second build on, used from the third,
+    /// and one build in `SORT_EVERY` sorts again.
+    #[test]
+    fn a_mesh_built_again_gets_its_kept_order_and_sorts_now_and_then() {
+        if !keeps_order() {
+            return;
+        }
+        let tris: Vec<Triangle> = (0..9u32)
+            .map(|i| Triangle {
+                v: std::array::from_fn(|s| [i as f32, s as f32, (i * s as u32) as f32]),
+                geometry: 0,
+                flags: 1,
+                primitive: i,
+            })
+            .collect();
+        let key = 0x7e57_0000_0000_1234;
+        let order = || xdxr::build_blas_in(&tris, None).unwrap().1;
+        // First build: nothing kept before, nothing kept after.
+        assert!(order_for(key, 9).is_none());
+        order_keep(key, order());
+        assert!(order_for(key, 9).is_none());
+        // Second build: kept.
+        order_keep(key, order());
+        // Another count: not this order.
+        assert!(order_for(key, 10).is_none());
+        let mut sorted = 0;
+        for _ in 0..2 * SORT_EVERY {
+            match order_for(key, 9) {
+                Some(o) => assert_eq!(o.len(), 9),
+                None => {
+                    sorted += 1;
+                    order_keep(key, order());
+                }
+            }
+        }
+        assert_eq!(sorted, 2);
+    }
+
+    /// The key of a mesh's order: the same whatever its vertices' address.
+    #[test]
+    fn a_mesh_in_another_pose_has_the_same_topology() {
+        let g = Geometry {
+            kind: 0,
+            flags: 1,
+            transform: 0,
+            index_format: R16_UINT,
+            vertex_format: R32G32B32_FLOAT,
+            index_count: 300,
+            vertex_count: 120,
+            indices: 0x2_0000_1000,
+            vertices: 0x2_0000_8000,
+            stride: 12,
+        };
+        let moved = Geometry { vertices: 0x2_0040_0000, ..g };
+        let other = Geometry { indices: 0x2_0000_2000, ..g };
+        assert_eq!(topology(&[g]), topology(&[moved]));
+        assert_ne!(topology(&[g]), topology(&[other]));
+        assert_ne!(topology(&[g]), topology(&[g, g]));
+    }
+
+    /// A spare buffer comes back, the smallest that is large enough.
+    #[test]
+    fn spare_buffers_are_handed_out_again() {
+        spared(Vec::with_capacity(5_000_011));
+        spared(Vec::with_capacity(7_000_003));
+        let b = spare(5_000_000);
+        assert!(b.capacity() >= 5_000_000);
+        spared(b);
     }
 }

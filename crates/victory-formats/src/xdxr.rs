@@ -212,9 +212,64 @@ enum Child {
     Element(u32),
 }
 
+/// A node's children: four at most.
+#[derive(Clone, Copy)]
+struct Kids {
+    count: u8,
+    kids: [Child; 4],
+}
+
+impl Kids {
+    const NONE: Kids = Kids {
+        count: 0,
+        kids: [Child::Element(0); 4],
+    };
+
+    fn push(&mut self, c: Child) {
+        self.kids[self.count as usize] = c;
+        self.count += 1;
+    }
+
+    fn get(&self, s: usize) -> Option<&Child> {
+        self.kids[..self.count as usize].get(s)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Child> {
+        self.kids[..self.count as usize].iter()
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<usize> for Kids {
+    type Output = Child;
+
+    fn index(&self, s: usize) -> &Child {
+        &self.kids[..self.count as usize][s]
+    }
+}
+
 struct Node {
-    children: Vec<Child>,
+    children: Kids,
     bounds: Aabb,
+}
+
+/// The order a tree was built in: its elements as the tree's leaves follow
+/// one another. A tree's shape depends on the count of its elements alone,
+/// so a tree over as many elements can be built in the same order with
+/// nothing sorted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Order(Vec<u32>);
+
+impl Order {
+    /// The count of elements the order is of.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// The groups a node of `n` elements splits into: two median cuts.
@@ -243,14 +298,30 @@ pub fn node_count(n: usize) -> usize {
 
 /// The tree over `boxes`: node 0 is the root.
 fn build_tree(boxes: &[Aabb]) -> Vec<Node> {
-    let centres: Vec<[f32; 3]> = boxes
-        .iter()
-        .map(|b| if b.is_empty() { [0.0; 3] } else { b.centre() })
-        .collect();
-    let mut ids: Vec<u32> = (0..boxes.len() as u32).collect();
+    build_tree_in(boxes, None).0
+}
+
+/// The tree over `boxes` and the order it was built in. With the `order`
+/// of a tree over as many boxes it is built in that order, nothing sorted.
+fn build_tree_in(boxes: &[Aabb], order: Option<&Order>) -> (Vec<Node>, Order) {
     let mut nodes = Vec::with_capacity(node_count(boxes.len()));
-    node(&mut nodes, &mut ids, boxes, &centres);
-    nodes
+    let ids = match order.filter(|o| o.0.len() == boxes.len()) {
+        Some(order) => {
+            let mut ids = order.0.clone();
+            node(&mut nodes, &mut ids, boxes, None);
+            ids
+        }
+        None => {
+            let centres: Vec<[f32; 3]> = boxes
+                .iter()
+                .map(|b| if b.is_empty() { [0.0; 3] } else { b.centre() })
+                .collect();
+            let mut ids: Vec<u32> = (0..boxes.len() as u32).collect();
+            node(&mut nodes, &mut ids, boxes, Some(&centres));
+            ids
+        }
+    };
+    (nodes, Order(ids))
 }
 
 fn split(ids: &mut [u32], centres: &[[f32; 3]]) -> usize {
@@ -271,41 +342,57 @@ fn split(ids: &mut [u32], centres: &[[f32; 3]]) -> usize {
     mid
 }
 
-fn node(nodes: &mut Vec<Node>, ids: &mut [u32], boxes: &[Aabb], centres: &[[f32; 3]]) -> u32 {
+/// The node over `ids` and, below it, its subtree. With `centres` the
+/// elements are cut at their medians; without, `ids` is taken as a tree's
+/// order and stays as it is.
+fn node(
+    nodes: &mut Vec<Node>,
+    ids: &mut [u32],
+    boxes: &[Aabb],
+    centres: Option<&[[f32; 3]]>,
+) -> u32 {
     let me = nodes.len();
     nodes.push(Node {
-        children: Vec::new(),
+        children: Kids::NONE,
         bounds: Aabb::EMPTY,
     });
-    let mut parts: Vec<&mut [u32]> = Vec::new();
-    if ids.len() <= 4 {
-        parts.extend(ids.chunks_mut(1));
+    // Where the parts end: single elements, or the quarters of two cuts.
+    let n = ids.len();
+    let mut ends = [0usize; 4];
+    let mut parts = 0;
+    if n <= 4 {
+        for (e, end) in ends.iter_mut().enumerate().take(n) {
+            *end = e + 1;
+        }
+        parts = n;
     } else {
-        let mid = split(ids, centres);
-        let (a, b) = ids.split_at_mut(mid);
-        for half in [a, b] {
-            let m = split(half, centres);
-            if half.len() < 2 {
-                parts.push(half);
-            } else {
-                let (x, y) = half.split_at_mut(m);
-                parts.push(x);
-                parts.push(y);
+        let mid = n / 2;
+        if let Some(c) = centres {
+            split(ids, c);
+        }
+        for (lo, hi) in [(0, mid), (mid, n)] {
+            if let Some(c) = centres {
+                split(&mut ids[lo..hi], c);
             }
+            ends[parts] = lo + (hi - lo) / 2;
+            ends[parts + 1] = hi;
+            parts += 2;
         }
     }
-    let mut children = Vec::with_capacity(4);
+    let mut children = Kids::NONE;
     let mut bounds = Aabb::EMPTY;
-    for part in parts {
-        if part.len() == 1 {
-            let e = part[0];
+    let mut lo = 0;
+    for &hi in &ends[..parts] {
+        if hi - lo == 1 {
+            let e = ids[lo];
             bounds.join(&boxes[e as usize]);
             children.push(Child::Element(e));
         } else {
-            let n = node(nodes, part, boxes, centres);
-            bounds.join(&nodes[n as usize].bounds);
-            children.push(Child::Node(n));
+            let k = node(nodes, &mut ids[lo..hi], boxes, centres);
+            bounds.join(&nodes[k as usize].bounds);
+            children.push(Child::Node(k));
         }
+        lo = hi;
     }
     nodes[me].children = children;
     nodes[me].bounds = bounds;
@@ -358,22 +445,23 @@ fn write_tree(
 ) {
     let node_ptr = |n: u32| ptr(l.nodes_off + n as usize * BOX32_SIZE, BOX32);
     let entries = (l.size - l.elements_off) / UNIT;
-    for u in 0..entries {
-        put_u32(out, l.parents_off + 4 * u, INVALID);
-    }
+    // Every entry INVALID (all ones) until a node names its unit.
+    out[l.parents_off..l.parents_off + 4 * entries].fill(0xFF);
     for (i, n) in nodes.iter().enumerate() {
         let at = l.nodes_off + i * BOX32_SIZE;
         let me = node_ptr(i as u32);
+        let mut record = [0u8; BOX32_SIZE];
         for s in 0..4 {
             let (p, b) = match n.children.get(s) {
                 Some(&Child::Node(c)) => (node_ptr(c), nodes[c as usize].bounds),
                 Some(&Child::Element(e)) => (element_ptr(e), element_box(e)),
                 None => (INVALID, Aabb::EMPTY),
             };
-            put_u32(out, at + 4 * s, p);
+            record[4 * s..4 * s + 4].copy_from_slice(&p.to_le_bytes());
             for k in 0..3 {
-                put_f32(out, at + 16 + 24 * s + 4 * k, b.lo[k]);
-                put_f32(out, at + 28 + 24 * s + 4 * k, b.hi[k]);
+                let (lo, hi) = (16 + 24 * s + 4 * k, 28 + 24 * s + 4 * k);
+                record[lo..lo + 4].copy_from_slice(&b.lo[k].to_le_bytes());
+                record[hi..hi + 4].copy_from_slice(&b.hi[k].to_le_bytes());
             }
             if p != INVALID {
                 let u = (ptr_offset(p) - l.elements_off) / UNIT;
@@ -383,6 +471,7 @@ fn write_tree(
                 }
             }
         }
+        out[at..at + BOX32_SIZE].copy_from_slice(&record);
     }
     Header {
         flags,
@@ -424,29 +513,50 @@ impl Triangle {
 
 /// A bottom-level structure of `tris` (the layout of their count).
 pub fn build_blas(tris: &[Triangle]) -> Option<Vec<u8>> {
+    build_blas_in(tris, None).map(|(out, _)| out)
+}
+
+/// A bottom-level structure of `tris`, and the order its tree was built in.
+/// With the `order` of a structure of as many triangles the tree is built
+/// in that order: the same triangles hang under the same nodes, nothing is
+/// sorted, and every box is that of the triangles as they are now (a mesh
+/// that moved since: its tree is as right, and as tight as the triangles
+/// have stayed near their neighbours).
+pub fn build_blas_in(tris: &[Triangle], order: Option<&Order>) -> Option<(Vec<u8>, Order)> {
+    build_blas_into(tris, order, Vec::new())
+}
+
+/// [`build_blas_in`] into `out`, a buffer to use again (what it held is
+/// dropped): a structure is hundreds of kilobytes, and fresh memory of that
+/// size costs the build a page fault every four.
+pub fn build_blas_into(
+    tris: &[Triangle],
+    order: Option<&Order>,
+    mut out: Vec<u8>,
+) -> Option<(Vec<u8>, Order)> {
     let l = Layout::new(tris.len(), false)?;
-    let mut out = vec![0u8; l.size];
+    out.clear();
+    out.resize(l.size, 0);
     let boxes: Vec<Aabb> = tris.iter().map(Triangle::bounds).collect();
-    for (h, t) in tris.iter().enumerate() {
-        let at = l.elements_off + h * LEAF;
+    let leaves = &mut out[l.elements_off..l.elements_off + tris.len() * LEAF];
+    for (leaf, t) in leaves.chunks_exact_mut(LEAF).zip(tris) {
+        let mut b = [0u8; LEAF];
         for (s, v) in t.v.iter().enumerate() {
             for k in 0..3 {
-                put_f32(&mut out, at + 12 * s + 4 * k, v[k]);
+                b[12 * s + 4 * k..12 * s + 4 * k + 4].copy_from_slice(&v[k].to_le_bytes());
             }
         }
         for k in 0..3 {
-            put_f32(&mut out, at + 36 + 4 * k, f32::NAN);
+            b[36 + 4 * k..40 + 4 * k].copy_from_slice(&f32::NAN.to_le_bytes());
         }
-        put_u32(
-            &mut out,
-            at + 48,
-            t.geometry << 8 | u32::from(t.flags & 0x7F),
-        );
-        put_u32(&mut out, at + 52, t.primitive);
-        put_u32(&mut out, at + 56, INVALID);
-        put_u32(&mut out, at + 60, ORDER_AS_GIVEN);
+        let word = t.geometry << 8 | u32::from(t.flags & 0x7F);
+        b[48..52].copy_from_slice(&word.to_le_bytes());
+        b[52..56].copy_from_slice(&t.primitive.to_le_bytes());
+        b[56..60].copy_from_slice(&INVALID.to_le_bytes());
+        b[60..64].copy_from_slice(&ORDER_AS_GIVEN.to_le_bytes());
+        leaf.copy_from_slice(&b);
     }
-    let nodes = build_tree(&boxes);
+    let (nodes, order) = build_tree_in(&boxes, order);
     write_tree(
         &mut out,
         &l,
@@ -455,7 +565,7 @@ pub fn build_blas(tris: &[Triangle]) -> Option<Vec<u8>> {
         |e| ptr(l.elements_off + e as usize * LEAF, TRI0),
         |e| boxes[e as usize],
     );
-    Some(out)
+    Some((out, order))
 }
 
 // ---- top level ---------------------------------------------------------------
