@@ -176,14 +176,23 @@ fn card_limits() -> (u64, u64) {
         // 64 KiB of the card's memory a copy and as much again for one
         // shaders write, and more copies for the passes before and after
         // each submission to go through. Not tried in a game yet.
+        // Both held to the card's budget (`crate::budget::buffers_most`,
+        // `small_copies_fit`): a size under 1 MiB only where the card has
+        // room for those copies too.
+        let machine = crate::budget::machine();
+        let asked = std::env::var("VICTORY_CARD_BUFFERS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20);
+        let most = crate::budget::buffers_most(machine, asked);
         let least = match std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(kib) if kib > 0 => kib << 10,
+            Some(kib) if kib > 0 && (kib >= 1024 || crate::budget::small_copies_fit(machine, most)) => kib << 10,
+            Some(kib) if kib > 0 => {
+                tracing::info!("VICTORY_CARD_BUFFERS_MIN_KB={kib} not kept: the card's budget has no room for those copies (1 MiB up)");
+                1 << 20
+            }
             _ => mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20),
         };
-        let most = match std::env::var("VICTORY_CARD_BUFFERS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(mb) => mb << 20,
-            None => crate::budget::buffers_default(crate::budget::machine()),
-        };
+        if asked.is_some_and(|a| a != most) {
+            tracing::info!("VICTORY_CARD_BUFFERS_MB held to the card's budget: {} MB", most >> 20);
+        }
         (least, most)
     })
 }
@@ -400,10 +409,12 @@ fn window_card_most() -> u64 {
         return 0;
     }
     *MOST.get_or_init(|| {
-        match std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(mb) => mb << 20,
-            None => crate::budget::windows_default(crate::budget::machine()),
+        let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb << 20);
+        let most = crate::budget::windows_most(crate::budget::machine(), asked, card_limits().1);
+        if asked.is_some_and(|a| a != most) {
+            tracing::info!("VICTORY_CARD_WINDOWS_MB held to the card's budget: {} MB", most >> 20);
         }
+        most
     })
 }
 
