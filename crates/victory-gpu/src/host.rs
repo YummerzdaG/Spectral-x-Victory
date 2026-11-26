@@ -7002,8 +7002,14 @@ impl Host {
         // `VICTORY_SYNC_BESIDE` on a thread of its own while this one
         // prepares, from after the sweep to before the lists go to the card
         // (`crate::descriptor::sync_beside`).
+        // (`VICTORY_HEAP_SYNC_APART=1`, where that one is not on: asked for
+        // here, on a thread of its own, and waited for below before any
+        // list is sent.)
         let beside = crate::descriptor::sync_beside();
-        if !beside {
+        let apart = !beside && crate::descriptor::sync_apart();
+        if apart {
+            crate::descriptor::sync_kick();
+        } else if !beside {
             crate::descriptor::sync_heaps();
         }
         let behind = late && flying();
@@ -7104,6 +7110,14 @@ impl Host {
         // list of this submission goes to the card.
         if beside {
             crate::descriptor::sync_end();
+        }
+        // The pass asked for above has ended before any list below is sent
+        // (no path leaves this function between the two), and the slots it
+        // left waiting for a texture made meanwhile are made: the first
+        // `make_waiting` may have run before the pass noted them.
+        if apart {
+            crate::descriptor::sync_join();
+            crate::descriptor::make_waiting();
         }
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
