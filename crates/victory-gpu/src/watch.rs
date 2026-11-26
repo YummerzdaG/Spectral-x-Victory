@@ -1116,11 +1116,137 @@ fn known_view(start: usize) -> bool {
     g.protected.contains(&first) || g.absent.contains(&first) || (view_known() && g.viewed.contains(&first))
 }
 
+/// [`Guards::clean`]: the set of blocks, and with `VICTORY_GUARD_OPEN` a bit a block beside it ([`CLEAN_BITS`]).
+/// Every change of the set goes through here, so no place that changes it can leave the bits behind (a way of
+/// changing it that is not here does not compile).
+struct Clean(BTreeSet<usize>);
+
+impl Clean {
+    fn contains(&self, block: &usize) -> bool {
+        self.0.contains(block)
+    }
+
+    fn range(&self, blocks: std::ops::Range<usize>) -> std::collections::btree_set::Range<'_, usize> {
+        self.0.range(blocks)
+    }
+
+    fn insert(&mut self, block: usize) {
+        self.0.insert(block);
+        if guard_open_kept() {
+            CLEAN_BITS.set(block);
+        }
+    }
+
+    fn extend(&mut self, blocks: std::ops::Range<usize>) {
+        if guard_open_kept() {
+            for block in blocks.clone() {
+                CLEAN_BITS.set(block);
+            }
+        }
+        self.0.extend(blocks);
+    }
+
+    /// (Also from the write fault's handler: nothing here allocates.)
+    fn remove(&mut self, block: &usize) {
+        self.0.remove(block);
+        if guard_open_kept() {
+            CLEAN_BITS.clear(*block);
+        }
+    }
+}
+
+/// With [`guard_open_kept`]: a bit for every block of [`Guards::clean`], set and cleared with the set under the
+/// guards' lock ([`Clean`]) and read under it, for an asking of the guards to find the blocks of its range that
+/// are NOT clean without walking the ones that are ([`guard_at`]).
+static CLEAN_BITS: Bits = Bits::new();
+
+/// `VICTORY_GUARD_OPEN=1` (off by default): an asking of the guards walks only the blocks of its range that are
+/// not clean.
+///
+/// An asking about view memory that the bits of the light refresh cannot answer goes to the guards, which have
+/// work for the blocks written since they were last made read-only and for no others. To find them, the walk
+/// read every clean block of the range off the set into a list and then went over every block of the range: for
+/// the title's 174 MB heap, asked about some fifty times a frame over a thousand blocks each, that is most of
+/// the 2.1 ms a frame the guards spend outside the kernel (skp, the cell: 4.39 ms in `guard_at`, 2.29 of it
+/// `VirtualProtect`). With the switch a bit a block says which are clean ([`CLEAN_BITS`]), and the walk goes from
+/// one block that is not to the next, 64 blocks a look. What it does at each such block, and where a run of
+/// blocks to make read-only ends, is the same code as before.
+///
+/// `VICTORY_GUARD_OPEN=check`: the bits are kept and every asking walks as without the switch; the blocks the
+/// bits name are held against the ones the set gives, and an asking where the two lists differ is counted and
+/// said ([`GUARD_OPEN`]). For a run of the title before `=1` is trusted.
+///
+/// 0 off, 1 on, 2 check. Read first where the write fault's handler is registered ([`install`]): reading the
+/// environment allocates, and the handler asks this.
+fn guard_open_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_GUARD_OPEN.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_GUARD_OPEN").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!("an asking of the guards walks only the blocks of its range that are not clean (VICTORY_GUARD_OPEN=1)"),
+            2 => tracing::info!(
+                "an asking of the guards walks its range as ever, and the blocks its bits name as not clean are held \
+                 against the set's (VICTORY_GUARD_OPEN=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+/// Whether the bits are kept at all (`VICTORY_GUARD_OPEN=1` or `=check`).
+fn guard_open_kept() -> bool {
+    guard_open_mode() != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_GUARD_OPEN` (0 off, 1 on, 2 check), for its thread only. The bits are kept
+    /// only for what that thread makes clean or opens: a test keeps to memory of its own.
+    static TEST_GUARD_OPEN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// With `VICTORY_GUARD_OPEN` set, since the last line: askings of the guards that went by the bits (or, with
+/// `=check`, were held against them), the blocks not clean they found, and the blocks of their ranges; and since
+/// the start, askings where the bits and the set named different blocks.
+static GUARD_OPEN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// With the frame-rate lines: what `VICTORY_GUARD_OPEN` did per frame over `frames`, and what `=check` found.
+pub(crate) fn guard_open_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = guard_open_mode();
+    if mode == 0 {
+        return;
+    }
+    let [askings, open, blocks] = [0, 1, 2].map(|i| GUARD_OPEN[i].swap(0, Relaxed) as f64 / frames);
+    if mode == 2 {
+        tracing::info!(
+            "askings of the guards per frame (VICTORY_GUARD_OPEN=check: walked as ever): {askings:.0} over {blocks:.0} blocks, \
+             {open:.0} of them not clean by the bits; since the start {} askings where the bits and the set named different \
+             blocks (must be 0)",
+            GUARD_OPEN[3].load(Relaxed)
+        );
+    } else {
+        tracing::info!(
+            "askings of the guards per frame, walked by their blocks that are not clean (VICTORY_GUARD_OPEN=1): {askings:.0} \
+             over {blocks:.0} blocks, {open:.0} of them walked"
+        );
+    }
+}
+
 struct Guards {
     /// Blocks we made read-only.
     protected: BTreeSet<usize>,
     /// Of those, the ones not written since a copy took them.
-    clean: BTreeSet<usize>,
+    clean: Clean,
     /// Blocks already copied as zeros. While they remain wholly uncommitted,
     /// the copy can skip hundreds of MB of failing kernel reads per world frame.
     absent: BTreeSet<usize>,
@@ -1187,7 +1313,7 @@ fn view_known() -> bool {
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     protected: BTreeSet::new(),
-    clean: BTreeSet::new(),
+    clean: Clean(BTreeSet::new()),
     absent: BTreeSet::new(),
     aliased: BTreeSet::new(),
     viewed: BTreeSet::new(),
@@ -1337,6 +1463,24 @@ impl Bits {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
             piece[word % BITS_WORDS].fetch_and(!(1u64 << (block % 64)), std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The blocks of `[first, last)` whose bit is not set, in order, added to `out` (a block past the address
+    /// space never has one).
+    fn unset_in(&self, first: usize, last: usize, out: &mut Vec<usize>) {
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            let set = self.piece(word).map_or(0, |piece| piece[word % BITS_WORDS].load(std::sync::atomic::Ordering::SeqCst));
+            let mut unset = !set & mask;
+            while unset != 0 {
+                out.push(word * 64 + unset.trailing_zeros() as usize);
+                unset &= unset - 1;
+            }
+            block = until;
         }
     }
 
@@ -1839,31 +1983,19 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    // The range's clean blocks, in order: read off the set in one pass,
-    // not looked up one block at a time. A frame asks about some 10 GB of
-    // view memory, 150,000 blocks, nearly all clean: the lookups were most
-    // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
-    // the set meanwhile is the block it stands at or ones before it.
-    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
-    if clean.len() == last - first {
-        // Nothing written, mapped or new since the range was last taken.
-        return Some(written);
-    }
-    let mut next_clean = 0;
     let mut uncommitted_until = first;
-    for block in first..=last {
-        while next_clean < clean.len() && clean[next_clean] < block {
-            next_clean += 1;
-        }
-        let is_clean = next_clean < clean.len() && clean[next_clean] == block;
-        let mut open = block < last && !is_clean;
+    // One block of the walk, in order of blocks. `open`: it is in the range and not clean. A block that is not
+    // open (clean, or the range's end) only ends the run of blocks to make read-only, if there is one: the walk
+    // need not come to it otherwise.
+    let mut step = |g: &mut Guards, written: &mut Vec<usize>, run: &mut Option<usize>, block: usize, open: bool| {
+        let mut open = open;
         if open && g.absent.contains(&block) {
             // Found uncommitted a moment ago ([`absent_once`]): Windows is
             // not asked again yet. What the runtime maps there it tells,
             // and that takes the block out of `absent` and its note away.
             // (With the light refresh, kept for good only in a placeholder
             // reservation: [`note_life`].)
-            let life = note_life(&g, block, keep);
+            let life = note_life(g, block, keep);
             let noted = life != 0 && g.verified.get(&block).is_some_and(|&at| now < at.saturating_add(life));
             if noted {
                 ABSENT_LOOKS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1879,7 +2011,7 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
                 if open {
                     g.absent.remove(&block);
                     g.verified.remove(&block);
-                    forget_hole(&mut g, block);
+                    forget_hole(g, block);
                 } else if keep != 0 {
                     g.verified.insert(block, now);
                 }
@@ -1892,12 +2024,79 @@ fn guard_at(start: usize, end: usize, now: u64, keep: u64) -> Option<Vec<usize>>
                 g.clean.insert(block);
             } else {
                 run.get_or_insert(block);
-                continue;
+                return;
             }
         }
         if let Some(from) = run.take() {
-            protect(&mut g, from, block);
+            protect(g, from, block);
         }
+    };
+    let mode = guard_open_mode();
+    if mode == 1 {
+        // `VICTORY_GUARD_OPEN`: from one block that is not clean to the next, by the bits ([`CLEAN_BITS`]). What
+        // the walk makes clean meanwhile is the block it stands at or ones before it, as below.
+        let mut open = Vec::new();
+        CLEAN_BITS.unset_in(first, last, &mut open);
+        GUARD_OPEN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GUARD_OPEN[1].fetch_add(open.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        GUARD_OPEN[2].fetch_add((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
+        // (The block after the last one walked: clean if the next open one does not follow at once, else the
+        // range's end; either ends a run.)
+        let mut next = first;
+        for &block in &open {
+            if block != next && run.is_some() {
+                step(&mut *g, &mut written, &mut run, next, false);
+            }
+            step(&mut *g, &mut written, &mut run, block, true);
+            next = block + 1;
+        }
+        if run.is_some() {
+            step(&mut *g, &mut written, &mut run, next, false);
+        }
+        return Some(written);
+    }
+    // The range's clean blocks, in order: read off the set in one pass,
+    // not looked up one block at a time. A frame asks about some 10 GB of
+    // view memory, 150,000 blocks, nearly all clean: the lookups were most
+    // of the 60-90 ms a frame of "guards" (run 54). What the loop adds to
+    // the set meanwhile is the block it stands at or ones before it.
+    let clean: Vec<usize> = g.clean.range(first..last).copied().collect();
+    if mode == 2 {
+        // `VICTORY_GUARD_OPEN=check`: the blocks the bits name as not clean are the ones the set leaves out.
+        let mut by_bits = Vec::new();
+        CLEAN_BITS.unset_in(first, last, &mut by_bits);
+        let mut held = clean.iter().copied().peekable();
+        let by_set: Vec<usize> = (first..last).filter(|&block| held.next_if_eq(&block).is_none()).collect();
+        GUARD_OPEN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GUARD_OPEN[1].fetch_add(by_bits.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        GUARD_OPEN[2].fetch_add((last - first) as u64, std::sync::atomic::Ordering::Relaxed);
+        if by_bits != by_set {
+            let n = GUARD_OPEN[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                let other = |a: &[usize], b: &[usize]| a.iter().find(|block| !b.contains(block)).map(|&block| block * BLOCK);
+                tracing::warn!(
+                    "VICTORY_GUARD_OPEN=check: the bits and the set name different blocks as not clean in {start:#x}..{end:#x}: \
+                     {} by the bits, {} by the set; the first only the bits name {:#x?}, the first only the set names {:#x?} \
+                     ({n} such askings so far)",
+                    by_bits.len(),
+                    by_set.len(),
+                    other(&by_bits, &by_set),
+                    other(&by_set, &by_bits)
+                );
+            }
+        }
+    }
+    if clean.len() == last - first {
+        // Nothing written, mapped or new since the range was last taken.
+        return Some(written);
+    }
+    let mut next_clean = 0;
+    for block in first..=last {
+        while next_clean < clean.len() && clean[next_clean] < block {
+            next_clean += 1;
+        }
+        let is_clean = next_clean < clean.len() && clean[next_clean] == block;
+        step(&mut *g, &mut written, &mut run, block, block < last && !is_clean);
     }
     Some(written)
 }
@@ -2521,6 +2720,8 @@ fn install() {
     // The switch is read here, not first in the handler ([`open`] asks
     // it): reading the environment allocates.
     light_kept();
+    // (So is `VICTORY_GUARD_OPEN`: the handler opens blocks, and their bits go with them.)
+    guard_open_mode();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
@@ -3678,5 +3879,121 @@ mod mapping_tests {
         drop(changing);
         reader.join().unwrap();
         assert!(read.load(Ordering::SeqCst));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod guard_open_tests {
+    use super::{BLOCK, Bits, CLEAN_BITS, GUARD_OPEN, PAGE, TEST_GUARD_OPEN, guard, title_memory_remapped};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// The blocks without a bit are found in order, over words and pieces of the bits, as a set says they are.
+    #[test]
+    fn the_blocks_without_a_bit_are_the_ones_not_set() {
+        let bits = Box::new(Bits::new());
+        let mut set = std::collections::BTreeSet::new();
+        // A range across two words, one across two pieces of 4 GiB (65,536 blocks each), and a block far away.
+        let spans = [(100usize, 300usize), (65_536 * 3 - 70, 65_536 * 3 + 90), (1usize << 30, (1 << 30) + 1)];
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for turn in 0..4000 {
+            let (first, last) = spans[turn % 3];
+            let block = first + (next() as usize) % (last - first);
+            if next() % 3 == 0 {
+                bits.clear(block);
+                set.remove(&block);
+            } else {
+                bits.set(block);
+                set.insert(block);
+            }
+            if turn % 50 == 0 {
+                for &(first, last) in &spans {
+                    for (a, b) in [(first, last), (first + 7, last - 3), (first.saturating_sub(40), last + 40)] {
+                        if a >= b {
+                            continue;
+                        }
+                        let mut unset = Vec::new();
+                        bits.unset_in(a, b, &mut unset);
+                        let model: Vec<usize> = (a..b).filter(|block| !set.contains(block)).collect();
+                        assert_eq!(unset, model, "blocks {a}..{b} at turn {turn}");
+                    }
+                }
+            }
+        }
+        let mut none = Vec::new();
+        bits.unset_in(500, 500, &mut none);
+        assert!(none.is_empty());
+    }
+
+    /// The guards asked about a view by each way give the same written pages after the same writes; with `=check`
+    /// the bits name the blocks the set names, and a bit that is wrong is counted.
+    #[test]
+    fn an_asking_by_the_open_blocks_finds_what_the_walk_of_all_finds() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+        const BLOCKS: usize = 200;
+        let mut answers: Vec<Vec<Option<Vec<usize>>>> = Vec::new();
+        for mode in [0u8, 2, 1] {
+            TEST_GUARD_OPEN.set(Some(mode));
+            // SAFETY: a pagefile section of `BLOCKS` blocks, mapped read-write.
+            let view = unsafe {
+                let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * BLOCK) as u32, std::ptr::null());
+                assert!(!section.is_null());
+                MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCKS * BLOCK).Value as usize
+            };
+            assert_ne!(view, 0);
+            let write = |block: usize| {
+                // SAFETY: a byte of our view; a block the guards made read-only is opened by their handler.
+                unsafe { ((view + block * BLOCK + 9) as *mut u8).write_volatile(block as u8) };
+            };
+            let pages = |blocks: &[usize]| Some(blocks.iter().map(|b| view / PAGE + b).collect::<Vec<usize>>());
+            let differing = GUARD_OPEN[3].load(Relaxed);
+            let mut got = Vec::new();
+            // All of it is new to the guards; then nothing is.
+            got.push(guard(view, view + BLOCKS * BLOCK));
+            assert_eq!(got[0], pages(&(0..BLOCKS).collect::<Vec<_>>()));
+            got.push(guard(view, view + BLOCKS * BLOCK));
+            assert_eq!(got[1], pages(&[]));
+            // Blocks apart, blocks in a row, the first and the last, across a word of the bits.
+            for block in [2, 5, 62, 63, 64, 65, 130, BLOCKS - 1] {
+                write(block);
+            }
+            got.push(guard(view, view + BLOCKS * BLOCK));
+            assert_eq!(got[2], pages(&[2, 5, 62, 63, 64, 65, 130, BLOCKS - 1]));
+            // A part of the view: what was written outside it stays for the asking that holds it.
+            for block in [0, 70, 71, 150] {
+                write(block);
+            }
+            got.push(guard(view + 60 * BLOCK, view + 100 * BLOCK));
+            assert_eq!(got[3], pages(&[70, 71]));
+            got.push(guard(view, view + BLOCKS * BLOCK));
+            assert_eq!(got[4], pages(&[0, 150]));
+            got.push(guard(view, view + BLOCKS * BLOCK));
+            assert_eq!(got[5], pages(&[]));
+            if mode == 2 {
+                assert_eq!(GUARD_OPEN[3].load(Relaxed), differing, "the bits name the blocks the set names");
+                // A bit made wrong by hand: the asking still goes by the set, and the difference is counted.
+                CLEAN_BITS.clear(view / BLOCK + 33);
+                assert_eq!(guard(view, view + BLOCKS * BLOCK), pages(&[]));
+                assert_eq!(GUARD_OPEN[3].load(Relaxed), differing + 1);
+                CLEAN_BITS.set(view / BLOCK + 33);
+            }
+            answers.push(got);
+            // SAFETY: our view.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+            title_memory_remapped(view, BLOCKS * BLOCK);
+            let mut left = Vec::new();
+            CLEAN_BITS.unset_in(view / BLOCK, view / BLOCK + BLOCKS, &mut left);
+            assert_eq!(left.len(), BLOCKS, "no bit is left for memory the runtime remapped");
+        }
+        // (Page numbers are of each run's own view: the runs are held against what they should find above.)
+        assert_eq!(answers.len(), 3);
+        TEST_GUARD_OPEN.set(None);
     }
 }
