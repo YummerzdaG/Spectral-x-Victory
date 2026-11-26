@@ -3099,7 +3099,8 @@ struct Sent {
     number: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
-    /// Title-memory ranges written when its shader textures are copied back.
+    /// Title-memory ranges written when its shader textures are copied back,
+    /// and its texture read-backs ([`read_back_ranges`]).
     texture_back_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -3133,6 +3134,11 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Of `written`, what the flights copy textures into (the title's
+    /// read-backs and [`crate::texback`]), likewise: it is there once they are
+    /// settled, and in no host copy, so a refresh of one now would take the
+    /// bytes from before and keep them (after proneonn/Vertex 43926ddad1).
+    backs: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -3159,6 +3165,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    backs: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -3259,14 +3266,51 @@ fn flying() -> bool {
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
-    let written = {
+    let (written, backs) = {
         let line = line();
         if line.written.is_empty() {
             return None;
         }
-        line.written.clone()
+        (line.written.clone(), line.backs.clone())
     };
-    blocked_by(&written, runs, true)
+    blocked_by(&written, runs, true).or_else(|| refreshes(&backs, runs).then_some(WHY_READ))
+}
+
+/// Whether a flight's texture read-backs block what is sent ahead of it
+/// (`VICTORY_READ_BACKS_BLOCK=0`: they do not, as before; after
+/// proneonn/Vertex 43926ddad1). With submissions sent ahead (`VICTORY_RELAY`,
+/// `VICTORY_LATE_WAIT_LISTS`) the title memory a flight copies textures into
+/// was not among what the next submission may not read: a buffer copy,
+/// constants or a host copy taken from it had the bytes from before.
+fn read_backs_block() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACKS_BLOCK").is_none_or(|v| v != "0"))
+}
+
+/// Whether `runs` bring host copies up to date from any of `ranges`.
+fn refreshes(ranges: &[(usize, usize)], runs: &[&HostList]) -> bool {
+    !ranges.is_empty()
+        && runs.iter().any(|list| {
+            list.deferred().copies.iter().any(|step| match step {
+                Step::Refresh(_, at, len) => touches(ranges, *at, *at + *len),
+                _ => false,
+            })
+        })
+}
+
+/// The title memory `list`'s texture read-backs write once it has run
+/// (none with `VICTORY_READ_BACKS_BLOCK=0`).
+fn read_back_ranges(list: &HostList) -> Vec<(usize, usize)> {
+    if !read_backs_block() {
+        return Vec::new();
+    }
+    list.deferred().backs.iter().map(|&(_, at, shape)| back_range(at, shape)).collect()
+}
+
+/// The title memory a read-back of `rows` rows of `row` bytes, `pitch` apart,
+/// writes from `at`: from the first byte to the last row's end.
+fn back_range(at: usize, [row, rows, pitch]: [usize; 3]) -> (usize, usize) {
+    (at, at + rows.saturating_sub(1) * pitch + row)
 }
 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
@@ -5943,6 +5987,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                backs,
                 lists,
                 settling,
                 poke,
@@ -5956,14 +6001,18 @@ impl Host {
             written.clear();
             *lists = 0;
             let mut ranges = Vec::new();
+            let mut textures = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
                     ranges.extend(flight.texture_back_ranges.iter().copied());
+                    textures.extend(flight.texture_back_ranges.iter().copied());
                 }
             }
             join_ranges(written, ranges);
+            backs.clear();
+            join_ranges(backs, textures);
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -6163,7 +6212,7 @@ impl Host {
         let told = !sent.writes.is_empty();
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, backs, lists: flying, target, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6171,6 +6220,7 @@ impl Host {
                     .flat_map(|(_, ranges)| ranges.iter().copied())
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
+            join_ranges(backs, sent.texture_back_ranges.iter().copied());
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6214,7 +6264,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, backs, lists: flying, target, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -6222,6 +6272,7 @@ impl Host {
                     .flat_map(|(_, ranges)| ranges.iter().copied())
                     .chain(sent.texture_back_ranges.iter().copied()),
             );
+            join_ranges(backs, sent.texture_back_ranges.iter().copied());
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -6279,6 +6330,7 @@ impl Host {
                 }
                 line.settling = true;
                 line.written.clear();
+                line.backs.clear();
                 line.lists = 0;
                 std::mem::take(&mut line.line)
             };
@@ -6421,7 +6473,7 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none() && !refreshes(&line.backs, runs));
             } else {
                 self.settle(&mut submitted, why);
             }
@@ -6561,6 +6613,7 @@ impl Host {
             let mut texture_back_ranges = Vec::new();
             for list in runs {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
+                texture_back_ranges.extend(read_back_ranges(list));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
             submission_us(0, (prepared - started).saturating_sub(settled).as_micros() as u64);
@@ -11089,5 +11142,23 @@ mod card_constants {
         list.close();
         host.execute(&[&list]);
         list.reset();
+    }
+}
+
+#[cfg(test)]
+mod read_back_tests {
+    use super::{back_range, touches};
+
+    #[test]
+    fn a_read_back_covers_its_rows_and_nothing_past_the_last() {
+        // 4 rows of 256 bytes, 1 KiB apart: up to the last row's end.
+        assert_eq!(back_range(0x1000, [256, 4, 1024]), (0x1000, 0x1000 + 3 * 1024 + 256));
+        // One row: its bytes.
+        assert_eq!(back_range(0x2000, [64, 1, 4096]), (0x2000, 0x2040));
+        // No rows counts one row's bytes (a read-back has at least one).
+        assert_eq!(back_range(0x3000, [64, 0, 64]), (0x3000, 0x3040));
+        let ranges = [back_range(0x1000, [256, 4, 1024])];
+        assert!(touches(&ranges, 0x1000 + 3 * 1024, 0x1000 + 3 * 1024 + 8));
+        assert!(!touches(&ranges, 0x1000 + 3 * 1024 + 256, 0x1000 + 4 * 1024));
     }
 }
