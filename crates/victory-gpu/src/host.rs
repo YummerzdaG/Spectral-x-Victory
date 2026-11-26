@@ -3974,6 +3974,14 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    if crate::residency::on() {
+        let [passes, textures] = crate::residency::HELD.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            passes,
+            textures,
+            "texture passes and textures held back for want of commit (VICTORY_LOW_COMMIT=1), since the last line"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -8384,6 +8392,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }

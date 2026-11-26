@@ -2072,6 +2072,12 @@ impl State {
                 host.texture_slots_waiting(frame);
             }
         }
+        // Too little left to commit, or an upload just refused for want of
+        // memory (`VICTORY_LOW_COMMIT=1`): the slots stay due.
+        if !crate::residency::admit_texture_pass() {
+            crate::residency::HELD[0].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let (due, census) = host.texture_slots_due(frame, if light { 512 } else { 4096 });
         if !light {
             HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
@@ -2146,6 +2152,10 @@ impl State {
         let mut looked = 0;
         for (at, &(index, write)) in due.iter().enumerate() {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+                break;
+            }
+            if !crate::residency::admit_texture_pass() {
+                crate::residency::HELD[1].fetch_add((due.len() - at) as u64, Ordering::Relaxed);
                 break;
             }
             if ahead > 0 && room {
