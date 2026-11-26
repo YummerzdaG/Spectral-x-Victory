@@ -85,6 +85,18 @@ pub(crate) struct HostHeap {
     /// one of them stood in the queue of textures picked by index, ahead
     /// of or behind the ones shaders do pick by index.
     tabled: Vec<std::sync::atomic::AtomicU32>,
+    /// Per title slot: when its view was made stale while it showed a texture (tenths of a
+    /// second, plus one; 0: it was not, or it has been made again since), and the slots so
+    /// marked in the order they were, with that time and the view's key
+    /// ([`HostHeap::stale_kept`]; after Neptune VE 2026-11-25l).
+    stale_at: Vec<std::sync::atomic::AtomicU32>,
+    /// Per block of [`TABLED_BLOCK`] title slots: the frame a table was last made in it (as
+    /// [`HostHeap::tabled`] stamps it), and how many of its slots were a table's at some time
+    /// (up to the block's size). A block of the ring of per-draw tables fills up; one of slots
+    /// shaders pick by index holds a few at most (after Neptune VE).
+    tabled_blocks: Vec<std::sync::atomic::AtomicU32>,
+    tabled_ever: Vec<std::sync::atomic::AtomicU8>,
+    stale_line: Mutex<std::collections::VecDeque<(u32, u32, u64)>>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
@@ -126,6 +138,22 @@ pub(crate) fn first_viewed(start: u64) -> Option<u32> {
 /// whose first level with memory changed since a texture pass last took
 /// them ([`HostHeap::texture_views_remade`]).
 static RESHOWN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Since the start, of [`HostHeap::texture_views_remade`]: view slots made
+/// again, those of them made while a submission was in flight, and passes
+/// put off because one was (`VICTORY_VIEWS_REMADE_QUIET=1`).
+static VIEWS_REMADE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether view slots of textures with levels on demand are made again
+/// only while no submission is in flight (`VICTORY_VIEWS_REMADE_QUIET=1`;
+/// off by default: at every texture pass, as before). A texture then
+/// shows its new level a pass or more later. After fork pull request
+/// #1219, whose author lost the device with slots rewritten under lists
+/// already sent; whether that is behind the losses here is not known.
+fn views_remade_quiet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_REMADE_QUIET").is_some_and(|v| v == "1"))
+}
 
 /// The first level with memory of the placed texture at `start` changed:
 /// its slots are made again at the next texture pass.
@@ -533,6 +561,17 @@ const TABLED_GRACE: u64 = 8;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// The slots of a block of [`HostHeap::tabled_blocks`] (after Neptune VE).
+const TABLED_BLOCK: u32 = 64;
+
+/// Whether the pass over records copied in as bytes also leaves to their draws the slots of
+/// blocks where tables were made lately (`VICTORY_HEAP_SYNC_BLOCKS=1`; off by default here, on in
+/// Neptune VE): see [`HostHeap::left_to_draws`].
+fn heap_sync_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").is_some_and(|v| v == "1"))
+}
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -1014,6 +1053,16 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
+            stale_at: (0..if sampler { 0 } else { count })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            stale_line: Mutex::default(),
+            tabled_blocks: (0..if sampler { 0 } else { count / TABLED_BLOCK + 1 })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            tabled_ever: (0..if sampler { 0 } else { count / TABLED_BLOCK + 1 })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -1303,6 +1352,9 @@ impl HostHeap {
             Ok("count") => 1,
             _ => 2,
         });
+        if !self.sampler {
+            self.stale_expire();
+        }
         if mode == 0 || self.sampler {
             return;
         }
@@ -1574,7 +1626,22 @@ impl HostHeap {
     const WAITING_A_PASS: usize = 128;
 
     pub(crate) fn texture_views_remade(&self) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
         if self.sampler {
+            return 0;
+        }
+        // The slots made again here are live slots of the heap the card
+        // reads, and the making is the layer's own, at a moment the title
+        // knows nothing of: a list already sent may be reading a slot while
+        // it is written (Direct3D 12 asks that a descriptor a submitted
+        // list reads is left alone until the list has run). Counted always;
+        // with `VICTORY_VIEWS_REMADE_QUIET=1` the pass is put off while a
+        // submission is in flight, and what is due stays due.
+        let flying = crate::host::submissions_in_flight();
+        if flying > 0 && views_remade_quiet() {
+            if !RESHOWN.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                VIEWS_REMADE[2].fetch_add(1, Relaxed);
+            }
             return 0;
         }
         let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1602,6 +1669,21 @@ impl HostHeap {
                 remade += 1;
             }
         }
+        let before = VIEWS_REMADE[0].fetch_add(remade as u64, Relaxed);
+        if flying > 0 {
+            VIEWS_REMADE[1].fetch_add(remade as u64, Relaxed);
+        }
+        // Said at every 1,024 slots made again.
+        if (before + remade as u64) / 1024 != before / 1024 {
+            tracing::info!(
+                "view slots of textures with levels on demand made again, since the start: {}, {} of them while a submission was in flight \
+                 (a list already sent may have been reading the slot); {} passes put off for that (VICTORY_VIEWS_REMADE_QUIET=1: {})",
+                before + remade as u64,
+                VIEWS_REMADE[1].load(Relaxed),
+                VIEWS_REMADE[2].load(Relaxed),
+                if views_remade_quiet() { "on" } else { "off" }
+            );
+        }
         remade
     }
 
@@ -1617,6 +1699,80 @@ impl HostHeap {
         self.unmake(&mut made, index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    /// Slot `index`, whose placed texture view a newer view of other memory there made stale
+    /// ([`Spans`]): if it shows a texture, it goes on showing it, counted as not made, for
+    /// [`stale_keep_ms`]; true then. The caller holds `made`.
+    ///
+    /// A view is made stale by any newer view whose levels would reach into its memory, and
+    /// that is often no word against it: the title keeps a texture's small levels and puts
+    /// another texture where the large ones would lie, and the first one's view still
+    /// describes all of them. Neptune VE counted 72,347 slots made stale so in 280 s, 19,724 of
+    /// them of memory no other view describes, found by the look over the heap
+    /// ([`HostHeap::texture_sweep`]) and uploaded again up to three seconds later: black until
+    /// then. Counted as not made, the look and the queue find such a slot as before and its
+    /// texture is brought up to date under the picture it shows. One that stays stale is made
+    /// null when the time is up ([`HostHeap::stale_expire`]), and lets go of its host copy
+    /// then. Hand port from Neptune VE 2026-11-25l (descriptor/host.rs).
+    fn stale_kept(&self, made: &mut [u64], index: u32) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let ms = stale_keep_ms();
+        let Some(at) = self.stale_at.get(index as usize) else {
+            return false;
+        };
+        let key = made.get(index as usize).copied().unwrap_or(0);
+        if ms == 0 || key == 0 || !view_at(key as u32, (key >> 32) as u32).as_ref().is_some_and(shows_texture) {
+            return false;
+        }
+        if self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_none_or(|k| k.is_none()) {
+            return false;
+        }
+        made[index as usize] = 0;
+        let tick = (crate::host::now_ms() / 100) as u32 + 1;
+        at.store(tick, Relaxed);
+        self.stale_line.lock().unwrap_or_else(|e| e.into_inner()).push_back((index, tick, key));
+        STALE_KEPT[0].fetch_add(1, Relaxed);
+        true
+    }
+
+    /// The slots kept past their view ([`HostHeap::stale_kept`]) whose time is up and that
+    /// were not made again: null now, as they would have been at once.
+    pub(crate) fn stale_expire(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let keep = (stale_keep_ms() / 100) as u32;
+        if keep == 0 {
+            return;
+        }
+        let now = (crate::host::now_ms() / 100) as u32 + 1;
+        let due: Vec<(u32, u32, u64)> = {
+            let mut line = self.stale_line.lock().unwrap_or_else(|e| e.into_inner());
+            let n = line.iter().take_while(|&&(_, tick, _)| now.saturating_sub(tick) >= keep).count();
+            line.drain(..n).collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        for (index, tick, key) in due {
+            let Some(at) = self.stale_at.get(index as usize) else {
+                continue;
+            };
+            // Marked again later, or made again: not this entry's.
+            if at.load(Relaxed) != tick {
+                continue;
+            }
+            at.store(0, Relaxed);
+            if made.get(index as usize).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => null_for(&view, self.cpu(index)),
+                None => null_view(self.cpu(index)),
+            }
+            self.keep(index, None);
+            STALE_KEPT[1].fetch_add(1, Relaxed);
+        }
     }
 
     /// Makes host slot `index` null again, as it is before its view is
@@ -1651,7 +1807,18 @@ impl HostHeap {
             return;
         };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        if let Some(block) = self.tabled_blocks.get((index / TABLED_BLOCK) as usize)
+            && block.load(Relaxed) != now
+        {
+            block.store(now, Relaxed);
+        }
         let old = stamp.load(Relaxed);
+        if old == 0
+            && let Some(ever) = self.tabled_ever.get((index / TABLED_BLOCK) as usize)
+            && ever.load(Relaxed) < TABLED_BLOCK as u8
+        {
+            ever.fetch_add(1, Relaxed);
+        }
         if !read {
             if old & !TABLED_READ != now {
                 stamp.store(now, Relaxed);
@@ -1673,6 +1840,36 @@ impl HostHeap {
     /// Whether title slot `index` was a table's within the last
     /// [`TABLED_FRAMES`] frames before `frame` (never, if such slots are
     /// to be queued as any other).
+    fn left_to_draws(&self, index: u32, frame: u64) -> bool {
+        // Whether the pass over records copied in as bytes leaves title slot `index` to its
+        // draws: a table's slot lately ([`HostHeap::tabled_lately`]), or, with
+        // `VICTORY_HEAP_SYNC_BLOCKS=1`, a slot in a block of [`TABLED_BLOCK`] slots where tables
+        // were made lately that was a table's at some time, or any slot of such a block three
+        // quarters of whose slots were tables' (the ring of per-draw tables).
+        //
+        // After Neptune VE 2026-11-25l: the title writes tables for draws that are not drawn
+        // (the ray-tracing structure builder's dispatches above all, some 2,000 a frame, dropped
+        // while the builder is off), in the same ring as every other draw's. No draw made their
+        // tables, so their slots were "not a table's lately" and 8,400 to 10,300 records a frame
+        // were mirrored, nearly all in slots a table had read at some time. A slot shaders pick
+        // by index was never a table's, and is mirrored as before (unless its block is the ring's).
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.tabled_lately(index, frame) {
+            return true;
+        }
+        if !tabled_out() || !heap_sync_blocks() {
+            return false;
+        }
+        let block = (index / TABLED_BLOCK) as usize;
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let stamp = self.tabled_blocks.get(block).map_or(0, |b| b.load(Relaxed));
+        if stamp == 0 || u64::from(now.wrapping_sub(stamp)) > TABLED_FRAMES {
+            return false;
+        }
+        self.tabled_stamp(index) != 0
+            || self.tabled_ever.get(block).is_some_and(|e| u32::from(e.load(Relaxed)) >= TABLED_BLOCK * 3 / 4)
+    }
+
     fn tabled_lately(&self, index: u32, frame: u64) -> bool {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
@@ -1704,6 +1901,9 @@ impl HostHeap {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
+                if !seen {
+                    FRESH_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 0
             };
             textures.written(index, frame, due, seen);
@@ -1871,6 +2071,14 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        // Made again: no longer one kept past its view ([`HostHeap::stale_kept`]).
+        if resource.is_some()
+            && let Some(at) = self.stale_at.get(index as usize)
+            && at.load(std::sync::atomic::Ordering::Relaxed) != 0
+        {
+            at.store(0, std::sync::atomic::Ordering::Relaxed);
+            STALE_KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             // A running submission may still read the old resource through
@@ -1991,7 +2199,7 @@ impl HostHeap {
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
-            SizeInBytes: constant_size(size),
+            SizeInBytes: constant_view_size(size),
         };
         // SAFETY: a slot of our heap; the memory is the caller's.
         unsafe {
@@ -2034,7 +2242,7 @@ impl HostHeap {
         // made and brought up to date once more by the pass over buffer
         // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
         // are mirrored too, as in run 200.
-        if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
+        if !sync_tables() && self.left_to_draws(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -2087,6 +2295,7 @@ impl HostHeap {
         let (frame, tables) = (crate::frame::current(), sync_tables());
         let mut looked = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
+        let walking = std::time::Instant::now();
         {
             let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             if copied.is_empty() {
@@ -2116,7 +2325,7 @@ impl HostHeap {
                 }
                 // A table's slot lately: left to its draws, and looked at
                 // again next time.
-                if !tables && self.tabled_lately(index as u32, frame) {
+                if !tables && self.left_to_draws(index as u32, frame) {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
@@ -2124,9 +2333,12 @@ impl HostHeap {
                 due.push((index as u32, handle));
             }
         }
+        let making = std::time::Instant::now();
         for &(index, handle) in &due {
             self.mirror(index, handle, false);
         }
+        super::SYNC_PARTS[2].fetch_add((making - walking).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        super::SYNC_PARTS[3].fetch_add(making.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         (looked, due.len() as u64)
     }
 
@@ -2217,7 +2429,7 @@ impl HostHeap {
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
             for stale in self.note_buffer(index, Some(&view), for_draw) {
-                if stale != index {
+                if stale != index && !self.stale_kept(&mut made, stale) {
                     self.unmake(&mut made, stale);
                 }
             }
@@ -2237,12 +2449,24 @@ impl HostHeap {
             // one and uploads what it shows. Made null here, the texture
             // read as nothing for as long as it waited in the queue, every
             // time it got sharper.
-            if later
-                && keep_views()
-                && view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32)
-                    .is_some_and(|old| same_placed_texture(&old, &view))
-            {
-                KEPT_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            //
+            // And a view of another texture (`VICTORY_KEEP_OTHER_VIEWS=1`; after Neptune VE
+            // 2026-11-25l): the title streams a material's texture in as a new texture at
+            // another address and writes the slot with it (and with the small one again when
+            // it lets the large one go). The slot read as nothing from that write until the
+            // texture pass had uploaded the new texture: a torso, a wall, a building black,
+            // then back. What the slot keeps showing is the host copy it holds; the copy lives
+            // as long as the slot does.
+            let old = view_at(made[index as usize] as u32, (made[index as usize] >> 32) as u32);
+            let same = old.as_ref().is_some_and(|old| same_placed_texture(old, &view));
+            let marked = self.stale_at.get(index as usize).is_some_and(|at| at.load(std::sync::atomic::Ordering::Relaxed) != 0);
+            let other = !same
+                && keep_other_views()
+                && shows_texture(&view)
+                && (marked || old.as_ref().is_some_and(shows_texture))
+                && self.kept.lock().unwrap_or_else(|e| e.into_inner()).get(index as usize).is_some_and(|k| k.is_some());
+            if later && keep_views() && (same || other) {
+                if same { &KEPT_VIEWS } else { &KEPT_OTHER_VIEWS }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Some(view);
             }
             made[index as usize] = if later { 0 } else { key };
@@ -2644,14 +2868,6 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .is_some_and(|end| end <= width)
 }
 
-/// The bytes of a constant buffer view of `size` bytes: whole 256s, and at
-/// most the 64 KiB a shader can index. The host removes the device for a
-/// larger one, and the title's heap holds old views of any size in slots it
-/// does not use.
-fn constant_size(size: u32) -> u32 {
-    size.min(64 << 10).next_multiple_of(256)
-}
-
 /// How many of `count` elements of `element` bytes from `first` on lie in
 /// `width` bytes: the console lets a view reach past its buffer's end, the
 /// host refuses one. A view with no element inside keeps its count (and is
@@ -3024,6 +3240,25 @@ fn twin_uav(
     Some(desc)
 }
 
+/// The size of a constant buffer view the host takes: 256-byte steps, and
+/// at most 4,096 vectors (65,536 bytes, `D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT`).
+/// The title names constant views of more (one of 1,306,368 bytes, in the
+/// world); `CreateConstantBufferView` with such a size is an invalid call,
+/// and NVIDIA removes the device for it (`DXGI_ERROR_INVALID_CALL`), in
+/// the frame the view is made. A shader reads at most 4,096 vectors through
+/// a constant view, so nothing it can read is lost.
+fn constant_view_size(size: u32) -> u32 {
+    const MOST: u32 = 4096 * 16;
+    // The cap before the rounding (fork pull request #1206): a size within
+    // 255 of the largest number would round past it, to 0 in a release
+    // build, and a view of no bytes be made with no line said.
+    if size > MOST {
+        once!(size, "a constant buffer view over 64 KiB, made 64 KiB (the host takes no more)");
+        return MOST;
+    }
+    size.max(1).next_multiple_of(256)
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
@@ -3042,7 +3277,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
             let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
                 BufferLocation: gpu,
-                SizeInBytes: constant_size(size),
+                SizeInBytes: constant_view_size(size),
             };
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
@@ -3353,6 +3588,45 @@ fn host_copy_first(view: &View) {
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Texture slots the title wrote since the last pass over textures picked by index (the
+/// passes that catch up within a frame, `draw.rs` `catch_up_ms`; after Neptune VE).
+pub(crate) static FRESH_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes of a slot with a view of another texture than the one it showed, since the start:
+/// the slot kept showing the old texture until the new one was made (after Neptune VE).
+pub(crate) static KEPT_OTHER_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a slot written with a view of another texture keeps showing the one it showed until
+/// the new one is made (`VICTORY_KEEP_OTHER_VIEWS=1`; off by default here, on in Neptune VE).
+fn keep_other_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_OTHER_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the view is a shader's view of a texture: one the title placed in memory, or a
+/// texture object (after Neptune VE).
+fn shows_texture(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    match view {
+        View::Placed(false, resource, _) => resource[0] != BUFFER,
+        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        _ => false,
+    }
+}
+
+/// Since the start: slots that went on showing their texture when their view was made stale
+/// ([`HostHeap::stale_kept`]), those made null when their time was up, and those made again
+/// before (after Neptune VE).
+pub(crate) static STALE_KEPT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// How long a slot made stale goes on showing its texture (`VICTORY_STALE_KEEP_MS`; unset or
+/// 0: null at once, as before; Neptune VE uses 10,000). The look over the heap takes some
+/// three seconds for a round and the queue its own time after that.
+fn stale_keep_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_STALE_KEEP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// Whether a slot written with another view of the placed texture it
 /// shows keeps showing the old one until the new is made;
 /// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
@@ -3634,6 +3908,19 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// A constant view is made in 256-byte steps and at most 64 KiB, the
+    /// most the host takes (a larger size removes the device on NVIDIA).
+    #[test]
+    fn constant_views_are_at_most_64_kib() {
+        assert_eq!(constant_view_size(16), 256);
+        assert_eq!(constant_view_size(256), 256);
+        assert_eq!(constant_view_size(65_536), 65_536);
+        assert_eq!(constant_view_size(1_306_368), 65_536);
+        assert_eq!(constant_view_size(65_537), 65_536);
+        assert_eq!(constant_view_size(u32::MAX), 65_536);
+        assert_eq!(constant_view_size(u32::MAX - 100), 65_536);
+    }
+
     /// A null texture UAV keeps the title's dimension (3D for the world's
     /// wind field), and is 2D when the title names none.
     #[test]
@@ -3760,11 +4047,8 @@ mod tests {
     /// slot written again meanwhile is dropped.
     #[test]
     fn constant_views_are_whole_and_at_most_64_kib() {
-        assert_eq!(constant_size(1), 256);
-        assert_eq!(constant_size(256), 256);
-        assert_eq!(constant_size(65_536), 65_536);
-        assert_eq!(constant_size(969_472), 65_536);
-        assert_eq!(constant_size(u32::MAX), 65_536);
+        assert_eq!(constant_view_size(1), 256);
+        assert_eq!(constant_view_size(969_472), 65_536);
     }
 
     #[test]
