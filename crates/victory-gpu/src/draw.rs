@@ -24,6 +24,80 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+/// A stage's descriptor tables as its used-resource list declares them,
+/// worked out once when the shader is translated (after codec-d/cool_fox
+/// e05d4633a0): per root slot its entries in declaration order, whether one
+/// is constants or unordered access, the farthest entry, the views the
+/// shader picks by index from it, and descriptor number -> first
+/// declaration. A draw read all of that from the list again for every table
+/// (filters, collects and searches; ~4,800 draws a frame in the cell).
+/// `VICTORY_TABLE_PLAN=0`: as before ([`State::tables`]).
+pub(crate) struct TablePlan {
+    groups: Vec<TableGroup>,
+    /// The table entries in declaration order: (group, entry in it).
+    direct: Vec<(usize, usize)>,
+}
+
+struct TableGroup {
+    slot: u8,
+    has_cbv: bool,
+    max_dword: u32,
+    entries: Vec<UsedResource>,
+    indexed: Vec<RootIndexedView>,
+    /// Descriptor number -> its first declaration among `entries`.
+    by_descriptor: Vec<(u32, usize)>,
+}
+
+impl TablePlan {
+    pub(crate) fn new(used: &[UsedResource], indexed: &[RootIndexedView]) -> Self {
+        let mut slots: Vec<u8> = used.iter().filter(|u| u.root == RootType::Table).map(|u| u.slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let mut groups: Vec<TableGroup> = slots
+            .iter()
+            .map(|&slot| TableGroup {
+                slot,
+                has_cbv: false,
+                max_dword: 0,
+                entries: Vec::new(),
+                indexed: indexed.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                by_descriptor: Vec::new(),
+            })
+            .collect();
+        let mut direct = Vec::new();
+        for &u in used.iter().filter(|u| u.root == RootType::Table) {
+            let g = slots.binary_search(&u.slot).expect("a slot of these declarations");
+            let group = &mut groups[g];
+            group.has_cbv |= u.kind == ResourceType::Cbv;
+            group.max_dword = group.max_dword.max(u.table_offset_dwords);
+            direct.push((g, group.entries.len()));
+            group.by_descriptor.push((u.table_offset_dwords / 8, group.entries.len()));
+            group.entries.push(u);
+        }
+        for group in &mut groups {
+            // (By the whole pair: the first declaration of each number stays.)
+            group.by_descriptor.sort_unstable();
+            group.by_descriptor.dedup_by_key(|d| d.0);
+        }
+        Self { groups, direct }
+    }
+}
+
+impl TableGroup {
+    /// The first entry declared for descriptor `k` of the table.
+    fn entry(&self, k: u32) -> Option<&UsedResource> {
+        let i = self.by_descriptor.binary_search_by_key(&k, |d| d.0).ok()?;
+        Some(&self.entries[self.by_descriptor[i].1])
+    }
+}
+
+/// `VICTORY_TABLE_PLAN=0`: a draw's tables worked out from the used-resource
+/// list each time, as before [`TablePlan`].
+fn table_plan_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_TABLE_PLAN").map_or(true, |v| v.trim() != "0"))
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -1262,7 +1336,11 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, compute);
+            let made = if table_plan_on() {
+                self.tables_planned(list, &t.tables, compute)
+            } else {
+                self.tables(list, &t.used, &t.host.root_indexed_views, compute)
+            };
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -3047,6 +3125,185 @@ impl State {
         made
     }
 
+    /// [`State::tables`] from the stage's [`TablePlan`]: the same tables,
+    /// made the same way (`VICTORY_TABLE_PLAN=0`: that one).
+    pub(crate) fn tables_planned(&mut self, list: &HostList, plan: &TablePlan, compute: bool) -> Vec<(u8, u32)> {
+        // Tables made afresh: one holding constants, or one reaching past a
+        // host heap smaller than the title's (the host's limit, 1,000,000
+        // views on NVIDIA): the title's slots there have no host slot of
+        // their own. (By the farthest entry: the others lie before it.)
+        let is_fresh = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let fresh = {
+            let past = |group: &TableGroup| -> bool {
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                    return false;
+                };
+                let Some(heap) = self.heap_of(table) else {
+                    return false;
+                };
+                let Some(host) = heap.host() else {
+                    return false;
+                };
+                let at = |dword: u32| heap.index(table + u64::from(dword) * 4);
+                match at(group.max_dword) {
+                    Some(index) => index >= host.count(),
+                    None => group
+                        .entries
+                        .iter()
+                        .any(|u| at(u.table_offset_dwords).is_some_and(|index| index >= host.count())),
+                }
+            };
+            let mut fresh = [0u64; 4];
+            for group in &plan.groups {
+                if group.has_cbv || past(group) {
+                    fresh[usize::from(group.slot / 64)] |= 1u64 << (group.slot % 64);
+                }
+            }
+            fresh
+        };
+        for &(g, e) in &plan.direct {
+            let group = &plan.groups[g];
+            if !is_fresh(&fresh, group.slot) {
+                self.table_entry(list, &group.entries[e], compute);
+            }
+        }
+        let mut made = Vec::new();
+        for group in plan.groups.iter().filter(|g| is_fresh(&fresh, g.slot)) {
+            let slot = group.slot;
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let entries = &group.entries;
+            let Some(heap) = self.heap_of(table) else {
+                continue;
+            };
+            if heap.samplers() || (table - heap.start) % 32 != 0 {
+                continue;
+            }
+            let Some(host) = heap.host() else {
+                continue;
+            };
+            let mut selected: Vec<u32> = group
+                .indexed
+                .iter()
+                .map(|index| {
+                    let constant = self.user_value(
+                        compute,
+                        index.constant_slot,
+                        RootType::Constants,
+                        index.constant_dword,
+                    );
+                    // The shader adds i32 byte offsets and shifts by 5.
+                    index.byte_offset.wrapping_add(constant << index.shift) / 32
+                })
+                .collect();
+            selected.sort_unstable();
+            selected.dedup();
+            let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
+            let last = table.checked_add(u64::from(n - 1) * 32);
+            if n > crate::descriptor::host::DYNAMIC
+                || last.and_then(|handle| heap.index(handle)).is_none()
+            {
+                once!(slot, n, "fresh descriptor table exceeds the available span");
+                continue;
+            }
+            // The table and what its entries hold (record words).
+            let key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for k in 0..n {
+                    let at = table + u64::from(k) * 32;
+                    // SAFETY: a descriptor slot in title memory.
+                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                }
+                (table, n, h.finish())
+            };
+            if let Some(&first) = self.fresh_tables.get(&key) {
+                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if let Some(view) = crate::descriptor::view(handle) {
+                        readable(list, u.kind, &view);
+                    }
+                }
+                for k in selected {
+                    if group.entry(k).is_some() {
+                        continue;
+                    }
+                    let handle = table + u64::from(k) * 32;
+                    if let Some(view) = crate::descriptor::view(handle)
+                        && let Some(kind) = view_kind(&view)
+                    {
+                        readable(list, kind, &view);
+                    }
+                }
+                made.push((slot, first * 32));
+                continue;
+            }
+            let Some(first) = host.dynamic(n) else {
+                // No room: the draw must not run with the title's own
+                // offsets (slots never made for it); `bind` drops it.
+                made.push((slot, u32::MAX));
+                continue;
+            };
+            self.fresh_tables.insert(key, first);
+            self.dynamic
+                .push((std::ptr::from_ref(heap) as usize, first, n));
+            // The title's own slots of this table: what the draw reads of
+            // them it brings up to date here, in the dynamic slots.
+            let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            // The whole range: a shader may index past the entries its
+            // used-resource list names (descriptor arrays).
+            for k in 0..n {
+                let index = first + k;
+                let used = group.entry(k);
+                match crate::descriptor::view(table + u64::from(k) * 32) {
+                    Some(View::Constant(address, size)) => {
+                        if let Some(gpu) = card_constant(list, address, size) {
+                            host.constant_at(index, gpu, size);
+                            continue;
+                        }
+                        let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                            host.make_null(index);
+                            continue;
+                        };
+                        list.defer_fill(to, address as *const u8, size as usize);
+                        host.constant_at(index, gpu, size);
+                    }
+                    Some(view) => {
+                        host.make_at(index, &view);
+                        let kind = used.map(|u| u.kind).or_else(|| {
+                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                        });
+                        if let Some(kind) = kind {
+                            readable(list, kind, &view);
+                        }
+                        // The title's slot is a table's: out of the queue
+                        // of textures picked by index if the draw read it
+                        // (its texture is up to date now), and made in
+                        // place as the texture pass would have made it,
+                        // for a shader that picks it by index all the same.
+                        if let Some(title) = title_first
+                            && crate::descriptor::host::is_texture_view(&view)
+                        {
+                            host.texture_slot_tabled(title + k, kind.is_some());
+                            if kind.is_some() {
+                                host.mirror(title + k, table + u64::from(k) * 32, true);
+                            }
+                        }
+                    }
+                    None => {
+                        host.make_null(index);
+                        if used.is_some() {
+                            once!(slot, "a table entry without a view");
+                        }
+                    }
+                }
+            }
+            made.push((slot, first * 32));
+        }
+        made
+    }
+
     /// The first draws, at debug level: what they bind and read
     /// (diagnostics builds).
     #[cfg(feature = "diagnostics")]
@@ -3983,6 +4240,46 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+#[cfg(test)]
+mod table_plan_tests {
+    use super::*;
+
+    fn entry(slot: u8, kind: ResourceType, root: RootType, dwords_at: u32) -> UsedResource {
+        UsedResource { kind, root, table_offset_dwords: dwords_at, lower_bound: 0, stride: 0, dwords: 8, user_data: 0, slot }
+    }
+
+    /// The plan holds what a draw read from the list for every table: the
+    /// table entries in declaration order, grouped by slot (slots in order),
+    /// constants and the farthest entry per group, the picked views per
+    /// group, and descriptor number -> its first declaration.
+    #[test]
+    fn a_plan_keeps_the_lists_tables_and_order() {
+        let used = [
+            entry(3, ResourceType::Srv, RootType::Table, 16),
+            entry(1, ResourceType::Cbv, RootType::Table, 0),
+            entry(3, ResourceType::Uav, RootType::Table, 0),
+            entry(2, ResourceType::Srv, RootType::Descriptor, 0),
+            entry(3, ResourceType::Srv, RootType::Table, 17),
+            entry(3, ResourceType::Srv, RootType::Table, 8),
+        ];
+        let picked = RootIndexedView { table_slot: 3, constant_slot: 0, constant_dword: 0, byte_offset: 0, shift: 5 };
+        let plan = TablePlan::new(&used, &[picked]);
+        assert_eq!(plan.groups.iter().map(|g| g.slot).collect::<Vec<_>>(), [1, 3]);
+        let order: Vec<UsedResource> = plan.direct.iter().map(|&(g, e)| plan.groups[g].entries[e]).collect();
+        let tables: Vec<UsedResource> = used.iter().copied().filter(|u| u.root == RootType::Table).collect();
+        assert_eq!(order, tables, "declaration order");
+        let (one, three) = (&plan.groups[0], &plan.groups[1]);
+        assert!(one.has_cbv && !three.has_cbv);
+        assert_eq!((one.max_dword, three.max_dword), (0, 17));
+        assert!(one.indexed.is_empty() && three.indexed == [picked]);
+        // Dwords 16 and 17 are both descriptor 2: the first declared one.
+        assert_eq!(three.entry(2).map(|u| u.table_offset_dwords), Some(16));
+        assert_eq!(three.entry(0).map(|u| u.kind), Some(ResourceType::Uav));
+        assert_eq!(three.entry(1).map(|u| u.table_offset_dwords), Some(8));
+        assert!(three.entry(3).is_none());
     }
 }
 
