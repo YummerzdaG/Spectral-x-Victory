@@ -75,7 +75,24 @@ pub(crate) fn on() -> bool {
 /// not there (and went to the kernel's copy), and the copies not tried in
 /// place because their source faulted lately ([`RECENT`]) or they were
 /// under [`LEAST`] bytes, since the last line.
-static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+///
+/// Each on a cache line of its own ([`Lined`]): every copy of every thread
+/// adds to one or two of them and reads [`EMPTIED`] and [`RECENT`], which
+/// would otherwise lie on the lines those additions keep taking away (a
+/// profile had the addition at 1.95 ms a frame). The same atomics with the
+/// same orderings; only where they lie differs.
+static COUNT: [Lined; 5] = [const { Lined(AtomicU64::new(0)) }; 5];
+
+/// A counter alone on its cache line (64 bytes, and as long).
+#[repr(align(64))]
+struct Lined(AtomicU64);
+
+impl std::ops::Deref for Lined {
+    type Target = AtomicU64;
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
+}
 
 /// The fewest bytes copied in place. A read of a byte or a word is how the
 /// layer ASKS whether a page is there (a texture's first page, a record):
