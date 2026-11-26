@@ -8542,6 +8542,11 @@ impl Meter {
                 crate::descriptor::host::STALE_KEPT[2].load(Ordering::Relaxed)
             );
             tracing::info!(
+                "passes over textures picked by index that caught up within a frame (VICTORY_TEXTURE_CATCH_UP_MS), since the start: {} in {:.1} ms",
+                crate::draw::EARLY_CATCH_UPS[0].load(Ordering::Relaxed),
+                crate::draw::EARLY_CATCH_UPS[1].load(Ordering::Relaxed) as f64 / 1e3
+            );
+            tracing::info!(
                 "copies left out since the start because both sides were one host texture: {}",
                 crate::list::SELF_COPIES.load(Ordering::Relaxed)
             );

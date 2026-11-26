@@ -1791,6 +1791,9 @@ impl HostHeap {
                 TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 frame + TABLED_GRACE
             } else {
+                if !seen {
+                    FRESH_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 0
             };
             textures.written(index, frame, due, seen);
@@ -3459,6 +3462,10 @@ fn host_copy_first(view: &View) {
 /// Writes of a slot with another view of the placed texture it showed,
 /// since the start: the slot kept showing the old view.
 pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Texture slots the title wrote since the last pass over textures picked by index (the
+/// passes that catch up within a frame, `draw.rs` `catch_up_ms`; after Neptune VE).
+pub(crate) static FRESH_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Writes of a slot with a view of another texture than the one it showed, since the start:
 /// the slot kept showing the old texture until the new one was made (after Neptune VE).
