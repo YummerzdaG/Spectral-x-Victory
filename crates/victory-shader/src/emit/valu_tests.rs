@@ -1776,3 +1776,221 @@ fn legacy_mad_fuses_its_product_and_flushes_its_sources() {
     });
 }
 
+
+/// `VICTORY_D16_BITS`: a d16 load through a typed view at a place that is no
+/// halves place (the program also loads whole floats through it) goes the
+/// float way, and with the switch the bit patterns an integer view hands
+/// over keep their low 16 bits: up to 0xFFFF (an unsigned or non-negative
+/// value) and from 0xFFFF8000 (a negative one, sign-extended). Without the
+/// switch those read as 0 (and a not-a-number). Every other value is
+/// converted to a half exactly as without the switch.
+///
+/// The view here is a 32-bit float one, so the load hands on every pattern
+/// as it is with no mismatch between the view and the load: the patterns
+/// stand for what an integer view gives the host.
+#[test]
+fn a_d16_load_keeps_an_integers_bits_with_d16_bits_and_converts_numbers_either_way() {
+    use super::host::Stride;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
+    /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
+    const fn mubuf_idxen(op: u32, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
+        [
+            0x38 << 26 | op << 18 | 1 << 13,
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+        ]
+    }
+    const LOAD_XYZW: u32 = 0x03;
+    const LOAD_D16_XYZW: u32 = 0x83;
+    const STORE_D16_XYZW: u32 = 0x87;
+    const THREADS: u32 = 32;
+    // The table's second descriptor, 0x20 bytes on.
+    let mut second = s_load_dwordx4(12, 4);
+    second[1] |= 0x20;
+    let mut words = vec![s_mov_b32(5, 0x80)];
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(&second);
+    // v[1:2] = first[thread] as four halves; v[3:6] = first[thread] as four
+    // whole floats (so the first place is no halves place);
+    // second[thread] = v[1:2].
+    words.extend_from_slice(&mubuf_idxen(LOAD_D16_XYZW, 1, 0, 8));
+    words.extend_from_slice(&mubuf_idxen(LOAD_XYZW, 3, 0, 8));
+    words.extend_from_slice(&mubuf_idxen(STORE_D16_XYZW, 1, 0, 12));
+    words.push(S_ENDPGM);
+    let view = |kind: ResourceType, table_offset_dwords: u32| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: table_offset_dwords / 8,
+        stride: 4,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![view(ResourceType::Srv, 0), view(ResourceType::Uav, 8)],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [THREADS, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res =
+        resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let shader_with = |on: bool| {
+        lower::TEST_D16_BITS.set(Some(on));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lower::TEST_D16_BITS.set(None);
+        // The store's place alone moves halves: the load's place is read as
+        // whole floats too, so its d16 load is the one the switch is for.
+        assert_eq!(lowered.half_views, [(1, 8)], "switch {on}");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views.clone(),
+            half_views: lowered.half_views,
+        };
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    };
+    let (off, on) = (shader_with(false), shader_with(true));
+    assert_ne!(off.dxil, on.dxil, "the switch changed nothing");
+
+    // Four 32-bit patterns a thread. First the ones an integer view hands
+    // over and their neighbours, then numbers every conversion gives the
+    // same half for, then other floats.
+    const EDGES: [u32; 10] = [
+        0x0000_0000,
+        0x0000_0001,
+        0x0000_1234,
+        0x0000_3c00,
+        0x0000_ffff,
+        0x0001_0000,
+        0xffff_7fff,
+        0xffff_8000,
+        0xffff_8001,
+        0xffff_ffff,
+    ];
+    // (the float, its half)
+    const NUMBERS: [(f32, u16); 10] = [
+        (1.0, 0x3c00),
+        (-2.0, 0xc000),
+        (0.5, 0x3800),
+        (0.25, 0x3400),
+        (1024.0, 0x6400),
+        (65504.0, 0x7bff),
+        (-0.0, 0x8000),
+        (f32::INFINITY, 0x7c00),
+        (f32::NEG_INFINITY, 0xfc00),
+        (-1.0, 0xbc00),
+    ];
+    let input: Vec<u32> = (0..4 * THREADS as usize)
+        .map(|i| match i {
+            0..10 => EDGES[i],
+            10..20 => NUMBERS[i - 10].0.to_bits(),
+            _ => (i as f32 * 0.37 - 5.0).to_bits(),
+        })
+        .collect();
+    let integer = |bits: u32| bits <= 0xffff || bits >= 0xffff_8000;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {label} device; skipped");
+            continue;
+        };
+        let halves_of = |shader: &HostShader| -> Vec<u16> {
+            let (root, pso) = host
+                .compute_pipeline(shader)
+                .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Table, 1) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[
+                            View::Buffer {
+                                data: &input,
+                                stride: Stride::Format(DXGI_FORMAT_R32G32B32A32_FLOAT, 16),
+                            },
+                            View::HalfUintUav(THREADS),
+                        ],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            out[0].iter().flat_map(|&d| [d as u16, (d >> 16) as u16]).collect()
+        };
+        let (was, now) = (halves_of(&off), halves_of(&on));
+        assert_eq!((was.len(), now.len()), (input.len(), input.len()), "{label}: halves stored");
+        for (i, &bits) in input.iter().enumerate() {
+            if integer(bits) {
+                assert_eq!(now[i], bits as u16, "{label}: {bits:#010x} with the switch keeps its low 16 bits");
+                if bits <= 0xffff {
+                    assert_eq!(was[i], 0, "{label}: {bits:#010x} without the switch is a denormal float: 0");
+                }
+            } else {
+                assert_eq!(now[i], was[i], "{label}: {bits:#010x} is converted the same either way");
+            }
+        }
+        for (k, &(number, half)) in NUMBERS.iter().enumerate() {
+            assert_eq!(was[10 + k], half, "{label}: {number} as a half");
+        }
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no SM 6.6 device available; the dispatch was skipped");
+    }
+}
