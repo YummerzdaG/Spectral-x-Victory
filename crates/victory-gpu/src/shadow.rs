@@ -572,7 +572,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 };
                 let ranges = shadow.card.as_ref().map(|c| take_dirty(c, fetched, sent_as)).unwrap_or_default();
                 if !ranges.is_empty() {
-                    out.push((shadow, joined(ranges)));
+                    let ranges = joined(ranges);
+                    #[cfg(feature = "diagnostics")]
+                    census_add(shadow.id, 3, ranges.iter().map(|&(a, b)| (b - a) as u64).sum());
+                    out.push((shadow, ranges));
                 }
             }
             return out;
@@ -586,7 +589,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         };
         let ranges = shadow.card.as_ref().map(|c| take_dirty(c, fetched, sent_as)).unwrap_or_default();
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            let ranges = joined(ranges);
+            #[cfg(feature = "diagnostics")]
+            census_add(shadow.id, 3, ranges.iter().map(|&(a, b)| (b - a) as u64).sum());
+            out.push((shadow, ranges));
         }
         true
     });
@@ -3000,6 +3006,11 @@ impl Shadow {
         if pending.contains(&range) {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 4, 1);
+            census_add(self.id, 5, len as u64);
+        }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
@@ -3110,6 +3121,11 @@ impl Shadow {
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 6, 1);
+            census_add(self.id, 7, to.saturating_sub(from) as u64);
+        }
         let start = self.start as usize;
         self.compared(from, to);
         if let Some(before) = &*snapshot
@@ -3663,6 +3679,8 @@ impl Shadow {
                             self.card_changed(at + r, at + r + m);
                             MERGED[1].fetch_add(1, Ordering::Relaxed);
                             MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            census_add(self.id, 2, m as u64);
                         }
                     } else {
                         let Some(snapshot) = before.as_mut() else {
@@ -3685,6 +3703,8 @@ impl Shadow {
                             held[r..r + m].copy_from_slice(&title[r..r + m]);
                             MERGED[1].fetch_add(1, Ordering::Relaxed);
                             MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            census_add(self.id, 2, m as u64);
                         }
                     }
                 }
@@ -3720,6 +3740,11 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 0, 1);
+            census_add(self.id, 1, (to - from) as u64);
         }
         let mut busy: Vec<(usize, usize)> = self
             .pending
@@ -3998,6 +4023,8 @@ impl Shadow {
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        #[cfg(feature = "diagnostics")]
+        census_add(self.id, 2, to.saturating_sub(from) as u64);
         if self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
             return to - from;
         }
@@ -4208,6 +4235,11 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 6, 1);
+            census_add(self.id, 7, gpu.len() as u64);
+        }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -4276,6 +4308,11 @@ impl Shadow {
         };
         if at + gpu.len() > self.len as usize {
             return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 6, 1);
+            census_add(self.id, 7, gpu.len() as u64);
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
@@ -4490,6 +4527,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    #[cfg(feature = "diagnostics")]
+    if census() {
+        CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    }
     let mut map = buffers();
     tables_changed();
     map.remove(&(start, resource));
@@ -4758,6 +4799,220 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// `address`, the nearest whose end reaches `end`.
 fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
     map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+}
+
+/// `VICTORY_COPY_CENSUS=1` (diagnostics; off by default): each host copy's traffic is counted and said with the
+/// frame-rate lines ([`census_line`]): how often it is refreshed and for how much title memory, the bytes those
+/// refreshes bring in, the bytes sent to its card side, the shader writes declared on it and the pieces fetched
+/// back. To see which copies the cost of keeping copies in step with title memory is for, and how much of it is in
+/// copies shaders never write (`PORTPort/face/DESIGN_memory_layer.md`, stage 0). Counts only: nothing a refresh, a
+/// send or a copy-back does changes; each count takes one lock of its own, so not for a timed run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CENSUS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    /// A test's choice for [`census`], for its thread only.
+    static TEST_CENSUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The census's counts by copy ([`Shadow::id`]) since the last line: 0 refreshes; 1 the bytes of title memory they
+/// asked about; 2 the bytes they (and the merge under flights) brought into the copy, whole 64 KiB pages for a
+/// refresh; 3 bytes sent to the card's side; 4 ranges declared as written by shaders; 5 their bytes; 6 pieces
+/// fetched back from the card (or ranges compared on the CPU); 7 their bytes.
+#[cfg(feature = "diagnostics")]
+static CENSUS: Mutex<BTreeMap<u64, [u64; 8]>> = Mutex::new(BTreeMap::new());
+
+/// For the census: title buffers by (start, resource) that the title made with unordered access (true) or without,
+/// told by `crate::resource` when it registers one.
+#[cfg(feature = "diagnostics")]
+static CENSUS_MADE: Mutex<BTreeMap<(u64, usize), bool>> = Mutex::new(BTreeMap::new());
+
+/// `n` more of count `what` of [`CENSUS`] for the copy numbered `id`.
+#[cfg(feature = "diagnostics")]
+fn census_add(id: u64, what: usize, n: u64) {
+    if census() {
+        CENSUS.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default()[what] += n;
+    }
+}
+
+/// For the census: the title buffer registered as (`start`, `resource`) was made with unordered access, or not.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_made(resource: usize, start: u64, unordered: bool) {
+    if census() {
+        CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).insert((start, resource), unordered);
+    }
+}
+
+/// The census's rows, the counts taken: for each live copy its start, its length, what it is (1 a window outside
+/// buffers, 2 in the card's memory, 4 in a GPU upload heap, 8 in place, 16 a buffer made with unordered access, 32
+/// one made without) and its counts ([`CENSUS`]).
+#[cfg(feature = "diagnostics")]
+fn census_rows() -> Vec<(u64, u64, u32, [u64; 8])> {
+    let counts = std::mem::take(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    let made = CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let row = |shadow: &Arc<Shadow>, unordered: Option<bool>| {
+        let kind = u32::from(shadow.window)
+            | u32::from(shadow.card.is_some()) << 1
+            | u32::from(shadow.uploaded != 0) << 2
+            | u32::from(shadow.place.is_some()) << 3
+            | match unordered {
+                Some(true) => 16,
+                Some(false) => 32,
+                None => 0,
+            };
+        (shadow.start, shadow.len, kind, counts.get(&shadow.id).copied().unwrap_or_default())
+    };
+    let mut rows: Vec<_> = buffers_read()
+        .iter()
+        .filter_map(|(key, entry)| entry.shadow.as_ref().map(|shadow| row(shadow, made.get(key).copied())))
+        .collect();
+    rows.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().map(|shadow| row(shadow, None)));
+    rows
+}
+
+/// With the frame-rate lines and [`census`]: the copies' traffic per frame over `frames`, all of them together and
+/// the thirty that brought in most.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_line(frames: f64) {
+    if !census() {
+        return;
+    }
+    let mut rows = census_rows();
+    let mb = |n: u64| n as f64 / (1 << 20) as f64 / frames;
+    let per = |n: u64| n as f64 / frames;
+    let mut all = [0u64; 8];
+    for row in &rows {
+        for (sum, n) in all.iter_mut().zip(row.3) {
+            *sum += n;
+        }
+    }
+    // The bytes brought in, by what their copy is.
+    let brought = |of: &dyn Fn(u32, &[u64; 8]) -> bool| rows.iter().filter(|r| of(r.2, &r.3)).map(|r| r.3[2]).sum::<u64>();
+    let share = |n: u64| if all[2] > 0 { 100.0 * n as f64 / all[2] as f64 } else { 0.0 };
+    let unwritten = brought(&|_, c| c[4] == 0 && c[6] == 0);
+    let without = brought(&|kind, _| kind & 32 != 0);
+    let with = brought(&|kind, _| kind & 16 != 0);
+    let windows = brought(&|kind, _| kind & 1 != 0);
+    tracing::info!(
+        "the copy census per frame (VICTORY_COPY_CENSUS=1, {frames:.0} frames): {} copies, {} of them in the card's memory, {} \
+         windows; {:.0} refreshes asked about {:.0} MB and brought in {:.1} MB (whole 64 KiB pages), {:.1} MB sent up; shader \
+         writes declared {:.0} times, {:.0} pieces fetched back ({:.1} MB). Of the bytes brought in: {:.1} MB ({:.0} %) in copies \
+         with no shader write declared and nothing fetched in these frames; by how the title made the buffer, {:.1} MB ({:.0} %) \
+         without unordered access, {:.1} MB ({:.0} %) with it, {:.1} MB ({:.0} %) in windows outside buffers",
+        rows.len(),
+        rows.iter().filter(|r| r.2 & 2 != 0).count(),
+        rows.iter().filter(|r| r.2 & 1 != 0).count(),
+        per(all[0]),
+        mb(all[1]),
+        mb(all[2]),
+        mb(all[3]),
+        per(all[4]),
+        per(all[6]),
+        mb(all[7]),
+        mb(unwritten),
+        share(unwritten),
+        mb(without),
+        share(without),
+        mb(with),
+        share(with),
+        mb(windows),
+        share(windows),
+    );
+    rows.sort_by(|a, b| b.3[2].cmp(&a.3[2]).then(b.3[3].cmp(&a.3[3])).then(a.0.cmp(&b.0)));
+    for (start, len, kind, c) in rows.iter().take(30).filter(|r| r.3.iter().any(|&n| n != 0)) {
+        tracing::info!(
+            "  census {start:#x}+{len:#x} ({}{}{}): brought in {:.2} MB in {:.1} refreshes of {:.0} MB, sent up {:.2} MB; shader \
+             writes declared {:.1} times ({:.0} MB), {:.1} pieces fetched back ({:.2} MB)",
+            if kind & 1 != 0 { "a window" } else { "a buffer" },
+            if kind & 8 != 0 {
+                ", in place"
+            } else if kind & 4 != 0 {
+                ", in a GPU upload heap"
+            } else if kind & 2 != 0 {
+                ", in the card's memory"
+            } else {
+                ", in the PC's memory"
+            },
+            if kind & 16 != 0 {
+                ", made with unordered access"
+            } else if kind & 32 != 0 {
+                ", made without unordered access"
+            } else {
+                ""
+            },
+            mb(c[2]),
+            per(c[0]),
+            mb(c[1]),
+            mb(c[3]),
+            per(c[4]),
+            mb(c[5]),
+            per(c[6]),
+            mb(c[7]),
+        );
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod census_tests {
+    use super::{PAGE, TEST_CENSUS, census_made, census_rows, find, register, take_snapshots, unregister};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// `VICTORY_COPY_CENSUS`: a copy's refreshes, the bytes they bring in and the shader writes declared on it are
+    /// counted for that copy, with how the title made its buffer, and the counts are taken by the line.
+    #[test]
+    fn a_copys_traffic_is_counted_for_it() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        TEST_CENSUS.set(Some(true));
+        let len = 4 * PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        // (Every byte written first, as title memory in use is: a 4 KiB page nothing ever touched is made by the
+        // refresh's own read, and the kernel's write watch then has it as written at the next asking, so its 64
+        // KiB page would be brought in a second time.)
+        // SAFETY: committed memory of ours, `len` bytes.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 7, len) };
+        register(p, p as u64, len as u64);
+        census_made(p, p as u64, false);
+        let shadow = find(p as u64, len as u64).expect("a host copy");
+        let mine = |rows: Vec<(u64, u64, u32, [u64; 8])>| rows.into_iter().find(|r| r.0 == p as u64).expect("the copy's row");
+        // (Whatever other tests' copies counted before is taken here.)
+        census_rows();
+        assert_eq!(shadow.update(p, len), len);
+        // SAFETY: committed memory of ours.
+        unsafe { ((p + PAGE + 9) as *mut u8).write(1) };
+        assert_eq!(shadow.update(p, len), PAGE);
+        assert_eq!(shadow.update(p + PAGE, PAGE), 0);
+        shadow.writing(p + 2 * PAGE, PAGE);
+        shadow.writing(p + 2 * PAGE, PAGE);
+        // (The snapshot the declaration asked for is taken now: none is left pointing at this copy.)
+        take_snapshots();
+        let row = mine(census_rows());
+        assert_eq!((row.1, row.2 & 1, row.2 & 48), (len as u64, 0, 32), "a buffer, made without unordered access");
+        assert_eq!(row.3[0], 3, "refreshes");
+        assert_eq!(row.3[1], (2 * len + PAGE) as u64, "bytes asked about");
+        assert_eq!(row.3[2], (len + PAGE) as u64, "bytes brought in");
+        assert_eq!((row.3[4], row.3[5]), (1, PAGE as u64), "a range declared once, however often it is named");
+        assert_eq!(mine(census_rows()).3, [0; 8], "taken by the line before");
+        TEST_CENSUS.set(None);
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(all(test, windows))]

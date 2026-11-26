@@ -2516,6 +2516,9 @@ fn hand_out_resource(
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
+        // (For `VICTORY_COPY_CENSUS`: 4 is the flag of unordered access.)
+        #[cfg(feature = "diagnostics")]
+        crate::shadow::census_made(at, resource.data() as u64, desc.flags & 4 != 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
