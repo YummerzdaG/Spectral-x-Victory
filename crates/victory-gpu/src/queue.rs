@@ -145,16 +145,25 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
         return false;
     }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
-    // A frame that is saved or listed is read back at once.
+    // A frame that is saved or listed is read back at once (a saved one
+    // not with [`saved_behind`]).
     #[cfg(feature = "diagnostics")]
-    if crate::capture::wanted(frame) || crate::capture::listed(frame) {
+    if crate::capture::listed(frame) || (crate::capture::wanted(frame) && !saved_behind()) {
         return false;
     }
     // Several planes go behind the line together: our thread draws them
     // over each other when it gets there ([`Held::Planes`]).
     let sources = first_resources(planes, plane_parameters);
     if sources.len() > 1 {
-        return send_planes_behind(this, &sources, frame);
+        let sent = send_planes_behind(this, &sources, frame);
+        #[cfg(feature = "diagnostics")]
+        if sent && crate::capture::wanted(frame) {
+            tracing::info!(
+                frame,
+                "a saved frame went behind the queue's line: its picture is of a present shown that way (VICTORY_ASYNC_PRESENT_SAVED=1)"
+            );
+        }
+        return sent;
     }
     // SAFETY: the title passes `planes` plane descriptions.
     let Some(plane) = (unsafe { plane_parameters.as_ref() }) else {
@@ -183,6 +192,17 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
         wake();
     }
     sent
+}
+
+/// Diagnostics, `VICTORY_ASYNC_PRESENT_SAVED=1`: a frame that is saved
+/// (not a listed one: its targets are dumped inside the present call) goes
+/// behind the line like any other, and our thread reads it back when it
+/// shows it, so there is a picture of a frame presented that way. Off by
+/// default: the read-back makes our thread wait for the card.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn saved_behind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_PRESENT_SAVED").is_some_and(|v| v == "1"))
 }
 
 /// [`send_behind`] for a present of several planes, `sources` being each
