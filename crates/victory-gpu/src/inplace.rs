@@ -1384,6 +1384,195 @@ mod tests {
         }
     }
 
+    impl Rig {
+        /// Milliseconds a compute pass takes over the buffer at `gpu` (a root unordered-access view), the best of
+        /// three after one run to warm it: `items` threads (a power of two, 64 at least) each read 256 bytes
+        /// `step` bytes apart and store their sum in `sums` (bit 1 of `mode` clear), or store 256 bytes there (bit
+        /// 1 set); in order, or with bit 0 of `mode` in a shuffled order. With no item (`items` 0 of `threads`
+        /// dispatched) it is the pass's own cost.
+        fn touch_ms(&mut self, gpu: u64, sums: &ID3D12Resource, threads: u32, items: u32, step: u32, mode: u32) -> windows::core::Result<f64> {
+            const SOURCE: &str = "#define RS \"RootConstants(num32BitConstants=4, b0), UAV(u0), UAV(u1)\"\n\
+cbuffer P : register(b0) { uint items; uint step; uint mode; uint pad; };\n\
+RWByteAddressBuffer memory : register(u0);\n\
+RWByteAddressBuffer sums : register(u1);\n\
+[RootSignature(RS)]\n\
+[numthreads(64, 1, 1)]\n\
+void main(uint3 id : SV_DispatchThreadID) {\n\
+    if (id.x >= items) return;\n\
+    uint item = (mode & 1) ? ((id.x * 2654435761u) & (items - 1)) : id.x;\n\
+    uint at = item * step;\n\
+    if (mode & 2) {\n\
+        for (uint k = 0; k < 64; ++k) memory.Store(at + 4 * k, id.x + k);\n\
+    } else {\n\
+        uint sum = 0;\n\
+        for (uint k = 0; k < 64; ++k) sum += memory.Load(at + 4 * k);\n\
+        sums.Store(4 * (id.x & 1023), sum);\n\
+    }\n\
+}\n";
+            let mut code: Option<ID3DBlob> = None;
+            // SAFETY: the source and names live through the call; then the blob's own bytes, which hold the root
+            // signature too.
+            let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+                D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("touch"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
+                let code = code.ok_or_else(windows::core::Error::empty)?;
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                let pso = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })?;
+                (root, pso)
+            };
+            let constants = [items, step, mode, 0u32];
+            // SAFETY: live buffers behind both views.
+            let sums_gpu = unsafe { sums.GetGPUVirtualAddress() };
+            let mut best = f64::MAX;
+            for round in 0..4 {
+                let started = std::time::Instant::now();
+                // SAFETY: an open list of ours; the views name live buffers; the constants live through the call.
+                self.run(|list| unsafe {
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    list.SetComputeRootUnorderedAccessView(1, gpu);
+                    list.SetComputeRootUnorderedAccessView(2, sums_gpu);
+                    list.Dispatch(threads / 64, 1, 1);
+                })?;
+                if round > 0 {
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            Ok(best)
+        }
+    }
+
+    /// The lines of [`touch_costs`] for one buffer of `bytes` bytes at `gpu`, called `name`: the pass's own cost,
+    /// then reading and writing all of it in order (a GB/s figure with the pass's own cost taken off), and 4,096
+    /// reads and writes of 256 bytes spread over it.
+    fn touch_lines(rig: &mut Rig, sums: &ID3D12Resource, name: &str, gpu: u64, bytes: usize) -> Vec<String> {
+        let all = (bytes / 256) as u32;
+        let spread = (bytes / 4096) as u32;
+        let mut lines = Vec::new();
+        let ms = |ms: &windows::core::Result<f64>| ms.as_ref().map_or("?".to_owned(), |ms| format!("{ms:.2}"));
+        let empty = rig.touch_ms(gpu, sums, all, 0, 256, 0);
+        let own = *empty.as_ref().unwrap_or(&0.0);
+        let rate = |took: &windows::core::Result<f64>| {
+            took.as_ref().map_or("?".to_owned(), |ms| format!("{:.1}", bytes as f64 / 1e9 / ((ms - own).max(0.001) / 1e3)))
+        };
+        lines.push(format!("{name}: the pass itself with {all} threads that do nothing {} ms", ms(&empty)));
+        for (what, mode) in [("read", 0u32), ("written", 2)] {
+            let whole = rig.touch_ms(gpu, sums, all, all, 256, mode);
+            let few = rig.touch_ms(gpu, sums, 4096, 4096, spread, mode | 1);
+            lines.push(format!(
+                "{name}: {} MiB {what} in order by shaders in {} ms ({} GB/s); 4,096 x 256 bytes {what} at shuffled places {} ms",
+                bytes >> 20,
+                ms(&whole),
+                rate(&whole),
+                ms(&few)
+            ));
+        }
+        lines
+    }
+
+    /// What shaders pay to read and to write `mb` MiB (a power of two) where it can live: title-like private memory
+    /// opened in place, a host copy of today's kind in the PC's memory, and the card's own memory. Also checks that
+    /// what the shaders wrote in place is what the CPU reads there. For `PORTPort/face/DESIGN_memory_layer.md`,
+    /// stage 0: the 11-25 probe timed only copies out of such memory.
+    fn touch_costs(device: &ID3D12Device, mb: usize) -> Vec<String> {
+        let bytes = mb << 20;
+        let mut lines = Vec::new();
+        let Ok(mut rig) = Rig::new(device) else {
+            return vec!["no rig".to_owned()];
+        };
+        let unordered = |heap: D3D12_HEAP_PROPERTIES, size: u64| {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &buffer_desc(size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .ok()?
+            };
+            buffer
+        };
+        let card = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let Some(sums) = unordered(card, 4096) else {
+            return vec!["no buffer in the card's memory".to_owned()];
+        };
+        // SAFETY (the block): an allocation of the test's own, opened and released here.
+        unsafe {
+            let base = mem::VirtualAlloc(std::ptr::null(), bytes, mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH, mem::PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            fill(base, bytes, 3);
+            let opened = open(device, From::Part(base as usize, bytes));
+            match opened.as_ref().ok().and_then(|heap| place(device, heap, 0, bytes as u64).ok()) {
+                Some(placed) => {
+                    lines.extend(touch_lines(&mut rig, &sums, "title-like memory opened in place", placed.GetGPUVirtualAddress(), bytes));
+                    // The last pass stored `thread + k` in word k of 4,096 shuffled places: thread 1's place.
+                    let item = (2654435761u32 & 4095) as usize;
+                    let at = base.add(item * (bytes / 4096)).cast::<u32>();
+                    let landed = (0..64).all(|k| at.add(k).read_unaligned() == 1 + k as u32);
+                    lines.push(format!("title-like memory opened in place: the CPU reads what the shaders wrote there: {landed}"));
+                }
+                None => lines.push(format!("title-like memory opened in place: not opened ({})", hr(&opened))),
+            }
+            drop(opened);
+            mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE);
+        }
+        let shared = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        for (name, heap) in [("a host copy in the PC's memory (today's kind)", shared), ("the card's own memory", card)] {
+            match unordered(heap, bytes as u64) {
+                // SAFETY: a live buffer.
+                Some(buffer) => lines.extend(touch_lines(&mut rig, &sums, name, unsafe { buffer.GetGPUVirtualAddress() }, bytes)),
+                None => lines.push(format!("{name}: no buffer")),
+            }
+        }
+        lines
+    }
+
+    /// [`touch_costs`] on the default adapter (the card). Ignored: run it alone, through the GPU queue
+    /// (`gpu_slot.sh <out> <test exe> card_probe_touch_costs --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn card_probe_touch_costs() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("a device on the card");
+        let device = device.expect("a device");
+        for line in touch_costs(&device, 64) {
+            println!("card probe touch 64 MiB: {line}");
+        }
+    }
+
+    /// [`touch_costs`] runs on the software adapter and its writes land in the memory opened in place.
+    #[test]
+    fn warp_touch_passes_read_and_write_memory_in_place() {
+        let Some(device) = warp() else { return };
+        if device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        let lines = touch_costs(&device, 1);
+        for line in &lines {
+            eprintln!("touch probe: {line}");
+        }
+        assert!(lines.iter().any(|l| l.ends_with("the CPU reads what the shaders wrote there: true")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("? ms") || l.contains("no buffer") || l.contains("not opened")), "{lines:?}");
+        assert_eq!(lines.len(), 10, "three lines for each of three memories, and the check");
+    }
+
     /// The probe, whole, on the software adapter: the same calls the card
     /// gets. The runtime's and the kernel's rules hold there; the card's
     /// driver is what a run with `VICTORY_INPLACE_PROBE=1` adds.
