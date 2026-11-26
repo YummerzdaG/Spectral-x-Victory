@@ -50,6 +50,9 @@ cbuffer Record : register(b0) {
     // behind `count_buf` says (from `count_offset` on), and goes to slot i.
     // Bit 3: one dispatch, written as SPLIT records of at most 65,535
     // groups in x each (`bound_split`).
+    // Bit 4, with bit 2: the table's first word is the number of records
+    // (a segment's pass, `record_segment`: the CPU adds records while the
+    // list is recorded), the offsets follow it.
     uint has_count;
     uint count_offset;
 };
@@ -85,6 +88,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
+    bool counted_table = (has_count & 16u) != 0;
+    if (counted_table) {
+        eff_count = min(eff_count, count_buf.Load(count_offset));
+    }
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
@@ -93,7 +100,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // is a count of four bytes, or the source itself, and is not read here.)
     [branch]
     if ((has_count & 4u) != 0) {
-        src_at = count_buf.Load(count_offset + id.x * 4u);
+        src_at = count_buf.Load(count_offset + (counted_table ? 4u : 0u) + id.x * 4u);
     }
     uint dst_at = id.x * stride;
     uint cost = 0;
@@ -679,7 +686,14 @@ pub(crate) const SEGMENT_PASSES: u32 = 64;
 /// budget word as their single clamps did, in draw order within a pass; what moves is that a pass charges its records
 /// when it runs, before passes of ours recorded between its draws: that shows only when the list's budget runs out
 /// (2^27 vertex instances or threads).
+///
+/// Off for the rest of the run from the first error the card's driver reports to the system (`crate::drvwatch`), as
+/// `crate::draw`'s windows are: records are then clamped one at a time again. (Passes already recorded keep the
+/// records they took.)
 pub(crate) fn gather_segments() -> bool {
+    if crate::drvwatch::tripped() {
+        return false;
+    }
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("VICTORY_GATHER_SEGMENTS").as_deref() {
@@ -704,8 +718,12 @@ pub(crate) fn gather_segments() -> bool {
 /// Whether an indirect dispatch's own record (one record, no count buffer, not spread) takes a slot of the prelude or
 /// of a segment as a draw's does, and the dispatch ends the gathering after that (`VICTORY_GATHER_DISPATCHES=1`, with
 /// `VICTORY_INDIRECT_GATHER=1`; off by default; `alt` as above). Its record is read before the dispatch runs, and
-/// nothing since the list's last command that may write arguments wrote it.
+/// nothing since the list's last command that may write arguments wrote it. Off after the driver's first error, as
+/// [`gather_segments`].
 pub(crate) fn gather_dispatches() -> bool {
+    if crate::drvwatch::tripped() {
+        return false;
+    }
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| match std::env::var("VICTORY_GATHER_DISPATCHES").as_deref() {
@@ -740,6 +758,24 @@ pub(crate) static SEGMENT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { st
 /// the addresses do not fit the clamp.
 pub(crate) fn record_segment(
     l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    at: u64,
+    budget: u64,
+    src: &ID3D12Resource,
+    table_gpu: u64,
+    spec: (u32, u32),
+) -> bool {
+    let Some(c) = clamp() else {
+        return false;
+    };
+    record_segment_as(c, l, dst, at, budget, src, table_gpu, spec)
+}
+
+/// [`record_segment`] by the clamp `c`.
+#[allow(clippy::too_many_arguments)]
+fn record_segment_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     at: u64,
     budget: u64,
@@ -747,9 +783,6 @@ pub(crate) fn record_segment(
     table_gpu: u64,
     (kind, stride): (u32, u32),
 ) -> bool {
-    let Some(c) = clamp() else {
-        return false;
-    };
     // SAFETY: live D3D12 buffer resources.
     let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + at) };
     if gatherable(src_gpu, 0, (kind, stride)).is_none() || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) || !table_gpu.is_multiple_of(4) {
@@ -2058,6 +2091,118 @@ void main() {
         // The source is read only.
         // SAFETY: a mapped buffer.
         assert_eq!(unsafe { std::slice::from_raw_parts(src_ptr.cast_const(), total) }, &src[..]);
+    }
+
+    /// A segment's pass clamps the records its table counts, each into the slot of its number, and no more: the
+    /// table is the count and then the offsets (`HostList::segment_slot` writes it so). The slots past the count
+    /// stay as they were and charge nothing, whatever the table's words past the count say.
+    ///
+    /// (c35 and c36 had the pass from fxceless's e4245f3c without the two lines of the clamp it rests on, fx
+    /// 58de9bf4's counted table: every one of the pass's 64 threads ran, thread i took word i for its record's
+    /// offset, so the count itself was the first record's offset and every slot held the record before its own;
+    /// the words never written were offsets too. Both runs with `VICTORY_GATHER_SEGMENTS=1` lost the device within
+    /// seconds of the first pass.)
+    #[test]
+    fn warp_a_segments_pass_clamps_the_records_its_table_counts() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_DISPATCH: u32 = 2;
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 12;
+        let pass_bytes = u64::from(SEGMENT_PASS) * u64::from(GATHER_STRIDE);
+        let slots = u64::from(SEGMENT_PASSES) * pass_bytes;
+        let total = 0x8000usize;
+        // A record nothing counts, where the table's words past the count point: a pass that went by them would
+        // put it into the slots after the last record and charge it.
+        const STRAY: (u32, [u32; 3]) = (0x4000, [777, 1, 1]);
+        let mesh = |w: [u32; 3]| [w[0].min(65535), w[1].min(1), w[2].min(1)];
+        let dispatch = |w: [u32; 3]| {
+            let g = w.map(|x| x.min(65535));
+            if g[2] != 0 && g[0] * g[1] > (1 << 20) / g[2] { [0, 0, 0] } else { g }
+        };
+        let scattered: Vec<(u32, [u32; 3])> = vec![
+            (0x3350, [5, 1, 1]),
+            (0x0040, [519, 1, 1]),
+            (0x0050, [0, 1, 1]),
+            (0x7ff0, [70000, 1, 1]),
+            (0x1230, [u32::MAX, u32::MAX, u32::MAX]),
+            (0x0010, [9, 7, 3]),
+            (0x2000, [1, 0, 0]),
+        ];
+        // A pass that is full: 64 records, sixteen bytes apart.
+        let full: Vec<(u32, [u32; 3])> = (0..SEGMENT_PASS).map(|i| (0x5000 + i * 16, [i + 1, 1, 1])).collect();
+        // (kind, the pass's number in the list's buffer, the count the table says, the records)
+        let cases: [(u32, u32, u32, &[(u32, [u32; 3])]); 4] = [
+            (KIND_MESH, 0, scattered.len() as u32, &scattered),
+            (KIND_MESH, 3, SEGMENT_PASS, &full),
+            // (More than a pass holds is never written; the pass takes its 64 all the same.)
+            (KIND_MESH, 63, 200, &full),
+            (KIND_DISPATCH, 7, scattered.len() as u32, &scattered),
+        ];
+        for (kind, pass, count, records) in cases {
+            let clamped = |w: [u32; 3]| if kind == KIND_DISPATCH { dispatch(w) } else { mesh(w) };
+            let cost = |w: [u32; 3]| w[0] * w[1] * w[2] * if kind == KIND_DISPATCH { 64 } else { 128 };
+            let mut src = vec![0x5Au8; total];
+            for (at, words) in records.iter().copied().chain([STRAY]) {
+                for (w, word) in words.into_iter().enumerate() {
+                    let i = at as usize + w * 4;
+                    src[i..i + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            let table_words = 1 + SEGMENT_PASS as usize;
+            let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
+            let (_table_buf, table_ptr, table_gpu) = warp.shared_buffer(table_words as u64 * 4);
+            let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let (fill_buf, fill_ptr, _) = warp.shared_buffer(slots);
+            let (readback_buf, readback_ptr, _) = warp.shared_buffer(slots);
+            let dst_buf = warp.default_uav(slots);
+            // SAFETY: mapped buffers of these sizes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), src_ptr, total);
+                let table = table_ptr as *mut u32;
+                table.write_volatile(count);
+                for i in 0..SEGMENT_PASS as usize {
+                    table.add(1 + i).write_volatile(records.get(i).map_or(STRAY.0, |r| r.0));
+                }
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(fill_ptr, 0xEE, slots as usize);
+                std::ptr::write_bytes(readback_ptr, 0, slots as usize);
+                // The list's buffer of slots as an earlier recording left it: every word 0xEEEEEEEE.
+                warp.list.CopyBufferRegion(&dst_buf, 0, &fill_buf, 0, slots);
+            }
+            warp.submit_and_wait();
+            let at = u64::from(pass) * pass_bytes;
+            assert!(record_segment_as(&warp.clamp, &warp.list, (&dst_buf, D3D12_RESOURCE_STATE_COMMON), at, budget_gpu, &src_buf, table_gpu, (kind, STRIDE)));
+            // SAFETY: an open list; the buffer of slots, which the pass left readable as arguments, is copied for
+            // the check.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, slots);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the work is done; mapped buffers.
+            let (spent, out) = unsafe {
+                ((budget_ptr as *const u32).read_volatile(), std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), slots as usize / 4).to_vec())
+            };
+            let taken = (count.min(SEGMENT_PASS) as usize).min(records.len());
+            let first = at as usize / 4;
+            for (i, (offset, words)) in records.iter().take(taken).enumerate() {
+                assert_eq!(out[first + i * 3..first + i * 3 + 3], clamped(*words), "kind {kind}, pass {pass}: slot {i} holds the record at {offset:#x}");
+            }
+            // Every other word of the buffer is as it was: the slots past the count, the pass's bytes past its
+            // last slot, and the other passes' slots.
+            let written = first..first + taken * 3;
+            for (word, &value) in out.iter().enumerate() {
+                if !written.contains(&word) {
+                    assert_eq!(value, 0xEEEE_EEEE, "kind {kind}, pass {pass}: word {word} of the buffer of slots was written (the pass's own begin at {first})");
+                }
+            }
+            let charged = records.iter().take(taken).map(|(_, w)| cost(clamped(*w))).fold(0u32, |all, c| all.saturating_add(c).min(1 << 27));
+            assert_eq!(spent, charged, "kind {kind}, pass {pass}: the records counted are charged, each once");
+            // SAFETY: a mapped buffer.
+            assert_eq!(unsafe { std::slice::from_raw_parts(src_ptr.cast_const(), total) }, &src[..], "the source is read only");
+        }
     }
 
     #[test]
