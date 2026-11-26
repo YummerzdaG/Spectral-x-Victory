@@ -2728,6 +2728,32 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// nothing from then on, and 700 KB were read for the 12 KB there.)
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
+    // Kept per thread: the answer depends on the description and `first`
+    // alone, and finding it builds the texture's whole console layout
+    // (allocations, one per mip; twice for a view from a later mip), for
+    // every placed view the texture passes look at, every frame (scout,
+    // after the kind of waste upstream VIctory #3238 takes out).
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<([u32; 14], u32), Option<u64>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if let Some(known) = KNOWN.with(|k| k.borrow().get(&(*desc, first)).copied()) {
+        return known;
+    }
+    let bytes = placed_bytes_from_made(desc, first);
+    KNOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        if k.len() >= 1 << 14 {
+            k.clear();
+        }
+        k.insert((*desc, first), bytes);
+    });
+    bytes
+}
+
+/// [`placed_bytes_from`] itself, from the console layout.
+#[cfg(windows)]
+fn placed_bytes_from_made(desc: &[u32; 14], first: u32) -> Option<u64> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if first == 0 || d.dimension == BUFFER {
