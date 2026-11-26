@@ -16,6 +16,69 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
+/// `VICTORY_PIX_FRAME=<n>`: a PIX GPU capture of presented frame `n`, saved
+/// as `VICTORY_PIX_FILE` (default `victory-frame-<n>.wpix` in the working
+/// folder). PIX's capturer (`VICTORY_PIX_DLL`, default PIX 2611.19's) is
+/// loaded before the host device is made, as PIX requires.
+#[cfg(feature = "diagnostics")]
+fn pix_frame() -> Option<u64> {
+    static FRAME: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *FRAME.get_or_init(|| std::env::var("VICTORY_PIX_FRAME").ok()?.trim().parse().ok())
+}
+
+/// Loads PIX's GPU capturer once, if a capture is asked for.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pix_load() {
+    static LOADED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {
+        let Some(frame) = pix_frame() else { return };
+        let dll = std::env::var("VICTORY_PIX_DLL").unwrap_or_else(|_| {
+            r"C:\Program Files\Microsoft PIX\2611.19\WinPixGpuCapturer.dll".to_owned()
+        });
+        let wide: Vec<u16> = dll.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated path.
+        let module = unsafe {
+            windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr())
+        };
+        if module.is_null() {
+            tracing::warn!("PIX capturer {dll} did not load: no capture of frame {frame}");
+        } else {
+            tracing::info!("PIX capturer {dll} loaded: frame {frame} will be captured");
+        }
+    });
+}
+
+/// After frame `frame` is presented: if the next one is the frame to
+/// capture, PIX is told to capture one frame (up to the next Present).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn pix_after_present(frame: u64) {
+    let Some(want) = pix_frame() else { return };
+    if frame + 1 != want {
+        return;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let file = std::env::var("VICTORY_PIX_FILE")
+        .unwrap_or_else(|_| format!("victory-frame-{want}.wpix"));
+    let name: Vec<u16> = "WinPixGpuCapturer.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated module name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if module.is_null() {
+        tracing::warn!("PIX capturer not loaded: frame {want} not captured");
+        return;
+    }
+    // SAFETY: a loaded module and a NUL-terminated export name.
+    let Some(f) = (unsafe { GetProcAddress(module, c"CaptureNextFrame".as_ptr().cast()) }) else {
+        tracing::warn!("PIX capturer has no CaptureNextFrame: frame {want} not captured");
+        return;
+    };
+    // SAFETY: PIX's `PIXGpuCaptureNextFrames(PCWSTR fileName, UINT32 numFrames)` export.
+    let capture: unsafe extern "system" fn(*const u16, u32) -> i32 = unsafe { std::mem::transmute(f) };
+    let wide: Vec<u16> = file.encode_utf16().chain([0]).collect();
+    // SAFETY: a NUL-terminated path; one frame.
+    let hr = unsafe { capture(wide.as_ptr(), 1) };
+    tracing::info!("PIX capture of frame {want} to {file}: hr {hr:#x}");
+}
+
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
