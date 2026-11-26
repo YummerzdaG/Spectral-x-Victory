@@ -1057,6 +1057,13 @@ struct Gather {
     budget: Option<ID3D12Resource>,
     /// Scratch buffers of earlier recordings, kept for the next sets.
     spare: Vec<ID3D12Resource>,
+    /// The sets of the stretch the recording is in: single records clamped
+    /// by a pass in the list itself (`crate::indirect::gather_late`). None
+    /// from the next command on that may write arguments.
+    late: Vec<crate::indirect::LateSet>,
+    /// The scratch buffers such passes filled in this recording: each left
+    /// readable as indirect arguments.
+    late_scratch: Vec<ID3D12Resource>,
 }
 
 /// The most argument buffers a list gathers from.
@@ -6503,6 +6510,38 @@ impl HostList {
                 )]);
             }
         }
+        // And the ones the passes of its stretches filled in the list
+        // itself (`HostList::gather_late_slot`).
+        {
+            let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+            gather.late.clear();
+            let back: Vec<_> = gather
+                .late_scratch
+                .iter()
+                .map(|scratch| transition(scratch, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
+                .collect();
+            if !back.is_empty() {
+                // SAFETY: an open list and live buffers this recording
+                // left in `INDIRECT_ARGUMENT`.
+                unsafe { self.list.ResourceBarrier(&back) };
+            }
+            // Common again, as the next recording's sets expect their
+            // scratch buffers: spare from here on (nothing takes one before
+            // the list's reset), the ones over the most kept until then.
+            let Gather { spare, late_scratch, .. } = &mut *gather;
+            let mut over = Vec::new();
+            for scratch in late_scratch.drain(..) {
+                if spare.len() < GATHER_SETS {
+                    spare.push(scratch);
+                } else {
+                    over.push(scratch);
+                }
+            }
+            drop(gather);
+            for scratch in &over {
+                self.keep(scratch);
+            }
+        }
         crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
         crate::cardmeter::end_named(
             &self.list,
@@ -6540,11 +6579,19 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
-            let Gather { closed, sets, spare, .. } = &mut *gather;
+            let Gather { closed, sets, spare, late, late_scratch, .. } = &mut *gather;
             *closed = false;
             for set in sets.drain(..) {
                 if spare.len() < GATHER_SETS {
                     spare.push(set.into_scratch());
+                }
+            }
+            // (A recording that never closed: its passes never ran, and a
+            // buffer no submission moved is in the common state.)
+            late.clear();
+            for scratch in late_scratch.drain(..) {
+                if spare.len() < GATHER_SETS {
+                    spare.push(scratch);
                 }
             }
         }
@@ -7004,9 +7051,81 @@ impl HostList {
     }
 
     /// From here on the list gathers no records (`crate::indirect::gather`):
-    /// what is about to be recorded may write arguments.
+    /// what is about to be recorded may write arguments. And the stretch
+    /// whose records one pass in the list clamps ends here
+    /// (`crate::indirect::gather_late`): the next single record begins
+    /// another, with a pass of its own behind this point.
     pub(crate) fn gather_close(&self) {
-        self.gather.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        gather.closed = true;
+        gather.late.clear();
+    }
+
+    /// A slot for the single record at `offset` of the host copy `src` in a
+    /// scratch buffer that one pass recorded in this list fills for the
+    /// records of the stretch (`crate::indirect::gather_late`, which checked
+    /// the record): the buffer, the slot's place in it, and whether the
+    /// pass was recorded just now.
+    pub(crate) fn gather_late_slot(&self, src: &ID3D12Resource, src_id: u64, offset: u32, (kind, stride): (u32, u32)) -> Option<(ID3D12Resource, u64, bool)> {
+        // (Before the sets' lock: it zeroes the budget at the list's
+        // submission the first time it is asked for.)
+        let budget = self.budget()?;
+        let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
+        let found = gather
+            .late
+            .iter()
+            .position(|s| s.src_id == src_id && s.kind == kind && s.stride == stride && s.src.as_raw() == src.as_raw());
+        if let Some(at) = found {
+            if let Some(slot) = gather.late[at].slot(offset) {
+                return Some((gather.late[at].scratch.clone(), u64::from(slot) * u64::from(stride), false));
+            }
+            // Full: its draws are all recorded, and the stretch goes on in
+            // a set of its own, with a pass behind them.
+            gather.late.swap_remove(at);
+        }
+        if gather.late.len() >= GATHER_SETS {
+            return None;
+        }
+        // A scratch buffer no set of the stretch uses: one an earlier pass
+        // of this recording left readable as arguments (every draw that
+        // reads it is recorded, so runs before the pass that writes it
+        // again), else a spare or a new one, in the common state.
+        let free = gather
+            .late_scratch
+            .iter()
+            .find(|b| !gather.late.iter().any(|s| s.scratch.as_raw() == b.as_raw()))
+            .cloned();
+        let (scratch, before) = match free {
+            Some(scratch) => (scratch, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+            None => {
+                let scratch = match gather.spare.pop() {
+                    Some(scratch) => scratch,
+                    None => {
+                        let scratch = host()?.uav_buffer(u64::from(crate::indirect::GATHER_MOST) * u64::from(crate::indirect::GATHER_STRIDE))?;
+                        name(&scratch, || "indirect arguments, gathered".to_owned());
+                        scratch
+                    }
+                };
+                (scratch, D3D12_RESOURCE_STATE_COMMON)
+            }
+        };
+        let fresh = before == D3D12_RESOURCE_STATE_COMMON;
+        let table = self.scratch(u64::from(crate::indirect::LATE_MOST) * 4 + 4);
+        let recorded = table.is_some_and(|(table_gpu, _)| crate::indirect::record_gather_late(&self.list, (&scratch, before), budget, src, table_gpu, (kind, stride)));
+        let Some((_, table)) = table.filter(|_| recorded) else {
+            // Nothing was recorded: the buffer is as it was.
+            if fresh {
+                gather.spare.push(scratch);
+            }
+            return None;
+        };
+        if fresh {
+            gather.late_scratch.push(scratch.clone());
+        }
+        let mut set = crate::indirect::LateSet::new(src.clone(), src_id, (kind, stride), scratch.clone(), table);
+        let slot = set.slot(offset)?;
+        gather.late.push(set);
+        Some((scratch, u64::from(slot) * u64::from(stride), true))
     }
 
     /// A slot for the record at `offset` of the host copy `src` in the

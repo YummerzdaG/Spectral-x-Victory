@@ -269,6 +269,37 @@ fn gathers() -> bool {
     }
 }
 
+/// Whether a single record that misses its window in a list that no longer
+/// gathers for its prelude is clamped with the other such records of its
+/// stretch, by one pass in the list where the stretch's first record is
+/// drawn (`crate::indirect::gather_late`; `VICTORY_INDIRECT_STRETCH=1`;
+/// `alt`: twenty seconds with, twenty without, in turn, each change said in
+/// the log). Off by default. Needs [`gathers`].
+fn stretches() -> bool {
+    /// 0 off, 1 on, 2 in turn.
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_INDIRECT_STRETCH").as_deref() {
+        Ok("1") => 1,
+        Ok("alt") => 2,
+        _ => 0,
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "single indirect records are clamped a stretch at a time, by one pass in their list, from now (VICTORY_INDIRECT_STRETCH=alt): {}",
+                    if on { "ON" } else { "off, as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
 /// The records of a window opened at a remembered step ([`jump_windows`]):
 /// what the record after a lone one opens.
 const WINDOW_JUMP: u32 = 16;
@@ -334,6 +365,16 @@ pub(crate) fn window_line(frames: f64) {
         g[3],
         g[4],
     );
+    let l: Vec<f64> = crate::indirect::LATE.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames.max(1.0)).collect();
+    if l.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "single indirect records that got no slot of their list's prelude, per frame, clamped a stretch at a time (VICTORY_INDIRECT_STRETCH=1): {:.0} read a slot of a pass recorded before them \
+             (no pass of ours), {:.0} had their stretch's pass recorded in front of them (the one pass of ours a stretch takes), {:.0} got none (clamped alone, as before)",
+            l[0],
+            l[1],
+            l[2],
+        );
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -3358,7 +3399,21 @@ impl State {
             let slot = crate::indirect::gather(list, (&args.buffer, args.id()), offset, (kind, stride));
             #[cfg(feature = "diagnostics")]
             WINDOW_WHY[if slot.is_some() { 12 } else { 13 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            slot
+            // No slot of the prelude's (the list has dispatched, as a rule):
+            // a slot of the pass that clamps the stretch's records in the
+            // list ([`stretches`]). The first record of a stretch records
+            // that pass here, in front of its draw.
+            match slot {
+                None if stretches() => crate::indirect::gather_late(list, (&args.buffer, args.id()), offset, (kind, stride)).map(|(scratch, at, recorded)| {
+                    if recorded {
+                        // The pass bound a compute pipeline of its own.
+                        self.host_pipeline = 0;
+                        self.host_roots[1] = 0;
+                    }
+                    (scratch, at)
+                }),
+                slot => slot,
+            }
         } else {
             None
         };

@@ -49,7 +49,10 @@ cbuffer Record : register(b0) {
     // (`gather`): record i lies in the source where word i of the table
     // behind `count_buf` says (from `count_offset` on), and goes to slot i.
     // Bit 3: one dispatch, written as SPLIT records of at most 65,535
-    // groups in x each (`bound_split`).
+    // groups in x each (`bound_split`). Bit 4, with bit 2: the word in
+    // front of the table says how many of its records are there when the
+    // pass runs (`gather_late`: the table is filled on after the pass was
+    // recorded).
     uint has_count;
     uint count_offset;
 };
@@ -84,6 +87,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool split = (has_count & 8u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
+    }
+    // (A branch: without the bit there is no word in front of the table.)
+    [branch]
+    if ((has_count & 16u) != 0) {
+        eff_count = min(eff_count, count_buf.Load(count_offset - 4u));
     }
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
@@ -733,6 +741,187 @@ pub(crate) fn record_gathers(l: &ID3D12GraphicsCommandList, sets: &[GatherSet], 
         l.ResourceBarrier(&[transition(budget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
     }
     all
+}
+
+/// The most records one pass of a stretch clamps ([`gather_late`]): a
+/// multiple of the clamp's 64 threads a group, so that the threads past the
+/// last record read inside the table.
+pub(crate) const LATE_MOST: u32 = 1024;
+
+/// Bit of the clamp's `has_count`: the gathered records' count is the word
+/// in front of their table, read when the pass runs ([`gather_late`]).
+const LIVE_COUNT: u32 = 16;
+
+/// The single records of one argument buffer that a stretch of a list's
+/// draws reads ([`gather_late`]): the buffer (a host copy, and its number),
+/// the records' kind and stride, the scratch buffer whose slot `i` holds
+/// record `i` clamped, and the table the stretch's pass reads (upload
+/// memory of the list): how many records it has, then their offsets in the
+/// buffer.
+pub(crate) struct LateSet {
+    pub(crate) src: ID3D12Resource,
+    pub(crate) src_id: u64,
+    pub(crate) kind: u32,
+    pub(crate) stride: u32,
+    pub(crate) scratch: ID3D12Resource,
+    table: usize,
+    /// A record's offset in the buffer, and its slot.
+    slots: std::collections::HashMap<u32, u32>,
+}
+
+// SAFETY: D3D12 objects are free-threaded; the table is the list's own
+// upload memory, written under the list's lock before the list is submitted.
+unsafe impl Send for LateSet {}
+
+impl LateSet {
+    /// A set with no record yet. `table`: a word and [`LATE_MOST`] more.
+    pub(crate) fn new(src: ID3D12Resource, src_id: u64, (kind, stride): (u32, u32), scratch: ID3D12Resource, table: *mut u8) -> Self {
+        // SAFETY: the table's first word, the list's own upload memory.
+        unsafe { (table as *mut u32).write_volatile(0) };
+        Self { src, src_id, kind, stride, scratch, table: table as usize, slots: Default::default() }
+    }
+
+    /// The slot of the record at `offset`: the one it has, or the next
+    /// free one, which the pass fills because the count in front of the
+    /// table now says so. None when the set is full.
+    pub(crate) fn slot(&mut self, offset: u32) -> Option<u32> {
+        if let Some(&slot) = self.slots.get(&offset) {
+            return Some(slot);
+        }
+        let slot = self.slots.len() as u32;
+        if slot >= LATE_MOST {
+            return None;
+        }
+        // SAFETY: the table holds a count and `LATE_MOST` words, and the
+        // list that reads it has not been submitted.
+        unsafe {
+            let words = self.table as *mut u32;
+            words.add(1 + slot as usize).write_volatile(offset);
+            words.write_volatile(slot + 1);
+        }
+        self.slots.insert(offset, slot);
+        Some(slot)
+    }
+}
+
+/// For a single record of `kind` and `stride` at `offset` of the host copy
+/// `src` (its number `src_id`) that a draw of `list` is about to read, in a
+/// list that no longer gathers for its prelude ([`gather`]): a slot in a
+/// scratch buffer that ONE pass recorded in the list fills for every such
+/// record of the stretch, which is the list from that pass to the next
+/// command that may write arguments (a dispatch, a draw whose shaders can
+/// store to buffers: `HostList::gather_close`). The pass is recorded where
+/// the stretch's first record is drawn; the records drawn after it are not
+/// known then, so it reads their offsets from a table in the list's upload
+/// memory that the list goes on filling while it is recorded, and how many
+/// there are from the word in front of it. It is as wide as the table, and
+/// its threads past the count do nothing. The scratch buffer, the record's
+/// place in it, and whether the pass was recorded just now (it binds a
+/// compute pipeline of its own: the caller binds its own again). None if
+/// the record does not fit the clamp or nothing could be made: the caller
+/// clamps it as before.
+///
+/// Why: a list that culls and then draws (the title's shadow and geometry
+/// lists: a few dispatches, then hundreds of mesh draws of one record each,
+/// scattered through one argument buffer, with direct draws between them)
+/// stops gathering at its first dispatch, and each record after it that
+/// missed its window had a pass of ours in front of its draw: the card left
+/// drawing for compute and came back, about nine microseconds each. The
+/// landed build's own count in the first room: 1,370 such passes a frame
+/// (1,040 of them "the list had stopped gathering"), in a frame whose 4,244
+/// indirect draws lie in 33 stretches. The records are read where the
+/// stretch begins, which is behind everything that can have written them:
+/// nothing between that point and their draws writes arguments, or the
+/// stretch would have ended there.
+///
+/// The idea of one pass for the executions between two points where the
+/// arguments may change, read from a table the CPU goes on filling, is
+/// avatarmanz/VIctory-7900XTX's (`indirect/batch.rs`); this is written
+/// onto fxceless's gathered records.
+pub(crate) fn gather_late(list: &HostList, (src, src_id): (&ID3D12Resource, u64), offset: u64, spec: (u32, u32)) -> Option<(ID3D12Resource, u64, bool)> {
+    clamp()?;
+    // SAFETY: a live D3D12 buffer resource.
+    let offset = gatherable(unsafe { src.GetGPUVirtualAddress() }, offset, spec)?;
+    let slot = list.gather_late_slot(src, src_id, offset, spec);
+    LATE[match slot {
+        Some((_, _, false)) => 0,
+        Some((_, _, true)) => 1,
+        None => 2,
+    }]
+    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    slot
+}
+
+/// Since the last line, of [`gather_late`]: records that read a slot of a
+/// pass recorded before them, passes recorded (each with its first record),
+/// and records that got none.
+pub(crate) static LATE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Records, into the list `l`, the pass of a [`LateSet`]: as
+/// [`record_gather_as`] for a table whose count is the word at `table_gpu`
+/// and is read when the pass runs, its offsets following. `dst` is in state
+/// `before` (common, or indirect arguments after an earlier pass into it)
+/// and is left in `INDIRECT_ARGUMENT`. Charged to the budget word at
+/// `budget`, the list's own. False, with nothing recorded, if the clamp is
+/// not there or the layout or the addresses do not fit it.
+pub(crate) fn record_gather_late(
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: &ID3D12Resource,
+    table_gpu: u64,
+    spec: (u32, u32),
+) -> bool {
+    match clamp() {
+        Some(c) => record_gather_late_as(c, l, (dst, before), budget, src, table_gpu, spec),
+        None => false,
+    }
+}
+
+fn record_gather_late_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: &ID3D12Resource,
+    table_gpu: u64,
+    (kind, stride): (u32, u32),
+) -> bool {
+    // SAFETY: live D3D12 buffer resources.
+    let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+    if gatherable(src_gpu, 0, (kind, stride)).is_none() || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) || !table_gpu.is_multiple_of(4) {
+        return false;
+    }
+    // Diagnostics: a pass of ours in the list between two waits, counted
+    // with the records clamped one at a time.
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    // The offsets lie behind the count.
+    let constants = [kind, stride, LATE_MOST, 0u32, 4u32 | LIVE_COUNT, 4u32];
+    let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+    let second = [
+        uav_barrier(),
+        transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+    ];
+    // SAFETY: an open list; our root signature and pipeline; live source,
+    // table, scratch destination and budget buffers. The first wait puts
+    // the pass behind every earlier shader write (the argument passes of
+    // this list and of the ones before) and behind every earlier read of
+    // the scratch buffer; the second puts the stretch's draws behind the
+    // pass.
+    unsafe {
+        l.ResourceBarrier(&first);
+        l.SetComputeRootSignature(&c.root);
+        l.SetPipelineState(&c.pso);
+        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.SetComputeRootShaderResourceView(1, src_gpu);
+        l.SetComputeRootShaderResourceView(2, table_gpu);
+        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.Dispatch(LATE_MOST / 64, 1, 1);
+        l.ResourceBarrier(&second);
+    }
+    true
 }
 
 /// Whether every draw served from a window is checked against a fresh
@@ -2474,6 +2663,225 @@ void main() {
             // SAFETY: the list has run; a mapped buffer.
             let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
             assert_eq!(hits, expected, "every record of both windows runs once");
+        }
+    }
+
+    /// The pass of a stretch (`gather_late`): recorded before its table
+    /// names any record, it clamps the records the table names when it
+    /// runs, each as if clamped alone, and stores nothing past the count. A
+    /// second pass into the same scratch buffer, which the first left
+    /// readable as arguments, stores its own records and leaves the slots
+    /// past its count as the first pass left them.
+    #[test]
+    fn warp_stretch_pass_reads_its_table_as_it_is_when_it_runs() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 12;
+        // Scattered as the title keeps them, one of them over the most a
+        // dispatch runs, one of all ones.
+        let records: [(u32, [u32; 3]); 7] = [
+            (0x3350, [5, 1, 1]),
+            (0x0040, [519, 1, 1]),
+            (0x0050, [0, 1, 1]),
+            (0x7ff0, [70000, 1, 1]),
+            (0x1230, [u32::MAX, u32::MAX, u32::MAX]),
+            (0x0010, [9, 7, 3]),
+            (0x2000, [1, 0, 0]),
+        ];
+        let total = 0x8000usize;
+        let mut src = vec![0x5Au8; total];
+        for (at, words) in records {
+            for (w, word) in words.into_iter().enumerate() {
+                let i = at as usize + w * 4;
+                src[i..i + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let slots = u64::from(LATE_MOST * STRIDE);
+        let table_bytes = u64::from(LATE_MOST) * 4 + 4;
+        let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
+        let (_table1_buf, table1_ptr, table1_gpu) = warp.shared_buffer(table_bytes);
+        let (_table2_buf, table2_ptr, table2_gpu) = warp.shared_buffer(table_bytes);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (fill_buf, fill_ptr, _) = warp.shared_buffer(slots);
+        let (back1_buf, back1_ptr, _) = warp.shared_buffer(slots);
+        let (back2_buf, back2_ptr, _) = warp.shared_buffer(slots);
+        let dst_buf = warp.default_uav(slots);
+        // SAFETY: mapped buffers of these sizes; an open list; the scratch
+        // buffer is common and takes a pattern the passes must leave where
+        // they store nothing.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), src_ptr, total);
+            // Offsets nothing named: all ones, far past the buffer.
+            std::ptr::write_bytes(table1_ptr, 0xFF, table_bytes as usize);
+            std::ptr::write_bytes(table2_ptr, 0xFF, table_bytes as usize);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(fill_ptr, 0xEE, slots as usize);
+            warp.list.CopyBufferRegion(&dst_buf, 0, &fill_buf, 0, slots);
+        }
+        let mut first = LateSet::new(src_buf.clone(), 1, (KIND_MESH, STRIDE), dst_buf.clone(), table1_ptr);
+        let mut second = LateSet::new(src_buf.clone(), 1, (KIND_MESH, STRIDE), dst_buf.clone(), table2_ptr);
+        let spec = (KIND_MESH, STRIDE);
+        assert!(record_gather_late_as(&warp.clamp, &warp.list, (&dst_buf, D3D12_RESOURCE_STATE_COPY_DEST), budget_gpu, &src_buf, table1_gpu, spec));
+        // SAFETY: an open list; the scratch buffer, which the pass left
+        // readable as arguments, is copied for the check and put back.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back1_buf, 0, &dst_buf, 0, slots);
+            warp.list.ResourceBarrier(&[transition(&dst_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)]);
+        }
+        assert!(record_gather_late_as(&warp.clamp, &warp.list, (&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT), budget_gpu, &src_buf, table2_gpu, spec));
+        // SAFETY: as above.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst_buf, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back2_buf, 0, &dst_buf, 0, slots);
+        }
+        // The records are named when both passes are recorded already, as a
+        // list's draws name them: the first stretch draws all seven, one of
+        // them twice, the second the last two.
+        for (i, (at, _)) in records.iter().enumerate() {
+            assert_eq!(first.slot(*at), Some(i as u32));
+        }
+        assert_eq!(first.slot(records[2].0), Some(2), "a record drawn twice has one slot");
+        for (i, (at, _)) in records[5..].iter().enumerate() {
+            assert_eq!(second.slot(*at), Some(i as u32));
+        }
+        warp.submit_and_wait();
+        // SAFETY: the work is done; mapped buffers.
+        let (spent, out1, out2) = unsafe {
+            (
+                (budget_ptr as *const u32).read_volatile(),
+                std::slice::from_raw_parts(back1_ptr.cast::<u32>().cast_const(), slots as usize / 4).to_vec(),
+                std::slice::from_raw_parts(back2_ptr.cast::<u32>().cast_const(), slots as usize / 4).to_vec(),
+            )
+        };
+        // Slot i holds record i as the clamp leaves a mesh record clamped
+        // alone: the groups bounded to 65,535 and the other two to one.
+        let want: Vec<[u32; 3]> = records.iter().map(|(_, w)| [w[0].min(65535), w[1].min(1), w[2].min(1)]).collect();
+        for (i, want) in want.iter().enumerate() {
+            assert_eq!(&out1[i * 3..i * 3 + 3], want, "the first pass, slot {i} (the record at {:#x})", records[i].0);
+        }
+        assert!(out1[want.len() * 3..].iter().all(|&w| w == 0xEEEE_EEEE), "the first pass stores nothing past its count");
+        assert_eq!(&out2[..3], &want[5], "the second pass, slot 0");
+        assert_eq!(&out2[3..6], &want[6], "the second pass, slot 1");
+        for (i, want) in want.iter().enumerate().skip(2) {
+            assert_eq!(&out2[i * 3..i * 3 + 3], want, "the second pass leaves slot {i} as the first left it");
+        }
+        assert!(out2[want.len() * 3..].iter().all(|&w| w == 0xEEEE_EEEE), "the second pass stores nothing past the first's records either");
+        let charge = |w: &[u32; 3]| w[0] * w[1] * w[2] * 128;
+        let charged: u32 = want.iter().map(charge).sum::<u32>() + charge(&want[5]) + charge(&want[6]);
+        assert_eq!(spent, charged, "each record charged once a pass, as clamped alone");
+        // The source is read only.
+        // SAFETY: a mapped buffer.
+        assert_eq!(unsafe { std::slice::from_raw_parts(src_ptr.cast_const(), total) }, &src[..]);
+    }
+
+    /// Two stretches of single records in one host list, as `crate::draw`
+    /// records them with `VICTORY_INDIRECT_STRETCH=1`: the first record of
+    /// a stretch gets the stretch's pass in front of its execution, the
+    /// others read their slots with no pass of ours, and the second
+    /// stretch's pass stores into the scratch buffer the first left
+    /// readable as arguments. Between the stretches a record is written on
+    /// the card (what a dispatch that writes arguments does, and why it
+    /// ends a stretch): the second stretch runs it as written. Every record
+    /// runs once. Recorded twice: after the reset the scratch buffer starts
+    /// common again.
+    #[test]
+    fn host_list_stretches_take_one_pass_each_and_every_record_runs_once() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        // What earlier tests left in the debug layer's queue, if it is on.
+        let _ = host.log_messages();
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        const KIND_DISPATCH: u32 = 2;
+        const STRIDE: u32 = 12;
+        let signature = {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: STRIDE,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid single-argument command signature description.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .unwrap();
+            }
+            sig.unwrap()
+        };
+        // Offsets in one argument buffer and the groups each record asks
+        // for; the record at 0x40 is drawn in both stretches and written
+        // between them.
+        const WRITTEN: (u32, u32) = (0x40, 11);
+        let stretches: [&[(u32, u32)]; 2] = [&[(0x40, 1), (0x400, 2), (0x10, 3), (0x7f0, 4)], &[(0x200, 10), WRITTEN, (0x100, 12)]];
+        let total = 0x800usize;
+        let (Some((src, src_ptr)), Some((patch, patch_ptr)), Some((hits_buf, hits_ptr))) = (host.shared_buffer(total as u64), host.shared_buffer(64), host.shared_buffer(256)) else {
+            return;
+        };
+        let expected: u32 = stretches.iter().flat_map(|s| s.iter()).map(|&(_, groups)| groups).sum();
+        // SAFETY: live buffers.
+        let hits_gpu = unsafe { hits_buf.GetGPUVirtualAddress() };
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        for _ in 0..2 {
+            // SAFETY: mappings of these sizes; nothing runs.
+            unsafe {
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+                std::ptr::write_bytes(src_ptr, 0xFF, total);
+                for &(at, groups) in stretches.iter().flat_map(|s| s.iter()).filter(|&&r| r != WRITTEN) {
+                    std::ptr::copy_nonoverlapping([groups, 1, 1].as_ptr().cast::<u8>(), src_ptr.add(at as usize), 12);
+                }
+                std::ptr::copy_nonoverlapping([WRITTEN.1, 1, 1].as_ptr().cast::<u8>(), patch_ptr, 12);
+            }
+            for (n, stretch) in stretches.iter().enumerate() {
+                if n == 1 {
+                    list.gather_close();
+                    // SAFETY: an open list; `src` was read by the first
+                    // stretch's pass (promoted to a shader read), `patch`
+                    // is common; both live until the list has run.
+                    unsafe {
+                        list.list.ResourceBarrier(&[transition(&src, read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.list.CopyBufferRegion(&src, u64::from(WRITTEN.0), &patch, 0, 12);
+                        list.list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+                    }
+                }
+                for (i, &(at, _)) in stretch.iter().enumerate() {
+                    let (scratch, slot, recorded) = gather_late(&list, (&src, 7), u64::from(at), (KIND_DISPATCH, STRIDE)).unwrap();
+                    assert_eq!(recorded, i == 0, "one pass a stretch, in front of its first record");
+                    assert_eq!(slot, i as u64 * u64::from(STRIDE));
+                    // SAFETY: an open list; the worker's root signature and
+                    // pipeline (bound again behind the pass, which bound
+                    // the clamp's); buffers the test holds until the list
+                    // has run.
+                    unsafe {
+                        if recorded {
+                            list.list.SetComputeRootSignature(&worker.root);
+                            list.list.SetPipelineState(&worker.pso);
+                            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                        }
+                        list.list.ExecuteIndirect(&signature, 1, &scratch, slot, None, 0);
+                    }
+                }
+            }
+            list.close();
+            // With the debug layer on: nothing it objects to was recorded.
+            // Read before the submission, which moves the messages to the log.
+            assert_eq!(host.log_messages(), None, "the debug layer found an error");
+            host.execute(&[&list]);
+            list.reset();
+            // SAFETY: the list has run; a mapped buffer.
+            let hits = unsafe { (hits_ptr as *const u32).read_volatile() };
+            assert_eq!(hits, expected, "every record of both stretches runs once, the written one as written");
         }
     }
 }
