@@ -9248,7 +9248,19 @@ impl HostList {
     fn run_deferred(&self, batch: &mut Batch) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
+        // (`VICTORY_COUNTS_BY_THREAD`: a refresh is only noted below and its time never used, so its step, most
+        // of a submission's, reads no clock.)
+        let lean = crate::plaincopy::counts_by_thread();
         for step in &self.deferred().copies {
+            if lean && let Step::Refresh(shadow, address, len) = step {
+                #[cfg(feature = "diagnostics")]
+                {
+                    add(C::Refreshes, 1);
+                    add(C::RefreshBytes, *len as u64);
+                }
+                batch.add(shadow, *address, *len);
+                continue;
+            }
             let started = std::time::Instant::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
