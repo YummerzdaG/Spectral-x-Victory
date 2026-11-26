@@ -402,12 +402,19 @@ pub(crate) struct State {
     last_indirect: (u64, u64),
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// With `VICTORY_DECLARE_ONCE=1`: the render target views and the depth view the host
+    /// list has, once it has any ([`State::set_targets`]): per view the host texture (0: a
+    /// null view) and what its descriptor says.
+    host_targets: Option<(Vec<TargetKey>, Option<TargetKey>)>,
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// With `VICTORY_LIST_VIEWS=1`: this recording of the list, numbered on its first table
+    /// (0: none yet), for the views it makes once (`crate::descriptor::host::ListViews`).
+    recording: u64,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -730,10 +737,12 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     if let Some(gpu) = card_constant(list, address, len as u32) {
         return Some(gpu);
     }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize);
-    Some(gpu)
+    list.fill_scratch(address as *const u8, len)
 }
+
+/// A target view as [`State::set_targets`] knows it: the host texture (0: a null view) and
+/// the view's record key (`RtvRecord::key`).
+type TargetKey = (usize, (usize, [u32; 7]));
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -849,7 +858,8 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let mut rtvs = Vec::new();
+        let mut views = Vec::new();
+        let mut keys: Vec<TargetKey> = Vec::new();
         for &h in handles {
             let Some(record) = crate::descriptor::rtv_record(h) else {
                 once!(
@@ -869,14 +879,16 @@ impl State {
                     .desc()
                     .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
-                    rtvs.push(host.rtv(None, Some(&desc)));
+                    views.push((None, Some(desc)));
+                    keys.push((0, record.key()));
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(Some(texture), record.desc().as_ref()));
+            views.push((Some(texture), record.desc()));
+            keys.push((texture.as_raw() as usize, record.key()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -889,8 +901,24 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some((texture, record))
         });
+        // With `VICTORY_DECLARE_ONCE=1` (`crate::host::declare_once`): the host list has these
+        // very views (the same host textures, the same descriptions), so nothing is set. The
+        // title sets the same targets again and again, each time a host view a target and a
+        // call of the driver. Ported by hand from Neptune VE 2026-11-25l (draw.rs
+        // `host_targets`), from avatarmanz/VIctory-7900XTX ca1d519f, itself after
+        // FQY55kai/ZJOU-VICTORY acf478b8.
+        let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
+        if crate::host::declare_once() {
+            if self.host_targets.as_ref() == Some(&now) {
+                crate::host::SAID_ONCE[2].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            self.host_targets = Some(now);
+        }
+        let rtvs: Vec<_> = views.iter().map(|(texture, desc)| host.rtv(*texture, desc.as_ref())).collect();
+        let dsv = dsv.map(|(texture, record)| host.dsv(texture, record.depth_desc().as_ref()));
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -963,6 +991,8 @@ impl State {
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
+        // A new host list has no targets set.
+        self.host_targets = None;
         if self.targets_set {
             let handles = std::mem::take(&mut self.target_handles);
             self.set_targets(list, &handles, self.depth_handle);
@@ -1254,10 +1284,8 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -2994,11 +3022,39 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            let list_views = crate::descriptor::host::list_views();
+            if list_views && self.recording == 0 {
+                static NEXT: AtomicU64 = AtomicU64::new(1);
+                self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
+                // (`VICTORY_LIST_VIEWS=1`, after Neptune VE / avatarmanz 4e77a879) A view
+                // this recording of the list has made before: its descriptor copied. Made
+                // ready for its read and noted for the texture pass as below.
+                if list_views
+                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
+                    && let Some((view, texture)) = host.make_listed(self.recording, words, index)
+                {
+                    let kind = used
+                        .map(|u| u.kind)
+                        .or_else(|| selected.binary_search(&k).ok().and_then(|_| view_kind(&view)));
+                    if let Some(kind) = kind {
+                        readable(list, kind, &view);
+                    }
+                    if let Some(title) = title_first
+                        && texture
+                    {
+                        host.texture_slot_tabled(title + k, kind.is_some());
+                        if kind.is_some() {
+                            host.mirror(title + k, table + u64::from(k) * 32, true);
+                        }
+                    }
+                    continue;
+                }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         if let Some(gpu) = card_constant(list, address, size) {

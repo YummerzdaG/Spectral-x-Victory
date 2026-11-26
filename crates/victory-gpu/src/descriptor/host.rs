@@ -4442,6 +4442,132 @@ mod record_print_tests {
     }
 }
 
+/// A view a list's tables hold, as one thread made it for one recording of the list
+/// ([`ListViews`]): the view, its descriptor's slot there, the host resource it keeps, and
+/// whether it is a texture's.
+struct ListView {
+    view: View,
+    at: u32,
+    kept: Option<ID3D12Resource>,
+    texture: bool,
+}
+
+/// The descriptors a thread made for one recording of a list, by the record they were made
+/// from, in a heap the card does not see (`VICTORY_LIST_VIEWS=1`, off by default).
+///
+/// Ported by hand from Neptune VE 2026-11-25l (descriptor/host.rs `ListViews`,
+/// `make_listed`), which took it from avatarmanz/VIctory-7900XTX 4e77a879
+/// (GPL-3.0-or-later); credit to both. The title writes every draw's table at a place of its
+/// own, and tables that differ in one constant buffer hold the same views beside it: 12,400
+/// tables of 96,000 slots were made in a frame of theirs (run ve160), each slot's view
+/// looked up, made by the host and kept anew. Here a list makes a view once, as it makes a
+/// table once (`crate::draw::State::tables`), and copies its descriptor. Left out of the
+/// port: Neptune's skip of making a read ready again while the list's count of changes
+/// stands (`READY_TABLES`'s count, which this tree does not keep); every read is made ready
+/// as before.
+struct ListViews {
+    recording: u64,
+    /// (Held: the slots are its memory.)
+    _heap: ID3D12DescriptorHeap,
+    step: usize,
+    start: usize,
+    made: std::collections::HashMap<[u32; 3], ListView>,
+}
+
+impl ListViews {
+    const SLOTS: u32 = 8192;
+
+    fn new() -> Option<ListViews> {
+        let host = host()?;
+        // SAFETY: plain object creation.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    ..Default::default()
+                })
+                .ok()?;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some(ListViews { recording: 0, _heap: heap, step, start, made: Default::default() })
+        }
+    }
+
+    fn slot(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.start + i as usize * self.step }
+    }
+}
+
+thread_local! {
+    static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Since the start: slots of tables made by copying a descriptor the list had made, and
+/// views made for a list the first time (`VICTORY_LIST_VIEWS=1`).
+pub(crate) static LISTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl HostHeap {
+    /// Makes slot `index` (a dynamic one) the view the record `words` names, from this
+    /// thread's descriptor of it if the recording `recording` has made one, else made now
+    /// and kept so ([`ListViews`]). The view and whether it is a texture's; `None` (the
+    /// slot is not made): not a view kept so (a constant buffer, no view, no room).
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<(View, bool)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || recording == 0 {
+            return None;
+        }
+        let host = host()?;
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(ListViews::new()?);
+            }
+            let views = views.as_mut()?;
+            if views.recording != recording {
+                views.recording = recording;
+                views.made.clear();
+            }
+            if views.made.contains_key(&words) {
+                LISTED[0].fetch_add(1, Relaxed);
+            } else {
+                let view = view_at(words[1], words[2])?;
+                let at = views.made.len() as u32;
+                // (A constant buffer's bytes are copied for each draw.)
+                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                    return None;
+                }
+                // A view that cannot be made is left to `make_at` (a null of its kind).
+                let kept = make(&view, views.slot(at))?;
+                let texture = is_texture_view(&view);
+                views.made.insert(words, ListView { view, at, kept, texture });
+                LISTED[1].fetch_add(1, Relaxed);
+            }
+            let made = &views.made[&words];
+            // SAFETY: a slot of the host heap, and one of this thread's heap, which holds a view.
+            unsafe {
+                host.device.CopyDescriptorsSimple(1, self.cpu(index), views.slot(made.at), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            };
+            self.keep(index, made.kept.clone());
+            Some((made.view.clone(), made.texture))
+        })
+    }
+}
+
+/// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=1`; off by
+/// default: for every table, as before).
+pub(crate) fn list_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_LIST_VIEWS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("a list makes a view its tables hold once (VICTORY_LIST_VIEWS=1)");
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 mod own_copy_tests {
     use super::own_bytes_if;
