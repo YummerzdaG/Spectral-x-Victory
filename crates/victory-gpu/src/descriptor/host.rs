@@ -90,6 +90,12 @@ pub(crate) struct HostHeap {
     /// marked in the order they were, with that time and the view's key
     /// ([`HostHeap::stale_kept`]; after Neptune VE 2026-11-25l).
     stale_at: Vec<std::sync::atomic::AtomicU32>,
+    /// Per block of [`TABLED_BLOCK`] title slots: the frame a table was last made in it (as
+    /// [`HostHeap::tabled`] stamps it), and how many of its slots were a table's at some time
+    /// (up to the block's size). A block of the ring of per-draw tables fills up; one of slots
+    /// shaders pick by index holds a few at most (after Neptune VE).
+    tabled_blocks: Vec<std::sync::atomic::AtomicU32>,
+    tabled_ever: Vec<std::sync::atomic::AtomicU8>,
     stale_line: Mutex<std::collections::VecDeque<(u32, u32, u64)>>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
@@ -539,6 +545,17 @@ const TABLED_GRACE: u64 = 8;
 
 /// In [`HostHeap::tabled`]: a draw read the slot in that frame.
 const TABLED_READ: u32 = 1 << 31;
+
+/// The slots of a block of [`HostHeap::tabled_blocks`] (after Neptune VE).
+const TABLED_BLOCK: u32 = 64;
+
+/// Whether the pass over records copied in as bytes also leaves to their draws the slots of
+/// blocks where tables were made lately (`VICTORY_HEAP_SYNC_BLOCKS=1`; off by default here, on in
+/// Neptune VE): see [`HostHeap::left_to_draws`].
+fn heap_sync_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").is_some_and(|v| v == "1"))
+}
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -1024,6 +1041,12 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             stale_line: Mutex::default(),
+            tabled_blocks: (0..if sampler { 0 } else { count / TABLED_BLOCK + 1 })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            tabled_ever: (0..if sampler { 0 } else { count / TABLED_BLOCK + 1 })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -1738,7 +1761,18 @@ impl HostHeap {
             return;
         };
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        if let Some(block) = self.tabled_blocks.get((index / TABLED_BLOCK) as usize)
+            && block.load(Relaxed) != now
+        {
+            block.store(now, Relaxed);
+        }
         let old = stamp.load(Relaxed);
+        if old == 0
+            && let Some(ever) = self.tabled_ever.get((index / TABLED_BLOCK) as usize)
+            && ever.load(Relaxed) < TABLED_BLOCK as u8
+        {
+            ever.fetch_add(1, Relaxed);
+        }
         if !read {
             if old & !TABLED_READ != now {
                 stamp.store(now, Relaxed);
@@ -1760,6 +1794,36 @@ impl HostHeap {
     /// Whether title slot `index` was a table's within the last
     /// [`TABLED_FRAMES`] frames before `frame` (never, if such slots are
     /// to be queued as any other).
+    fn left_to_draws(&self, index: u32, frame: u64) -> bool {
+        // Whether the pass over records copied in as bytes leaves title slot `index` to its
+        // draws: a table's slot lately ([`HostHeap::tabled_lately`]), or, with
+        // `VICTORY_HEAP_SYNC_BLOCKS=1`, a slot in a block of [`TABLED_BLOCK`] slots where tables
+        // were made lately that was a table's at some time, or any slot of such a block three
+        // quarters of whose slots were tables' (the ring of per-draw tables).
+        //
+        // After Neptune VE 2026-11-25l: the title writes tables for draws that are not drawn
+        // (the ray-tracing structure builder's dispatches above all, some 2,000 a frame, dropped
+        // while the builder is off), in the same ring as every other draw's. No draw made their
+        // tables, so their slots were "not a table's lately" and 8,400 to 10,300 records a frame
+        // were mirrored, nearly all in slots a table had read at some time. A slot shaders pick
+        // by index was never a table's, and is mirrored as before (unless its block is the ring's).
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.tabled_lately(index, frame) {
+            return true;
+        }
+        if !tabled_out() || !heap_sync_blocks() {
+            return false;
+        }
+        let block = (index / TABLED_BLOCK) as usize;
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let stamp = self.tabled_blocks.get(block).map_or(0, |b| b.load(Relaxed));
+        if stamp == 0 || u64::from(now.wrapping_sub(stamp)) > TABLED_FRAMES {
+            return false;
+        }
+        self.tabled_stamp(index) != 0
+            || self.tabled_ever.get(block).is_some_and(|e| u32::from(e.load(Relaxed)) >= TABLED_BLOCK * 3 / 4)
+    }
+
     fn tabled_lately(&self, index: u32, frame: u64) -> bool {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
@@ -2132,7 +2196,7 @@ impl HostHeap {
         // made and brought up to date once more by the pass over buffer
         // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
         // are mirrored too, as in run 200.
-        if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
+        if !sync_tables() && self.left_to_draws(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -2214,7 +2278,7 @@ impl HostHeap {
                 }
                 // A table's slot lately: left to its draws, and looked at
                 // again next time.
-                if !tables && self.tabled_lately(index as u32, frame) {
+                if !tables && self.left_to_draws(index as u32, frame) {
                     COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
