@@ -198,6 +198,30 @@ fn pops_collision_sgpr(native: &NativeProgram) -> Option<u8> {
     u8::try_from(prim_mask + 1).ok()
 }
 
+/// Whether a pixel program is declared to test depth before it runs
+/// (`ShaderFlags.ForceEarlyDepthStencil`, HLSL's `[earlydepthstencil]`):
+/// with `VICTORY_EARLY_DEPTH=1`, when the console runs it that way
+/// (`DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER`, bit 12) and it exports no
+/// depth or stencil (bits 0 to 2). Without it the host tests depth after
+/// the program, so a program that writes UAVs writes them for pixels the
+/// depth test then rejects as well: the cell window's glass prepass
+/// (`PS_AlphaPrepass`, 0x1450: depth before the shader, early then late Z,
+/// kill) wrote its velocity and depth behind the partner, the title's
+/// `PS_AlphaVelocityDepthResolve` copied that into the scene depth with the
+/// test "always", and the frosted glass was drawn over her hair and
+/// shoulder. Off by default.
+fn early_depth(native: &NativeProgram) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const EXPORTS: u32 = 0x7;
+    const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
+    let StageIo::Ps { db_shader_control, .. } = &native.io else {
+        return false;
+    };
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+        && db_shader_control & DEPTH_BEFORE_SHADER != 0
+        && db_shader_control & EXPORTS == 0
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -1618,6 +1642,10 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
+        }
+        let mut s = s;
+        if early_depth(x.native) {
+            s.flags |= flags::EARLY_DEPTH;
         }
         Lower {
             s,
