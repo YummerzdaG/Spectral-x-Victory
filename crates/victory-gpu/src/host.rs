@@ -5975,7 +5975,14 @@ impl Host {
         }
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
-        crate::descriptor::sync_heaps();
+        // (`VICTORY_HEAP_SYNC_APART=1`: asked for here, on a thread of its
+        // own, and waited for below before any list is sent.)
+        let apart = crate::descriptor::sync_apart();
+        if apart {
+            crate::descriptor::sync_kick();
+        } else {
+            crate::descriptor::sync_heaps();
+        }
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6060,6 +6067,14 @@ impl Host {
         }
         batch.flush();
         crate::watch::ask_once_end();
+        // The pass asked for above has ended before any list below is sent
+        // (no path leaves this function between the two), and the slots it
+        // left waiting for a texture made meanwhile are made: the first
+        // `make_waiting` may have run before the pass noted them.
+        if apart {
+            crate::descriptor::sync_join();
+            crate::descriptor::make_waiting();
+        }
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.

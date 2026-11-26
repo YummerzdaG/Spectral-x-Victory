@@ -254,6 +254,230 @@ pub(crate) fn sync_heaps() {
     }
 }
 
+/// Whether a submission's [`sync_heaps`] runs on a thread of its own while
+/// the submitting thread prepares the lists (`VICTORY_HEAP_SYNC_APART=1`;
+/// off by default, and then nothing here is used: the submission calls
+/// [`sync_heaps`] itself, as before).
+///
+/// What must hold either way: every heap page the title wrote before its
+/// Execute is mirrored before this submission's lists reach the card. The
+/// submission asks for the pass where it used to make it ([`sync_kick`]),
+/// which is after the title's Execute, and does not send a list before the
+/// pass has ended ([`sync_join`]). The pass reads title memory and takes
+/// the locks it always took; the title's threads mirror slots beside it at
+/// any time already ([`mirror`]).
+#[cfg(windows)]
+pub(crate) fn sync_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_HEAP_SYNC_APART").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_HEAP_SYNC_APART=1: a submission's pass over the records the title copied into its heaps runs on \
+                 a thread of its own while the lists are prepared, and is waited for before they are sent"
+            );
+        }
+        on
+    })
+}
+
+/// One pass asked for and waited for by one thread at a time, made by a
+/// helper thread or, if that one has not begun it, by the asker itself.
+/// No lock: a state, and the thread that waits.
+#[cfg(windows)]
+struct Apart {
+    state: std::sync::atomic::AtomicU8,
+    /// The thread parked in [`Apart::join`], boxed; null if none.
+    waiter: std::sync::atomic::AtomicPtr<std::thread::Thread>,
+}
+
+/// How [`Apart::join`] found the pass.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Joined {
+    /// None was asked for.
+    Idle,
+    /// Asked for and not begun: made by the caller.
+    Stolen,
+    /// Begun or done by the helper.
+    Helped,
+}
+
+#[cfg(windows)]
+impl Apart {
+    const IDLE: u8 = 0;
+    const ASKED: u8 = 1;
+    const RUNNING: u8 = 2;
+    const DONE: u8 = 3;
+
+    const fn new() -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU8::new(Self::IDLE),
+            waiter: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+        }
+    }
+
+    /// Asks for a pass; false if one is asked for or under way already.
+    fn kick(&self) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.state.compare_exchange(Self::IDLE, Self::ASKED, AcqRel, Acquire).is_ok()
+    }
+
+    /// The helper's part: `work` if a pass is asked for and nobody began
+    /// it, then the waiting thread is woken. True if it ran.
+    fn serve(&self, work: impl FnOnce()) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        if self.state.compare_exchange(Self::ASKED, Self::RUNNING, AcqRel, Acquire).is_err() {
+            return false;
+        }
+        // Also if `work` panics: the thread that waits must not wait for ever.
+        struct Done<'a>(&'a Apart);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.state.store(Apart::DONE, Release);
+                let waiter = self.0.waiter.swap(std::ptr::null_mut(), AcqRel);
+                if !waiter.is_null() {
+                    // SAFETY: a box of `join`'s, ours since the swap.
+                    unsafe { Box::from_raw(waiter) }.unpark();
+                }
+            }
+        }
+        let _done = Done(self);
+        work();
+        true
+    }
+
+    /// The asker's part: `work` here if the pass was asked for and not
+    /// begun, else the wait for the helper's end. Nothing is asked for
+    /// afterwards.
+    fn join(&self, work: impl FnOnce()) -> Joined {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        match self.state.compare_exchange(Self::ASKED, Self::RUNNING, AcqRel, Acquire) {
+            Ok(_) => {
+                work();
+                self.state.store(Self::IDLE, Release);
+                return Joined::Stolen;
+            }
+            Err(Self::IDLE) => return Joined::Idle,
+            Err(_) => {}
+        }
+        // A short pass ends while this spins.
+        for _ in 0..256 {
+            if self.state.load(Acquire) == Self::DONE {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        while self.state.load(Acquire) != Self::DONE {
+            let me = Box::into_raw(Box::new(std::thread::current()));
+            let old = self.waiter.swap(me, AcqRel);
+            if !old.is_null() {
+                // SAFETY: a box of an earlier turn here, ours since the swap.
+                drop(unsafe { Box::from_raw(old) });
+            }
+            // The helper ended before it could see the box: not parked.
+            // (An unpark that came anyway is a park elsewhere that returns
+            // early, which every park allows for.)
+            if self.state.load(Acquire) != Self::DONE {
+                std::thread::park();
+            }
+        }
+        let left = self.waiter.swap(std::ptr::null_mut(), AcqRel);
+        if !left.is_null() {
+            // SAFETY: the box put there above, not taken by the helper.
+            drop(unsafe { Box::from_raw(left) });
+        }
+        self.state.store(Self::IDLE, Release);
+        Joined::Helped
+    }
+}
+
+#[cfg(windows)]
+static APART: Apart = Apart::new();
+
+/// Since the last frame line, with `VICTORY_HEAP_SYNC_APART=1`: passes
+/// asked for, those the submitting thread made itself at the join, those
+/// it waited for there, and the microseconds it waited.
+#[cfg(windows)]
+static APART_COUNT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The thread `victory-heap-sync`, started at the first asking; `None` if
+/// it could not be started (every pass is then made at the join).
+#[cfg(windows)]
+fn sync_helper() -> Option<&'static std::thread::Thread> {
+    static HELPER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+    HELPER
+        .get_or_init(|| {
+            std::thread::Builder::new()
+                .name("victory-heap-sync".into())
+                .spawn(|| {
+                    loop {
+                        if !APART.serve(sync_heaps) {
+                            std::thread::park();
+                        }
+                    }
+                })
+                .map(|handle| handle.thread().clone())
+                .inspect_err(|e| {
+                    tracing::warn!("the thread victory-heap-sync could not be started ({e}): the pass is made at the join");
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
+/// [`sync_heaps`] is asked for, to run beside the caller from now on
+/// ([`sync_apart`]). The caller is the submitting thread, with the
+/// submission lock held, and calls [`sync_join`] before any of the
+/// submission's lists reaches the card and before it returns.
+#[cfg(windows)]
+pub(crate) fn sync_kick() {
+    if APART.kick() {
+        APART_COUNT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(helper) = sync_helper() {
+        helper.unpark();
+    }
+}
+
+/// The pass asked for by [`sync_kick`] has ended when this returns: made
+/// here if the helper had not begun it (never later than the pass made in
+/// place would have ended, counted from here), waited for otherwise.
+#[cfg(windows)]
+pub(crate) fn sync_join() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let started = std::time::Instant::now();
+    match APART.join(sync_heaps) {
+        Joined::Idle => {}
+        Joined::Stolen => {
+            APART_COUNT[1].fetch_add(1, Relaxed);
+        }
+        Joined::Helped => {
+            APART_COUNT[2].fetch_add(1, Relaxed);
+            APART_COUNT[3].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        }
+    }
+}
+
+/// With the frame line: what [`sync_kick`] and [`sync_join`] did per frame
+/// over `frames`. Nothing while none was asked for.
+#[cfg(windows)]
+fn apart_line(frames: f64) {
+    let [kicked, stolen, helped, micros] = [0, 1, 2, 3].map(|i| APART_COUNT[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if kicked == 0 {
+        return;
+    }
+    tracing::info!(
+        "the pass over copied descriptor records on a thread of its own (VICTORY_HEAP_SYNC_APART=1): per frame {:.1} \
+         submissions asked for it, {:.1} made it themselves at the join (the helper had not begun), {:.1} waited for the \
+         helper there, {:.0} us each on average",
+        kicked as f64 / frames,
+        stolen as f64 / frames,
+        helped as f64 / frames,
+        micros as f64 / helped.max(1) as f64
+    );
+}
+
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
 /// not the one last seen (mirrored), and the microseconds it took.
@@ -264,6 +488,7 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    apart_line(frames);
     let [pages, looked, mirrored, micros] = [0, 1, 2, 3].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if pages == 0 {
         return;
@@ -1286,6 +1511,234 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// The state of a pass made apart, with no device: asked for once,
+    /// made once, by the helper or by the asker, and nothing left asked.
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_apart_is_made_once_by_helper_or_asker() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let apart = Apart::new();
+        let ran = AtomicU32::new(0);
+        let work = || {
+            ran.fetch_add(1, SeqCst);
+        };
+        // Not asked for: neither makes it.
+        assert_eq!(apart.join(work), Joined::Idle);
+        assert!(!apart.serve(work));
+        assert_eq!(ran.load(SeqCst), 0);
+        // Asked for, no helper: the asker makes it.
+        assert!(apart.kick());
+        assert!(!apart.kick(), "one asking at a time");
+        assert_eq!(apart.join(work), Joined::Stolen);
+        assert_eq!(ran.load(SeqCst), 1);
+        assert!(!apart.serve(work), "nothing left for the helper");
+        // The helper made it before the join.
+        assert!(apart.kick());
+        assert!(apart.serve(work));
+        assert_eq!(apart.join(work), Joined::Helped);
+        assert_eq!(ran.load(SeqCst), 2);
+        assert_eq!(apart.join(work), Joined::Idle);
+        // The helper is in it at the join: the asker waits for its end.
+        for turn in 0..200u32 {
+            let before = ran.load(SeqCst);
+            assert!(apart.kick());
+            let joined = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    apart.serve(|| {
+                        if turn % 2 == 0 {
+                            std::thread::sleep(std::time::Duration::from_micros(300));
+                        }
+                        ran.fetch_add(1, SeqCst);
+                    })
+                });
+                if turn % 4 < 2 {
+                    std::thread::yield_now();
+                }
+                apart.join(work)
+            });
+            assert_ne!(joined, Joined::Idle);
+            assert_eq!(ran.load(SeqCst), before + 1, "made once, and before the join returned");
+            assert_eq!(apart.state.load(SeqCst), Apart::IDLE);
+            assert!(apart.waiter.load(SeqCst).is_null());
+        }
+        // A pass that panics in the helper still ends the wait.
+        assert!(apart.kick());
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| apart.serve(|| panic!("a pass that fails"))));
+        assert!(caught.is_err());
+        assert_eq!(apart.join(work), Joined::Helped);
+    }
+
+    /// The tests below share the one pass of the process ([`APART`]).
+    #[cfg(windows)]
+    static APART_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A placed sampler heap of 64 slots on write-watched memory of the
+    /// test's, and one sampler record elsewhere to copy in as bytes.
+    #[cfg(windows)]
+    fn watched_heap() -> (This, *mut u8, [u64; 2]) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // SAFETY: a fresh allocation.
+        let memory = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                crate::watch::PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!memory.is_null());
+        let desc = HeapDesc {
+            kind: SAMPLERS,
+            count: 64,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        };
+        let placement = Placement {
+            address: memory as u64,
+            size: 64 * 16,
+        };
+        let mut h: This = std::ptr::null();
+        assert_eq!(create(desc, placement, &mut h), S_OK);
+        let mut elsewhere = [0u64; 2];
+        let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        create_sampler(std::ptr::null(), &sampler, elsewhere.as_mut_ptr() as u64);
+        (h, memory.cast(), elsewhere)
+    }
+
+    /// The record copied into slot `index` as bytes, with no call.
+    #[cfg(windows)]
+    fn copy_in(memory: *mut u8, record: &[u64; 2], index: usize) {
+        // SAFETY: the heap slot and the record both hold 16 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(record.as_ptr().cast::<u8>(), memory.add(index * 16), 16) };
+    }
+
+    #[cfg(windows)]
+    fn drop_watched(h: This, memory: *mut u8) {
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        // SAFETY: this allocation belongs to the test.
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(memory.cast(), 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+    }
+
+    /// As `records_copied_as_bytes_are_made_at_the_next_sync`, with the
+    /// pass asked for and joined: the helper thread makes it.
+    #[cfg(windows)]
+    #[test]
+    fn records_copied_as_bytes_are_made_by_the_join_with_the_helper() {
+        let _one = APART_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, memory, record) = watched_heap();
+        if let Some(host) = heap(h).host() {
+            for index in [5usize, 9, 33] {
+                copy_in(memory, &record, index);
+                assert!(!host.made(index as u32));
+                sync_kick();
+                // Every other turn the helper is given time to end first.
+                if index != 9 {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while APART.state.load(std::sync::atomic::Ordering::Acquire) != Apart::DONE
+                        && std::time::Instant::now() < until
+                    {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(APART.state.load(std::sync::atomic::Ordering::Acquire), Apart::DONE, "the helper made the pass");
+                }
+                sync_join();
+                assert!(host.made(index as u32));
+                assert_eq!(APART.state.load(std::sync::atomic::Ordering::Acquire), Apart::IDLE);
+            }
+        }
+        drop_watched(h, memory);
+    }
+
+    /// The same with no helper (asked for, never woken): the join makes
+    /// the pass itself.
+    #[cfg(windows)]
+    #[test]
+    fn records_copied_as_bytes_are_made_by_the_join_alone() {
+        let _one = APART_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (h, memory, record) = watched_heap();
+        if let Some(host) = heap(h).host() {
+            // The asking alone: the helper, if another test started it, is
+            // not woken. (It may still be on its way to its park after an
+            // earlier waking, and take one asking: then once more.)
+            let mut stolen = false;
+            for index in 5..25u32 {
+                copy_in(memory, &record, index as usize);
+                assert!(!host.made(index));
+                assert!(APART.kick());
+                let joined = APART.join(sync_heaps);
+                assert!(host.made(index), "slot {index}, {joined:?}");
+                if joined == Joined::Stolen {
+                    stolen = true;
+                    break;
+                }
+            }
+            assert!(stolen, "made at the join");
+            // A join with nothing asked for does nothing.
+            sync_join();
+            assert!(host.made(5));
+        }
+        drop_watched(h, memory);
+    }
+
+    /// Another thread writes views by calls (each mirrored at once, as a
+    /// title thread does at any time) while passes are asked for and
+    /// joined: the slots made are those of a heap given the same writes
+    /// with the pass made in place.
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_apart_beside_mirroring_makes_what_one_in_place_makes() {
+        let _one = APART_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let sampler = [21, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0x7f7f_ffff, 0];
+        let run = |apart: bool| -> Option<Vec<bool>> {
+            let (h, memory, record) = watched_heap();
+            let made = heap(h).host().map(|host| {
+                let start = memory as u64;
+                std::thread::scope(|scope| {
+                    // Slots 32 to 63 by calls, again and again.
+                    let calls = scope.spawn(move || {
+                        for turn in 0..40u64 {
+                            for index in 32..64u64 {
+                                if (index + turn) % 3 != 0 {
+                                    create_sampler(std::ptr::null(), &sampler, start + index * 16);
+                                }
+                            }
+                        }
+                    });
+                    // Slots 1, 3, 5 ... 29 as bytes, each followed by a pass.
+                    for index in (1..30usize).step_by(2) {
+                        copy_in(memory, &record, index);
+                        if apart {
+                            sync_kick();
+                            std::thread::yield_now();
+                            sync_join();
+                        } else {
+                            sync_heaps();
+                        }
+                        assert!(host.made(index as u32), "slot {index} after its pass");
+                    }
+                    calls.join().expect("the calling thread");
+                });
+                // What the calls wrote last is on pages the passes may not
+                // have seen; one more pass each way.
+                if apart {
+                    sync_kick();
+                    sync_join();
+                } else {
+                    sync_heaps();
+                }
+                (0..64).map(|index| host.made(index)).collect::<Vec<bool>>()
+            });
+            drop_watched(h, memory);
+            made
+        };
+        let (in_place, beside) = (run(false), run(true));
+        assert_eq!(in_place, beside);
+        if let Some(made) = beside {
+            assert_eq!(made.iter().filter(|&&m| m).count(), 15 + 32, "{made:?}");
+        }
     }
 
     #[test]
