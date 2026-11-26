@@ -5,8 +5,8 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Give-backs of dynamic slots refused because another heap took them
 /// ([`HostHeap::release`]): before #1324 these freed the later heap's
@@ -3838,12 +3838,263 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let key = ViewKey {
+        shadow: Arc::as_ptr(&shadow) as usize,
+        unordered: false,
+        format: desc.Format.0,
+        dimension: desc.ViewDimension.0,
+        mapping: desc.Shader4ComponentMapping,
+        first: b.FirstElement,
+        count: b.NumElements,
+        stride: b.StructureByteStride,
+        flags: b.Flags.0,
     };
+    // SAFETY: a live buffer and a slot of a heap of ours (the cache's or the caller's).
+    cached_view(&shadow, key, at, |slot| unsafe {
+        host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), slot)
+    });
     Some(Some(shadow.buffer.clone()))
+}
+
+/// `VICTORY_VIEW_CACHE=1`: a buffer view a table slot needs is made once per (host copy, view description) in a
+/// CPU-side heap of its own and copied into the slot (`CopyDescriptorsSimple`) every other time, instead of the
+/// device making it anew for every table of every draw. pf32 (c32, the prologue cell): the six recording threads
+/// spent 16.8 ms a frame together in `make_at`, most of the making in `CreateShaderResourceView` of buffer views
+/// (the device and the driver ~6-7 ms). Off by default: each slot made by the device, as before.
+///
+/// A cached view is used only for the very host copy it was made from: the key holds the copy's address, and
+/// the entry a weak handle to it, which keeps that address from being given to another copy while the entry
+/// lives (a copy let go and another made at its address cannot meet the old view). The view description is
+/// the one the device would be given, field by field. The cache is cut into [`VIEW_CACHE_SHARDS`] pieces, each
+/// behind its own lock and holding [`VIEW_CACHE_PER`] views, the oldest made over first; a view is copied out
+/// under its piece's lock, so it is not made over meanwhile.
+fn view_cache_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_VIEW_CACHE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_CACHE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`view_cache_on`], for its thread only.
+    static TEST_VIEW_CACHE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+mod view_cache_tests {
+    use super::*;
+
+    /// With the cache, the first view of a host copy is made into it and the same view again is copied from it;
+    /// another description is made anew; another host copy at another address never meets the first one's view.
+    /// The device stays alive throughout.
+    #[test]
+    fn a_buffer_view_is_made_once_and_copied_after() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        TEST_VIEW_CACHE.set(Some(true));
+        let title = vec![0u8; 64 << 10];
+        let start = title.as_ptr() as u64;
+        crate::shadow::register(start as usize, start, title.len() as u64);
+        let shadow = crate::shadow::find(start, title.len() as u64).expect("a host copy");
+        let srv = |first: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: 64,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        let key = |shadow: &Arc<crate::shadow::Shadow>, first: u64| ViewKey {
+            shadow: Arc::as_ptr(shadow) as usize,
+            unordered: false,
+            format: DXGI_FORMAT_R32_TYPELESS.0,
+            dimension: D3D12_SRV_DIMENSION_BUFFER.0,
+            mapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            first,
+            count: 64,
+            stride: 0,
+            flags: D3D12_BUFFER_SRV_FLAG_RAW.0,
+        };
+        let made = |shadow: &Arc<crate::shadow::Shadow>, first: u64, slot: u32| {
+            let before = [VIEW_CACHE_ASKS[0].load(Relaxed), VIEW_CACHE_ASKS[1].load(Relaxed)];
+            let desc = srv(first);
+            // SAFETY: a live buffer and a slot of a heap of ours.
+            cached_view(shadow, key(shadow, first), heap.cpu(slot), |at| unsafe {
+                host.device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
+            });
+            [VIEW_CACHE_ASKS[0].load(Relaxed) - before[0], VIEW_CACHE_ASKS[1].load(Relaxed) - before[1]]
+        };
+        assert_eq!(made(&shadow, 0, 0), [0, 1], "first: made");
+        assert_eq!(made(&shadow, 0, 1), [1, 0], "the same view again: copied");
+        assert_eq!(made(&shadow, 16, 2), [0, 1], "another description: made");
+        // Another host copy (another buffer at another address): never the first one's view.
+        let other_title = vec![0u8; 64 << 10];
+        let other_start = other_title.as_ptr() as u64;
+        crate::shadow::register(other_start as usize, other_start, other_title.len() as u64);
+        let other = crate::shadow::find(other_start, other_title.len() as u64).expect("a host copy");
+        assert!(!Arc::ptr_eq(&shadow, &other));
+        assert_eq!(made(&other, 0, 3), [0, 1], "another copy: made");
+        // Off: made by the caller every time, the cache not asked.
+        TEST_VIEW_CACHE.set(Some(false));
+        assert_eq!(made(&shadow, 0, 4), [0, 0]);
+        TEST_VIEW_CACHE.set(None);
+        // SAFETY: a plain device query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        crate::shadow::unregister(other_start as usize, other_start);
+        crate::shadow::unregister(start as usize, start);
+    }
+}
+
+const VIEW_CACHE_SHARDS: usize = 16;
+const VIEW_CACHE_PER: u32 = 4096;
+
+/// What a cached buffer view was made from ([`view_cache_on`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ViewKey {
+    /// The host copy's address (`Arc::as_ptr`).
+    shadow: usize,
+    unordered: bool,
+    format: i32,
+    dimension: i32,
+    /// Shader views only (0 for unordered access).
+    mapping: u32,
+    first: u64,
+    count: u32,
+    stride: u32,
+    flags: i32,
+}
+
+struct ViewShard {
+    map: std::collections::HashMap<ViewKey, u32>,
+    /// Slot by slot: what it holds, with a weak handle to its host copy.
+    slots: Vec<Option<(ViewKey, std::sync::Weak<crate::shadow::Shadow>)>>,
+    /// The next slot to make over.
+    hand: u32,
+}
+
+struct ViewCache {
+    /// Kept alive for the cache's handles.
+    _heap: ID3D12DescriptorHeap,
+    start: usize,
+    step: u32,
+    shards: Vec<Mutex<ViewShard>>,
+}
+
+/// Since the start: views copied from the cache, and made into it.
+pub(crate) static VIEW_CACHE_ASKS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn view_cache() -> Option<&'static ViewCache> {
+    static CACHE: std::sync::OnceLock<Option<ViewCache>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let host = host()?;
+            let total = VIEW_CACHE_SHARDS as u32 * VIEW_CACHE_PER;
+            // SAFETY: plain heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: total,
+                    ..Default::default()
+                })
+            }
+            .map_err(|e| tracing::warn!(%e, "no heap for the buffer view cache (VICTORY_VIEW_CACHE): views made as before"))
+            .ok()?;
+            // SAFETY: a live heap and device.
+            let (start, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                )
+            };
+            tracing::info!(views = total, "buffer views made once per host copy and copied into table slots (VICTORY_VIEW_CACHE=1)");
+            Some(ViewCache {
+                _heap: heap,
+                start,
+                step,
+                shards: (0..VIEW_CACHE_SHARDS)
+                    .map(|_| {
+                        Mutex::new(ViewShard {
+                            map: std::collections::HashMap::new(),
+                            slots: vec![None; VIEW_CACHE_PER as usize],
+                            hand: 0,
+                        })
+                    })
+                    .collect(),
+            })
+        })
+        .as_ref()
+}
+
+/// Writes the view `key` describes of `shadow`'s buffer at `at`: with [`view_cache_on`], copied from the cache
+/// (made into it by `create` first if it holds none for this very copy); otherwise, or with no cache, made there
+/// by `create`.
+fn cached_view(
+    shadow: &Arc<crate::shadow::Shadow>,
+    key: ViewKey,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE),
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (Some(cache), Some(host)) = (view_cache_on().then(view_cache).flatten(), host()) else {
+        create(at);
+        return;
+    };
+    let piece = (key.shadow >> 6 ^ key.first as usize ^ (key.count as usize) << 7 ^ key.unordered as usize) % VIEW_CACHE_SHARDS;
+    let mut shard = cache.shards[piece].lock().unwrap_or_else(|e| e.into_inner());
+    let base = piece as u32 * VIEW_CACHE_PER;
+    let handle = |slot: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: cache.start + ((base + slot) * cache.step) as usize,
+    };
+    let hit = shard.map.get(&key).copied().filter(|&slot| {
+        // The same copy (its address cannot be another copy's while the weak handle lives).
+        shard.slots[slot as usize]
+            .as_ref()
+            .is_some_and(|(k, weak)| *k == key && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(shadow)))
+    });
+    let slot = match hit {
+        Some(slot) => {
+            VIEW_CACHE_ASKS[0].fetch_add(1, Relaxed);
+            slot
+        }
+        None => {
+            VIEW_CACHE_ASKS[1].fetch_add(1, Relaxed);
+            let slot = shard.hand;
+            shard.hand = (shard.hand + 1) % VIEW_CACHE_PER;
+            if let Some((old, _)) = shard.slots[slot as usize].take() {
+                shard.map.remove(&old);
+            }
+            create(handle(slot));
+            shard.slots[slot as usize] = Some((key, Arc::downgrade(shadow)));
+            shard.map.insert(key, slot);
+            slot
+        }
+    };
+    // SAFETY: a slot of the cache's CPU-side heap (not made over while the piece's lock is held) into a slot of
+    // the caller's heap.
+    unsafe { host.device.CopyDescriptorsSimple(1, at, handle(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let n = VIEW_CACHE_ASKS[0].load(Relaxed) + VIEW_CACHE_ASKS[1].load(Relaxed);
+    if n.is_multiple_of(1 << 20) {
+        tracing::info!(
+            copied = VIEW_CACHE_ASKS[0].load(Relaxed),
+            made = VIEW_CACHE_ASKS[1].load(Relaxed),
+            "buffer view cache, since the start: views copied from it, views made into it (VICTORY_VIEW_CACHE)"
+        );
+    }
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -3943,11 +4194,24 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let key = ViewKey {
+        shadow: Arc::as_ptr(&shadow) as usize,
+        unordered: true,
+        format: desc.Format.0,
+        dimension: desc.ViewDimension.0,
+        mapping: 0,
+        first: b.FirstElement,
+        count: b.NumElements,
+        stride: b.StructureByteStride,
+        flags: b.Flags.0,
     };
+    // (No counter: `CounterOffsetInBytes` is 0 and no counter resource is given, above.)
+    // SAFETY: a live buffer and a slot of a heap of ours (the cache's or the caller's).
+    cached_view(&shadow, key, at, |slot| unsafe {
+        host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), slot)
+    });
     Some(Some(shadow.buffer.clone()))
 }
 
