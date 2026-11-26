@@ -78,6 +78,23 @@ struct Journal {
     /// other ahead asking is made, and `ahead` stays, until
     /// [`ask_once_end`].
     kept: bool,
+    /// With [`merge_pieces`]: page number → the 4 KiB pieces its last
+    /// written asking found written ([`Pieces`]).
+    pieces: BTreeMap<usize, Pieces>,
+}
+
+/// What the last asking that found a 64 KiB page written knows of it piece by piece ([`merge_pieces`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pieces {
+    /// That asking (the page's `written` entry while this one stands).
+    asking: u64,
+    /// The asking that had found the page written before it (0: never).
+    prev: u64,
+    /// The kernel's 4 KiB pages it found written, bit by bit.
+    mask: u16,
+    /// Something wrote the page at that asking without saying which pieces (our own writes, the guards, a
+    /// view of our own): the whole page counts.
+    whole: bool,
 }
 
 static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
@@ -88,7 +105,122 @@ static JOURNAL: Mutex<Journal> = Mutex::new(Journal {
     ahead: Vec::new(),
     ahead_asked: 0,
     kept: false,
+    pieces: BTreeMap::new(),
 });
+
+/// `VICTORY_MERGE_PIECES=1`: the journal also keeps which 4 KiB pieces of a 64 KiB page the kernel found
+/// written ([`Pieces`]), and the look for the title's bytes under flights' shader writes
+/// (`Shadow::merge_under_writes`) reads and compares only those pieces of a page, where they are known to be
+/// all the title wrote since the copy took the page ([`written_pieces`]); otherwise the whole page, as
+/// before. pf32 (c32): 250-330 pages a frame looked at, 64 KiB each read through the kernel and compared
+/// byte by byte (~19 MB) for 3-6 MB the title changed; that look took 7.4 ms of the submitting thread a frame.
+/// The pieces are noted under the journal's own lock; no lock is added. Off by default.
+pub(crate) fn merge_pieces() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MERGE_PIECES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_PIECES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`merge_pieces`], for its thread only.
+    pub(crate) static TEST_MERGE_PIECES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes 64 KiB page `page` written at asking `now`, every way the journal is told: `piece` the kernel's 4 KiB
+/// page inside it that was found written, or `None` for a write known only by the page (the whole page counts).
+/// Returns the asking that had last found the page written (0: never).
+fn note_written(j: &mut Journal, page: usize, now: u64, piece: Option<usize>) -> u64 {
+    let prev = j.written.insert(page, now).unwrap_or(0);
+    if merge_pieces() {
+        let bit = |p: usize| 1u16 << ((p % PAGE) / KERNEL_PAGE);
+        match j.pieces.get_mut(&page) {
+            // Again at the same asking: more pieces, or the whole page.
+            Some(f) if f.asking == now => match piece {
+                Some(p) => f.mask |= bit(p),
+                None => f.whole = true,
+            },
+            _ => {
+                j.pieces.insert(
+                    page,
+                    Pieces {
+                        asking: now,
+                        prev: if prev == now { u64::MAX } else { prev },
+                        mask: piece.map_or(0, bit),
+                        whole: piece.is_none(),
+                    },
+                );
+            }
+        }
+    }
+    prev
+}
+
+#[cfg(test)]
+mod pieces_tests {
+    use super::*;
+
+    /// The pieces are given only where they are all the title wrote since the copy took the page; every other
+    /// case says "the whole page".
+    #[test]
+    fn pieces_are_given_only_where_they_are_all_that_was_written() {
+        TEST_MERGE_PIECES.set(Some(true));
+        // A page far from any title memory, and askings far above the run's: the journal is shared.
+        let page = (usize::MAX / PAGE) - 7;
+        let at = |piece: usize| page * PAGE + piece * KERNEL_PAGE;
+        let (a1, a2) = (u64::MAX / 2, u64::MAX / 2 + 10);
+        {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(note_written(&mut j, page, a1, Some(at(3))), 0);
+            note_written(&mut j, page, a1, Some(at(5)));
+        }
+        // Taken before the first write: pieces 3 and 5.
+        assert_eq!(written_pieces(page, a1 - 1), Some(1 << 3 | 1 << 5));
+        // Never taken, or taken at or after the write: the whole page / not stale.
+        assert_eq!(written_pieces(page, 0), None);
+        assert_eq!(written_pieces(page, a1), None);
+        {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(note_written(&mut j, page, a2, Some(at(9))), a1);
+        }
+        // Taken between the two askings: only the second's piece.
+        assert_eq!(written_pieces(page, a1 + 1), Some(1 << 9));
+        // Taken before both: two askings since, the whole page.
+        assert_eq!(written_pieces(page, a1 - 1), None);
+        {
+            // A write named by the page alone at the same asking: the whole page.
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            note_written(&mut j, page, a2, None);
+        }
+        assert_eq!(written_pieces(page, a1 + 1), None);
+        // Off: never.
+        TEST_MERGE_PIECES.set(Some(false));
+        assert_eq!(written_pieces(page, a1 + 1), None);
+        TEST_MERGE_PIECES.set(None);
+        let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+        j.written.remove(&page);
+        j.pieces.remove(&page);
+    }
+}
+
+/// The 4 KiB pieces (bits, low first) of the 64 KiB page `page` that the title may have written since a host
+/// copy took the page at asking `taken`, if the journal knows them piece by piece: the page's last written
+/// asking is the only one after `taken` (the one before it is no later than `taken`), and that asking found
+/// it written by the kernel's pages alone. `None`: the whole page counts (unknown, never taken, written at two
+/// askings since, or written some way that names no pieces). For copies that took the page plainly (`taken`
+/// a plain asking number).
+pub(crate) fn written_pieces(page: usize, taken: u64) -> Option<u16> {
+    if !merge_pieces() || taken == 0 {
+        return None;
+    }
+    let j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+    let last = *j.written.get(&page)?;
+    let f = j.pieces.get(&page)?;
+    (f.asking == last && !f.whole && f.mask != 0 && f.prev <= taken && last > taken).then_some(f.mask)
+}
 
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
@@ -289,7 +421,7 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // (fxceless/victory-fork#410).
     j.ahead_asked = now;
     for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.written.insert(page, now);
+        note_written(&mut j, page, now, None);
     }
 }
 
@@ -332,7 +464,7 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     let now = j.asked;
     let found: Vec<usize> = j.found[..count].to_vec();
     for &at in &found {
-        j.written.insert(at / PAGE, now);
+        note_written(j, at / PAGE, now, Some(at));
     }
     Some((now, j.resets, found))
 }
@@ -361,10 +493,10 @@ pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     if j.kept || !j.ahead.is_empty() {
         j.ahead_asked = now;
     }
-    let before = j.written.insert(page, now).unwrap_or(0);
+    let before = note_written(j, page, now, None);
     for &other in others {
         if other != page {
-            j.written.insert(other, now);
+            note_written(j, other, now, None);
         }
     }
     (before, now)
@@ -430,8 +562,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     }
     let now = j.ahead_asked;
     for k in 0..count {
-        let page = j.found[k] / PAGE;
-        j.written.insert(page, now);
+        let at = j.found[k];
+        note_written(j, at / PAGE, now, Some(at));
     }
     true
 }
@@ -577,10 +709,15 @@ fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64,
     }
     j.asked += 1;
     let now = j.asked;
-    let pages: Vec<usize> = j.found[..count].iter().map(|&at| at / PAGE).chain(guarded).collect();
-    for &page in &pages {
-        j.written.insert(page, now);
+    // The kernel's pages piece by piece; what the guards found by the page.
+    let found: Vec<usize> = j.found[..count].to_vec();
+    for &at in &found {
+        note_written(j, at / PAGE, now, Some(at));
     }
+    for &page in &guarded {
+        note_written(j, page, now, None);
+    }
+    let pages: Vec<usize> = found.iter().map(|&at| at / PAGE).chain(guarded).collect();
     // The light refresh: the guards were asked, and what they found is
     // noted. The blocks they made clean are known by their bits from now
     // on (the journal's lock is still held: no other asking came between).

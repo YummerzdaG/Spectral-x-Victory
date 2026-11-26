@@ -1979,6 +1979,16 @@ pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
 
+/// Since the last frame-rate line, with `VICTORY_MERGE_PIECES`: pages of [`Shadow::merge_under_writes`] done by
+/// their written 4 KiB pieces alone, and those pieces (the others were done whole). Each piece read counts in
+/// [`MERGED`]'s first figure as a page does.
+static MERGE_PIECES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`MERGE_PIECES`], taken.
+pub(crate) fn merge_pieces_stats() -> [u64; 2] {
+    [0, 1].map(|i| MERGE_PIECES[i].swap(0, Ordering::Relaxed))
+}
+
 /// `runs` (in order) with those a gap of `gap` bytes or fewer apart made
 /// one run, the gap's bytes included.
 fn joined_over(runs: Vec<(usize, usize)>, gap: usize) -> Vec<(usize, usize)> {
@@ -3499,12 +3509,32 @@ impl Shadow {
                 MERGE_GAVE_UP[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
-            let stale: Vec<usize> = {
+            // With each, when the copy took it (`VICTORY_MERGE_PIECES`: the journal may then name the pieces
+            // written since; asked after the copy's lock is let go).
+            let stale: Vec<(usize, u64)> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 stale_pages_in(base, &copied, a, e, &written)
+                    .into_iter()
+                    .map(|page| (page, copied.get(page - base).copied().unwrap_or(0)))
+                    .collect()
             };
-            for page in stale {
-                let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+            for (page, taken) in stale {
+                let pieces = if taken & ECHO_BIT == 0 { crate::watch::written_pieces(page, taken) } else { None };
+                let whole = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+                let ranges: Vec<(usize, usize)> = match pieces {
+                    Some(mask) => (0..PAGE / 4096)
+                        .filter(|i| mask & (1 << i) != 0)
+                        .map(|i| ((page * PAGE + i * 4096).max(a), (page * PAGE + (i + 1) * 4096).min(e)))
+                        .filter(|(lo, hi)| lo < hi)
+                        .collect(),
+                    None => vec![whole],
+                };
+                if pieces.is_some() {
+                    MERGE_PIECES[0].fetch_add(1, Ordering::Relaxed);
+                    MERGE_PIECES[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                }
+                let mut all_read = true;
+                for (lo, hi) in ranges {
                 if lo >= hi {
                     continue;
                 }
@@ -3522,6 +3552,7 @@ impl Shadow {
                 // A page that is not there is left as it is, and looked at
                 // again next time.
                 if !crate::host::read_into(lo as *const u8, title) {
+                    all_read = false;
                     continue;
                 }
                 MERGED[0].fetch_add(1, Ordering::Relaxed);
@@ -3562,10 +3593,13 @@ impl Shadow {
                     }
                 }
                 drop(before);
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
+                // only whole pages, and the page is looked at again. (By
+                // pieces: every piece the title wrote since was put in;
+                // the others are as the copy took them.)
+                if all_read && (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(at) = copied.get_mut(page - base) {
                         *at = now;
