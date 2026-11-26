@@ -3928,6 +3928,16 @@ fn late_line(frames: f64) {
             "the relay's write-back per frame: {wrote:.0} pages of 64 KiB written into title memory, {kept:.0} of them kept \
              current in their copy (VICTORY_ECHO_SKIP=1), {left:.0} to be read in again by the next refresh (the echo)"
         );
+        {
+            let [asked, us, skipped, filled, held] = crate::watch::hole_stats();
+            tracing::info!(
+                "holes of view memory per frame: {:.0} questions to Windows at the guards' askings, {:.2} ms; {:.0} held holes \
+                 left alone (VICTORY_KNOWN_HOLES=1), {filled} found filled with nobody telling; {held} holes held",
+                asked as f64 / frames,
+                us as f64 / frames / 1000.0,
+                skipped as f64 / frames
+            );
+        }
         if let Some([guarded, opened, rested, held]) = crate::watch::heap_stats() {
             let [guarded, opened, rested] = [guarded, opened, rested].map(|n| n as f64 / frames);
             tracing::info!(

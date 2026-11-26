@@ -974,6 +974,10 @@ struct Guards {
     heap: BTreeSet<usize>,
     /// Of those, when a write last opened each ([`now_us`]).
     heap_opened: BTreeMap<usize, u64>,
+    /// With [`known_holes`]: blocks of `absent` that lie in a placeholder
+    /// reservation, which only a mapping of the runtime's fills (it tells,
+    /// [`title_memory_remapped`]): no question to Windows at an asking.
+    holes: BTreeSet<usize>,
 }
 
 /// Whether a block once guarded stays known as view memory while its
@@ -1025,6 +1029,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     viewed: BTreeSet::new(),
     heap: BTreeSet::new(),
     heap_opened: BTreeMap::new(),
+    holes: BTreeSet::new(),
 });
 
 /// Whether refreshes guard the title's write-watched memory (its heaps) as
@@ -1114,16 +1119,175 @@ fn now_us() -> u64 {
     START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
 }
 
+/// Whether holes of view memory in placeholders are known for what they
+/// are (`VICTORY_KNOWN_HOLES=1`; off by default). Ported by hand from
+/// codec-d/cool_fox (avatarmanz's tree; watch.rs `known_holes`,
+/// `placeholder`, `look_at_holes`), credit to both.
+///
+/// Most view ranges asked about have holes: placeholders the title maps
+/// its pages into as it streams. Such a range never took the guards' fast
+/// way (every block clean): each asking put a question to Windows for its
+/// holes (`uncommitted_end`), under the guards' lock (cool_fox's run
+/// next1-1: 1,125 of a frame's 1,530 view ranges, 111 ms a frame of all
+/// threads' time waiting for that lock; ours, 11-26 nwa: 'guards' 12.5 ms
+/// a frame of the submitting thread). A hole in a placeholder can only be
+/// filled by the runtime's mapping, which tells us first, so the guards
+/// hold it: no question, and the fast way counts it unchanged. A
+/// hundredth of the held holes is looked at once a frame
+/// ([`look_at_holes`]) in case one was filled with nobody telling.
+///
+/// `VICTORY_KNOWN_HOLES=alt`: twenty seconds with, twenty without, in turn,
+/// each change said in the log (holes are kept in both, so the phase with
+/// finds them held), for measuring it in one scene.
+fn known_holes() -> bool {
+    match holes_mode() {
+        0 => false,
+        1 => true,
+        _ => {
+            static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let on = (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_secs() / 20) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(on), std::sync::atomic::Ordering::Relaxed) != u8::from(on) {
+                tracing::info!(
+                    "held holes of view memory are left alone from now (VICTORY_KNOWN_HOLES=alt): {}",
+                    if on { "ON" } else { "off, asked about as usual" }
+                );
+            }
+            on
+        }
+    }
+}
+
+/// [`known_holes`]: 0 off, 1 on, 2 in turn.
+fn holes_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_KNOWN_HOLES").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("alt") => 2,
+            _ => 0,
+        };
+        if mode > 0 {
+            tracing::info!(mode, "holes of view memory in placeholders are held, not asked about (VICTORY_KNOWN_HOLES)");
+        }
+        mode
+    })
+}
+
+/// Whether holes in placeholders are kept (both phases of `alt`).
+fn holes_kept() -> bool {
+    holes_mode() > 0
+}
+
+/// Whether `block` lies in a placeholder reservation: one whose pages come
+/// to be only by mapping a view (or an allocation) in its place, which an
+/// ordinary commit cannot do (the region's flags, class 7 of
+/// `NtQueryVirtualMemory`, as cool_fox asks).
+fn placeholder(block: usize) -> bool {
+    /// `MEMORY_REGION_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Region {
+        allocation_base: usize,
+        allocation_protect: u32,
+        region_type: u32,
+        region_size: usize,
+        commit_size: usize,
+        partition_id: usize,
+        node_preference: usize,
+    }
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryVirtualMemory(
+            process: *mut std::ffi::c_void,
+            at: *const std::ffi::c_void,
+            class: u32,
+            out: *mut std::ffi::c_void,
+            len: usize,
+            returned: *mut usize,
+        ) -> i32;
+    }
+    const MEMORY_REGION_INFORMATION_EX: u32 = 7;
+    const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    let mut region = Region::default();
+    // SAFETY: the answer's room and its size.
+    let status = unsafe {
+        NtQueryVirtualMemory(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            (block * BLOCK) as *const _,
+            MEMORY_REGION_INFORMATION_EX,
+            (&raw mut region).cast(),
+            size_of::<Region>(),
+            std::ptr::null_mut(),
+        )
+    };
+    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+}
+
+/// Since the last frame line: the guards' questions to Windows about holes
+/// (`uncommitted_end` at an asking) and their microseconds, held holes an
+/// asking left alone ([`known_holes`]), and held holes found filled with
+/// nobody telling.
+static HOLE_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`HOLE_STATS`], taken, and the holes held now.
+pub(crate) fn hole_stats() -> [u64; 5] {
+    let [asked, us, skipped, filled] = HOLE_STATS.each_ref().map(|s| s.swap(0, std::sync::atomic::Ordering::Relaxed));
+    [asked, us, skipped, filled, guards().holes.len() as u64]
+}
+
+/// Once a frame, with [`known_holes`]: a hundredth of the held holes are
+/// looked at, in case one was filled with nobody telling (which no title we
+/// know does).
+pub(crate) fn look_at_holes() {
+    const PARTS: usize = 100;
+    if !holes_kept() {
+        return;
+    }
+    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let blocks: Vec<usize> = {
+        let g = guards();
+        let from = FROM.load(std::sync::atomic::Ordering::Relaxed);
+        let part: Vec<usize> = g.holes.range(from..).take(g.holes.len() / PARTS + 1).copied().collect();
+        FROM.store(part.last().map_or(0, |b| b + 1), std::sync::atomic::Ordering::Relaxed);
+        part
+    };
+    let mut until = 0;
+    for block in blocks {
+        if block >= until {
+            until = uncommitted_end(block);
+        }
+        if block >= until {
+            let mut g = guards();
+            if g.holes.remove(&block) {
+                g.absent.remove(&block);
+                HOLE_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        address = format_args!("{:#x}", block * BLOCK),
+                        "a held hole of view memory was filled with nobody telling (VICTORY_KNOWN_HOLES)"
+                    );
+                });
+            }
+        }
+    }
+}
+
 /// The runtime committed, decommitted or freed title memory `[at, at +
 /// len)` that is no view: what stands there has the protection it was
 /// given, so the guards forget it (with [`heap_rest`]; the write watch
 /// answers for it again until it is taken over anew).
 pub fn title_memory_committed(at: usize, len: usize) {
-    if heap_rest().is_none() || len == 0 {
+    if (heap_rest().is_none() && !holes_kept()) || len == 0 {
         return;
     }
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let mut g = guards();
+    let holes: Vec<usize> = g.holes.range(range.clone()).copied().collect();
+    for block in holes {
+        g.holes.remove(&block);
+    }
     let held: Vec<usize> = g.heap.range(range).copied().collect();
     for block in held {
         g.heap.remove(&block);
@@ -1184,6 +1348,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // Nothing written, mapped or new since the range was last taken.
         return Some(written);
     }
+    // With `known_holes`: clean but for holes the guards hold (a hole is
+    // never clean: its guard could not be set).
+    let held_holes = known_holes();
+    if held_holes && !g.holes.is_empty() {
+        let holes = g.holes.range(first..last).count();
+        if holes > 0 && clean.len() + holes == last - first {
+            HOLE_STATS[2].fetch_add(holes as u64, std::sync::atomic::Ordering::Relaxed);
+            return Some(written);
+        }
+    }
     let mut next_clean = 0;
     let mut uncommitted_until = first;
     for block in first..=last {
@@ -1192,11 +1366,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         let is_clean = next_clean < clean.len() && clean[next_clean] == block;
         let mut open = block < last && !is_clean;
-        if open && g.absent.contains(&block) {
+        if open && held_holes && g.absent.contains(&block) && g.holes.contains(&block) {
+            // A held hole (`known_holes`): only the runtime's mapping fills
+            // it, and it tells.
+            HOLE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            open = false;
+        } else if open && g.absent.contains(&block) {
             // Ordinary commits need no runtime mapping notification. Reuse
             // this asking's query for the following blocks in the same region.
             if block >= uncommitted_until {
+                let asking = std::time::Instant::now();
                 uncommitted_until = uncommitted_end(block);
+                HOLE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                HOLE_STATS[1].fetch_add(asking.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
             }
             open = block >= uncommitted_until;
             if open {
@@ -1380,6 +1562,9 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             let error = std::io::Error::last_os_error();
             if block < uncommitted_end(block) {
                 g.absent.insert(block);
+                if holes_kept() && placeholder(block) {
+                    g.holes.insert(block);
+                }
             } else {
                 // Diagnostics: a committed block that will not be made
                 // read-only is reported written at every asking and never
@@ -1706,6 +1891,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
+        g.holes.remove(&block);
     }
     let held: Vec<usize> = g.heap.range(range.clone()).copied().collect();
     for block in held {
@@ -1896,6 +2082,37 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_KNOWN_HOLES`: a placeholder reservation is told apart from an
+    /// ordinary one by its region's flags.
+    #[test]
+    fn placeholders_are_told_apart_from_reservations() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+        // SAFETY: a fresh placeholder of two blocks, freed at the end.
+        let held = unsafe {
+            VirtualAlloc2(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(held, 0);
+        // SAFETY: a fresh reservation, freed at the end.
+        let plain = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(plain, 0);
+        assert!(placeholder(held / BLOCK));
+        assert!(placeholder(held / BLOCK + 1));
+        assert!(!placeholder(plain / BLOCK));
+        // SAFETY: our reservations.
+        unsafe {
+            VirtualFree(held as *mut _, 0, MEM_RELEASE);
+            VirtualFree(plain as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// `VICTORY_HEAP_GUARD`: a write-watched range the write watch answered

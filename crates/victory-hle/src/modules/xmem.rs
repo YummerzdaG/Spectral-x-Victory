@@ -154,8 +154,9 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
-    if !base.is_null() && !at.is_null() {
-        // Committed (or reserved) again: its protection is what was asked.
+    if !at.is_null() {
+        // Committed (or reserved, again): its protection is what was asked,
+        // and what the GPU side held of holes there is gone.
         victory_gpu::title_memory_committed(at as usize, size);
     }
     if base.is_null() {
