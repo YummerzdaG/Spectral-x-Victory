@@ -891,6 +891,85 @@ fn holds(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> (f64, f3
     (set as f64 * 100.0 / (w * h).max(1) as f64, high)
 }
 
+/// For a float format (lod-streaming 11-26, the black glint centres): the
+/// texels whose color channels hold +infinity, -infinity, a NaN or a finite
+/// value too big for a 16-bit float (from 32768 in the 16- and 11-bit
+/// floats, above 65504 in 32-bit ones), counted in that order, and each
+/// texel's class (0 none, 1 +inf, 2 -inf, 3 NaN, 4 huge; NaN over the
+/// infinities over huge). None for other formats.
+fn float_specials(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option<([u64; 4], Vec<u8>)> {
+    // Bytes a texel, color channels, and the kind: 0 32-bit, 1 16-bit, 2 R11G11B10.
+    let (n, channels, kind) = match format {
+        2 => (16, 3, 0),
+        16 => (8, 2, 0),
+        41 => (4, 1, 0),
+        10 => (8, 3, 1),
+        34 => (4, 2, 1),
+        54 => (2, 1, 1),
+        26 => (4, 3, 2),
+        _ => return None,
+    };
+    // A small float's class: its exponent field (31 the top), mantissa, sign.
+    let small = |exp: u32, mant: u32, sign: bool| -> u8 {
+        match exp {
+            31 if mant != 0 => 3,
+            31 if sign => 2,
+            31 => 1,
+            30 => 4,
+            _ => 0,
+        }
+    };
+    let rank = |class: u8| -> u8 { [0, 3, 2, 4, 1][usize::from(class)] };
+    let mut counts = [0u64; 4];
+    let mut classes = vec![0u8; w * h];
+    for y in 0..h {
+        let Some(row) = rows.get(y * pitch..y * pitch + w * n) else {
+            break;
+        };
+        for (x, texel) in row.chunks_exact(n).enumerate() {
+            let mut class = 0u8;
+            for c in 0..channels {
+                let k = match kind {
+                    0 => {
+                        let b = u32::from_le_bytes([texel[c * 4], texel[c * 4 + 1], texel[c * 4 + 2], texel[c * 4 + 3]]);
+                        if (b >> 23) & 0xff == 0xff {
+                            if b & 0x7f_ffff != 0 {
+                                3
+                            } else if b >> 31 != 0 {
+                                2
+                            } else {
+                                1
+                            }
+                        } else if f32::from_bits(b).abs() > 65504.0 {
+                            4
+                        } else {
+                            0
+                        }
+                    }
+                    1 => {
+                        let v = u32::from(u16::from_le_bytes([texel[c * 2], texel[c * 2 + 1]]));
+                        small((v >> 10) & 0x1f, v & 0x3ff, v >> 15 != 0)
+                    }
+                    _ => {
+                        let v = u32::from_le_bytes([texel[0], texel[1], texel[2], texel[3]]);
+                        let (shift, mant_bits) = [(0, 6), (11, 6), (22, 5)][c];
+                        let field = v >> shift;
+                        small((field >> mant_bits) & 0x1f, field & ((1 << mant_bits) - 1), false)
+                    }
+                };
+                if rank(k) > rank(class) {
+                    class = k;
+                }
+            }
+            if class != 0 {
+                counts[usize::from(class) - 1] += 1;
+                classes[y * w + x] = class;
+            }
+        }
+    }
+    Some((counts, classes))
+}
+
 /// Writes one frame of a shot out and lets its buffers go. What the shot
 /// carries on, if pictures are left for a later frame.
 fn save(shot: Shot, to: &std::path::Path) -> Option<Carry> {
@@ -930,7 +1009,7 @@ fn save(shot: Shot, to: &std::path::Path) -> Option<Carry> {
         let _ = std::fs::write(to.join("stamps.txt"), stamps);
         let _ = std::fs::write(
             to.join("snaps.txt"),
-            "texture\tn\tslice\tfile\tpart\tframe\twidth\theight\tformat\tbefore\tafter\tnot_black_percent\tmean_rgb\ttexels_with_bits_percent\tpacked_high\n",
+            "texture\tn\tslice\tfile\tpart\tframe\twidth\theight\tformat\tbefore\tafter\tnot_black_percent\tmean_rgb\ttexels_with_bits_percent\tpacked_high\tinf_pos\tinf_neg\tnan\thuge\n",
         );
         carry.lines = shot.events.len();
         carry.work = shot.work;
@@ -946,6 +1025,7 @@ fn save(shot: Shot, to: &std::path::Path) -> Option<Carry> {
         let f = snap.footprint;
         let mut data = std::ptr::null_mut();
         let mut held = (f64::NAN, 0f32);
+        let mut specials = None;
         // SAFETY: the copy finished long ago; the mapping spans the bytes
         // the footprint was sized for.
         let rgba = unsafe {
@@ -955,6 +1035,7 @@ fn save(shot: Shot, to: &std::path::Path) -> Option<Carry> {
                 let rows = std::slice::from_raw_parts(data.cast::<u8>(), snap.bytes as usize);
                 let rgba = crate::capture::to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
                 held = holds(f.Format.0 as u32, f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
+                specials = float_specials(f.Format.0 as u32, f.Width as usize, f.Height as usize, f.RowPitch as usize, rows);
                 snap.buffer.Unmap(0, None);
                 rgba
             }
@@ -987,9 +1068,40 @@ fn save(shot: Shot, to: &std::path::Path) -> Option<Carry> {
                 continue;
             }
         }
+        // Float targets: where they hold infinities, NaNs or values too big
+        // for a 16-bit float (lod-streaming 11-26: the black glint centres),
+        // as a picture of its own over the snap darkened: red +inf, blue
+        // -inf, green NaN, yellow huge.
+        let special_counts = match &specials {
+            Some((counts, classes)) => {
+                if counts.iter().any(|&c| c > 0) {
+                    let mut marked = Vec::with_capacity((w * 3 + 1) * h);
+                    for y in 0..h {
+                        marked.push(0);
+                        for x in 0..w {
+                            let i = (y * step) * f.Width as usize + x * step;
+                            let p = &rgba[i * 4..][..3];
+                            marked.extend_from_slice(&match classes.get(i).copied().unwrap_or(0) {
+                                1 => [255, 0, 0],
+                                2 => [0, 64, 255],
+                                3 => [0, 255, 0],
+                                4 => [255, 255, 0],
+                                _ => [p[0] / 4, p[1] / 4, p[2] / 4],
+                            });
+                        }
+                    }
+                    let _ = std::fs::write(
+                        to.join(format!("{}-specials.png", snap.name)),
+                        crate::capture::png_rgb(w as u32, h as u32, &marked),
+                    );
+                }
+                format!("{}\t{}\t{}\t{}", counts[0], counts[1], counts[2], counts[3])
+            }
+            None => "-\t-\t-\t-".to_string(),
+        };
         let _ = writeln!(
             list,
-            "{:#x}\t{}\t{}\t{}.png\t{part}\t{}\t{}\t{}\t{}\t{:#x}\t{:#x}\t{:.1}\t{},{},{}\t{:.3}\t{}",
+            "{:#x}\t{}\t{}\t{}.png\t{part}\t{}\t{}\t{}\t{}\t{:#x}\t{:#x}\t{:.1}\t{},{},{}\t{:.3}\t{}\t{special_counts}",
             snap.texture,
             snap.occurrence,
             snap.slice,
@@ -1071,6 +1183,36 @@ fn finish(carry: &Carry, to: &std::path::Path, how: &str, missing: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn float_specials_finds_infinities_nans_and_huge_values() {
+        // R16G16B16A16_FLOAT, five texels in a row: 1.0, +inf, -inf (in green), NaN (in blue), 32768 (huge).
+        let halves: [[u16; 4]; 5] = [
+            [0x3c00, 0x3c00, 0x3c00, 0x3c00],
+            [0x7c00, 0x3c00, 0x3c00, 0x3c00],
+            [0x3c00, 0xfc00, 0x3c00, 0x3c00],
+            [0x3c00, 0x3c00, 0x7e00, 0x3c00],
+            [0x7800, 0x3c00, 0x3c00, 0x3c00],
+        ];
+        let rows: Vec<u8> = halves.iter().flatten().flat_map(|h| h.to_le_bytes()).collect();
+        let (counts, classes) = super::float_specials(10, 5, 1, 40, &rows).expect("a float format");
+        assert_eq!(counts, [1, 1, 1, 1]);
+        assert_eq!(classes, vec![0, 1, 2, 3, 4]);
+        // NaN in the alpha channel is not a color: not counted.
+        let alpha: Vec<u8> = [0x3c00u16, 0x3c00, 0x3c00, 0x7e00].iter().flat_map(|h| h.to_le_bytes()).collect();
+        assert_eq!(super::float_specials(10, 1, 1, 8, &alpha).expect("float").0, [0, 0, 0, 0]);
+        // R11G11B10_FLOAT: +inf in red (exponent 31, mantissa 0), NaN in blue.
+        let inf_red = 31u32 << 6;
+        let nan_blue = ((31u32 << 5) | 1) << 22;
+        let r11: Vec<u8> = [inf_red, nan_blue].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (counts, _) = super::float_specials(26, 2, 1, 8, &r11).expect("a float format");
+        assert_eq!(counts, [1, 0, 1, 0]);
+        // R32_FLOAT: -inf and a value above 65504.
+        let f32s: Vec<u8> = [f32::NEG_INFINITY, 70000.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(super::float_specials(41, 3, 1, 12, &f32s).expect("a float format").0, [0, 1, 0, 1]);
+        // Not a float format.
+        assert!(super::float_specials(28, 1, 1, 4, &[0; 4]).is_none());
+    }
+
     #[test]
     fn the_formats_shown_are_the_ones_the_pictures_decode() {
         // Every format `shows` names decodes, and one it does not name

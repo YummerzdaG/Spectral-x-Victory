@@ -10606,6 +10606,18 @@ impl Meter {
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there)"
                 );
             }
+            #[cfg(feature = "diagnostics")]
+            {
+                let c = &crate::texture::never_filled::COUNTS;
+                let [misses, textures, filled] = [0, 1, 2].map(|i| c[i].load(Ordering::Relaxed));
+                if misses > 0 {
+                    tracing::info!(
+                        "textures never filled and left unfilled since the start (fx #1392's case): {misses} misses of \
+                         {textures} textures; {filled} of them filled since by a refresh without waiting, {} not by one",
+                        crate::texture::never_filled::open()
+                    );
+                }
+            }
         }
         {
             let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);

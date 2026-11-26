@@ -438,6 +438,79 @@ fn no_wait() -> bool {
 /// left for the next refresh because a page was not there.
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Diagnostics (lod-streaming 11-26, fx pull request #1392's case): of the
+/// [`UNLOCKED`] refreshes left for later because a page was not there, those
+/// of a texture whose staging buffer was NEVER filled. Such a texture shows
+/// whatever its staging buffer held until a later refresh reads it whole.
+/// Logged: the first 48 textures seen so (size, layout, frame), their fill
+/// once a refresh without waiting reads them whole (how many misses and
+/// frames it stayed unfilled), and totals with the frame-rate line.
+#[cfg(feature = "diagnostics")]
+pub(crate) mod never_filled {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Since the start: misses, textures that had one, of those filled since
+    /// by a refresh without waiting.
+    pub(crate) static COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    /// By title address: (the frame of the first miss, misses).
+    static SEEN: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+
+    pub(super) fn missed(memory: usize, size: usize, desc: &victory_formats::texture::Desc) {
+        COUNTS[0].fetch_add(1, Relaxed);
+        let frame = crate::frame::current();
+        let first = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = seen.get_or_insert_with(HashMap::new).entry(memory).or_insert((frame, 0));
+            entry.1 += 1;
+            entry.1 == 1
+        };
+        if first {
+            let n = COUNTS[1].fetch_add(1, Relaxed) + 1;
+            if n <= 48 || n.is_multiple_of(512) {
+                tracing::warn!(
+                    textures = n,
+                    at = format_args!("{memory:#x}"),
+                    size,
+                    desc = ?desc,
+                    frame,
+                    "a texture never filled was left unfilled: a page of it was not there (a refresh without waiting, \
+                     VICTORY_TEXTURE_NO_WAIT=1; fx #1392's case)"
+                );
+            }
+        }
+    }
+
+    pub(super) fn filled(memory: usize, size: usize, desc: &victory_formats::texture::Desc) {
+        let was = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            seen.as_mut().and_then(|s| s.remove(&memory))
+        };
+        if let Some((since, misses)) = was {
+            let n = COUNTS[2].fetch_add(1, Relaxed) + 1;
+            if n <= 48 || n.is_multiple_of(512) {
+                let frame = crate::frame::current();
+                tracing::info!(
+                    filled = n,
+                    at = format_args!("{memory:#x}"),
+                    size,
+                    desc = ?desc,
+                    misses,
+                    frames_unfilled = frame.saturating_sub(since),
+                    "a texture never filled is filled now (a refresh without waiting read it whole; fx #1392's case)"
+                );
+            }
+        }
+    }
+
+    /// Textures with a miss still not filled by a refresh without waiting
+    /// (a locked refresh may have filled some of them).
+    pub(crate) fn open() -> usize {
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)
+    }
+}
+
 /// Since the last frame-rate line, of texture refreshes on every thread, in
 /// microseconds: waiting for the texture's own lock (another thread is
 /// refreshing the same texture), asking the write watch and the guards,
@@ -1311,6 +1384,8 @@ impl Staging {
     /// Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        #[cfg(feature = "diagnostics")]
+        let never = last.hash.is_none();
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
@@ -1324,9 +1399,17 @@ impl Staging {
         });
         if read {
             UNLOCKED[0].fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if never {
+                never_filled::filled(self.memory as usize, size, &self.layout.desc);
+            }
             size
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if never {
+                never_filled::missed(self.memory as usize, size, &self.layout.desc);
+            }
             last.asked = 0;
             0
         }
