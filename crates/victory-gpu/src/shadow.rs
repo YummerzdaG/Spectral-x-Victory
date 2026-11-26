@@ -35,6 +35,11 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// With `VICTORY_LIGHT_REFRESH`: two ranges of title memory taken whole, the last one and
+    /// the longest, and the asking after which each was ([`Shadow::copy_stale`]). A page a
+    /// range holds in part cannot say so in `copied`. Locked inside `copied`'s lock.
+    /// (From codec-d/cool_fox 2aa8134b59, avatarmanz's tree.)
+    ranged: Mutex<[(usize, usize, u64); 2]>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -2752,6 +2757,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -3606,12 +3612,47 @@ impl Shadow {
         }
     }
 
+    /// Whether [`Shadow::update`] of `[address, address + len)` would copy nothing, and
+    /// knows it without asking anything (`crate::watch::nothing_new`; with
+    /// `VICTORY_LIGHT_REFRESH`). `false` if it would have to ask.
+    pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if self.watched.load(Ordering::Relaxed) != 1 {
+            return false;
+        }
+        // Around ranges shaders are writing the refresh asks gap by gap.
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+            return false;
+        }
+        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to), page_stale)
+    }
+
+    /// The latest asking after which a range that holds `[from, to)` was taken whole (0:
+    /// none is known). The caller holds `copied`'s lock.
+    fn ranged(&self, from: usize, to: usize) -> u64 {
+        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+    }
+
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        // (`VICTORY_LIGHT_REFRESH`, after cool_fox 2aa8134b59) Pages the range holds in part
+        // are never noted in `copied`, and were copied again at every refresh of the range,
+        // written or not. A range that was taken whole, and not written since, is as it was.
+        let light = crate::watch::light();
+        let ranged = if light { self.ranged(from, to) } else { 0 };
         let mut writes = written.iter().peekable();
         // The stale pages in order, each with the asking it was taken at
         // (0: never; for its parts, `crate::watch::parts_on`).
@@ -3626,7 +3667,7 @@ impl Shadow {
                 _ => 0,
             };
             let at = &mut copied[page - base];
-            if page_stale(*at, write) {
+            if page_stale(*at, write) && (ranged == 0 || write > ranged) {
                 stale.push((page, *at & !ECHO_BIT));
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
@@ -3650,6 +3691,14 @@ impl Shadow {
             let (a, b) = (a.max(from), b.min(to));
             if a < b {
                 bytes += self.copy(a, b);
+            }
+        }
+        if light {
+            // All of the range is in the copy as of this asking.
+            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            ranged[0] = (from, to, now);
+            if to - from >= ranged[1].1 - ranged[1].0 {
+                ranged[1] = (from, to, now);
             }
         }
         bytes
