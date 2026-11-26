@@ -4296,10 +4296,31 @@ struct Entry {
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
-static BUFFERS: Mutex<BTreeMap<(u64, usize), Entry>> = Mutex::new(BTreeMap::new());
+/// Behind a reader-writer lock: everything but [`lookup_tables`] with
+/// `VICTORY_LOOKUP_SHARED=1` takes it whole ([`buffers`]), as the one
+/// mutex it was.
+static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
-    BUFFERS.lock().unwrap_or_else(|e| e.into_inner())
+fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The tables shared with other readers ([`lookup_shared`]).
+fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), Entry>> {
+    BUFFERS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `VICTORY_LOOKUP_SHARED=1`: an ask for a buffer's host copy ([`lookup_tables`]) that finds the copy made reads
+/// the tables under a lock shared with other asks; only one that must make the copy (a buffer's first use) takes
+/// the tables whole, as every ask did before. pf32 (c32, the prologue cell): the title's six recording threads
+/// spent 25.7 ms a frame together in `lookup_tables`, 15.9 of it taking the one lock (about 10 blocked or
+/// spinning behind each other), and almost every ask finds a copy made. Registrations, releases, the in-place
+/// letting go and the census take it whole as before, so [`TABLES_CHANGED`]'s order (counted under the tables'
+/// lock) holds: a reader holds the shared lock, which no writer has while it counts. With
+/// `VICTORY_LOOKUP_CACHE` too, this serves the asks the threads' memories miss. Off by default.
+fn lookup_shared() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOKUP_SHARED").is_some_and(|v| v == "1"))
 }
 
 /// A title buffer exists at `start` (`len` bytes).
@@ -4584,15 +4605,70 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
+/// The key of the title buffer [`lookup_tables`] gives `[address, end)` to: among the 64 that start at or below
+/// `address`, the nearest whose end reaches `end`.
+fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
+    map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+}
+
+#[cfg(test)]
+mod shared_lookup_tests {
+    use super::{TABLES_CHANGED, buffers_read, register, unregister};
+    use std::sync::{Barrier, atomic::Ordering};
+    use std::time::{Duration, Instant};
+
+    /// With `VICTORY_LOOKUP_SHARED`, asks read the tables under the shared lock: two asks hold it at once, and a
+    /// registration waiting for the tables has not counted while an ask reads them (the order
+    /// [`TABLES_CHANGED`] needs: a reader of the old tables reads them under the old count).
+    #[test]
+    fn asks_share_the_tables_and_a_registration_waits_for_them() {
+        let slot = 0u64;
+        let start = (&raw const slot) as u64;
+        let resource = start as usize;
+        let reading = buffers_read();
+        // A second ask meanwhile, on another thread: shared.
+        let shared = std::thread::scope(|scope| scope.spawn(|| buffers_read().len()).join().unwrap());
+        assert_eq!(shared, reading.len());
+        let initial = TABLES_CHANGED.load(Ordering::Acquire);
+        let ready = Barrier::new(2);
+        let observed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.wait();
+                register(resource, start, 8);
+            });
+            ready.wait();
+            let deadline = Instant::now() + Duration::from_millis(50);
+            while TABLES_CHANGED.load(Ordering::Acquire) == initial && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let count = TABLES_CHANGED.load(Ordering::Acquire);
+            assert!(!reading.contains_key(&(start, resource)));
+            drop(reading);
+            count
+        });
+        let committed = TABLES_CHANGED.load(Ordering::Acquire);
+        unregister(resource, start);
+        assert_ne!(committed, observed, "the tables an ask read still have the current count");
+    }
+}
+
 fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
+    if lookup_shared() {
+        // The same search as below, shared: done here if the buffer's copy is made. Not found, or found without
+        // its copy, the ask goes on below with the tables whole (they may have changed between the two locks;
+        // it searches again).
+        let map = buffers_read();
+        let found = innermost(&map, address, end).and_then(|k| map.get(&k)).map(|e| e.shadow.clone());
+        drop(map);
+        match found {
+            Some(Some(shadow)) => return Some(shadow),
+            None => return loose(address, end, len <= 1, any),
+            Some(None) => {}
+        }
+    }
     let mut map = buffers();
-    let key = map
-        .range(..=(address, usize::MAX))
-        .rev()
-        .take(64)
-        .find(|(_, e)| e.end >= end)
-        .map(|(k, _)| *k);
+    let key = innermost(&map, address, end);
     let Some(key) = key else {
         drop(map);
         return loose(address, end, len <= 1, any);
