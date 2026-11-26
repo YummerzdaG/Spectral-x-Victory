@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 /// Counters since the last line.
 pub(crate) enum C {
@@ -182,7 +182,32 @@ const _: () = assert!(COUNTERS <= 256, "the counters' array stays small");
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 
 pub(crate) fn add(c: C, n: u64) {
+    if !meters() {
+        return;
+    }
     COUNT[c as usize].fetch_add(n, Relaxed);
+}
+
+/// `VICTORY_DIAG_METERS=0`: this build's always-on meters count nothing:
+/// the counting allocator ([`Counting`]), [`add`], [`range`],
+/// [`compared`], [`whole`], [`recorded`], [`card_waited`] and the
+/// submission times. Their lines then say 0. For measuring what they cost
+/// a frame (hub B 11-26: a build without diagnostics cannot be run to the
+/// game by the test scripts, its keys being a diagnostics aid). The
+/// callers' clock reads stay. 0: not asked yet, 1 on, 2 off.
+static METERS: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the meters count ([`METERS`]).
+fn meters() -> bool {
+    match METERS.load(Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("VICTORY_DIAG_METERS").is_none_or(|v| v != "0");
+            METERS.store(if on { 1 } else { 2 }, Relaxed);
+            on
+        }
+    }
 }
 
 /// How copies run: 0 guarded (as always), 1 plain, 2 not at all.
@@ -206,6 +231,9 @@ static WHOLE: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new(No
 /// `len` bytes at `src`, memory that is not watched, were copied whole in
 /// `us`.
 pub(crate) fn whole(src: usize, len: usize, us: u64) {
+    if !meters() {
+        return;
+    }
     add(C::WholeUs, us);
     let mut map = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
@@ -252,6 +280,9 @@ fn command_key(op: &str) -> String {
 /// The card was waited for `us` for a submission; `what` names it if it is
 /// the longest since the last line.
 pub(crate) fn card_waited(us: u64, what: impl FnOnce() -> String) {
+    if !meters() {
+        return;
+    }
     let (n, t) = match us {
         0..2_000 => (C::CardUnder2, C::CardUnder2Us),
         2_000..8_000 => (C::Card2To8, C::Card2To8Us),
@@ -299,6 +330,9 @@ static COMPARED: Mutex<Option<HashMap<(usize, usize), (u64, u64)>>> = Mutex::new
 /// `len` bytes at `src` were compared after a submission and `written` of
 /// them put back into title memory.
 pub(crate) fn compared(src: usize, len: usize, written: usize) {
+    if !meters() {
+        return;
+    }
     let mut map = COMPARED.lock().unwrap_or_else(|e| e.into_inner());
     let e = map.get_or_insert_with(HashMap::new).entry((src, len)).or_insert((0, 0));
     e.0 += 1;
@@ -307,6 +341,9 @@ pub(crate) fn compared(src: usize, len: usize, written: usize) {
 
 /// A copy of `len` bytes from `src` (memory type `kind`) took `us`.
 pub(crate) fn range(src: usize, len: usize, us: u64, kind: u32) {
+    if !meters() {
+        return;
+    }
     let mut map = RANGES.lock().unwrap_or_else(|e| e.into_inner());
     let e = map
         .get_or_insert_with(HashMap::new)
@@ -394,7 +431,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc(layout) };
-        if !at.is_null() {
+        if !at.is_null() && METERS.load(Relaxed) != 2 {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -404,7 +441,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
-        if !at.is_null() {
+        if !at.is_null() && METERS.load(Relaxed) != 2 {
             own(layout.size(), true);
             big(at, layout.size(), true);
         }
@@ -412,8 +449,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
-        own(layout.size(), false);
-        big(at, layout.size(), false);
+        if METERS.load(Relaxed) != 2 {
+            own(layout.size(), false);
+            big(at, layout.size(), false);
+        }
         // SAFETY: the caller's contract, passed on.
         unsafe { std::alloc::System.dealloc(at, layout) };
     }
@@ -421,7 +460,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
         let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
-        if !moved.is_null() {
+        if !moved.is_null() && METERS.load(Relaxed) != 2 {
             own(layout.size(), false);
             own(size, true);
             big(at, layout.size(), false);
@@ -1051,6 +1090,9 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
 
 /// A list call on this thread that began at `started` has returned.
 pub(crate) fn recorded(started: std::time::Instant) {
+    if !meters() {
+        return;
+    }
     let ns = started.elapsed().as_nanos() as u64;
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);
@@ -1087,6 +1129,9 @@ pub(crate) fn recorded(started: std::time::Instant) {
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
 pub(crate) fn submission_begins() {
+    if !meters() {
+        return;
+    }
     let now = now_us();
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {
         add(C::UntilSubmitUs, now.saturating_sub(PRESENTED_AT.load(Relaxed)));
@@ -1107,6 +1152,9 @@ pub(crate) fn submission_begins() {
 /// The submission returns; it waited `lock` microseconds for the
 /// submission lock.
 pub(crate) fn submission_ends(lock: u64) {
+    if !meters() {
+        return;
+    }
     let now = now_us();
     SUBMITTED_AT.store(now, Relaxed);
     let (user, kernel) = thread_times();
