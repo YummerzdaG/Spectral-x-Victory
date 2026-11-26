@@ -3398,10 +3398,38 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 /// up and 600 pieces hashed. The same work in three steps took 5.3 to 5.7.
 /// Nothing a hash pass reads is written by a later copy of the list: each
 /// copy's ranges and pieces are its own buffer's.
+///
+/// `VICTORY_CARD_SYNC_BATCH=alt` (ours, as `VICTORY_CARD_REHASH_RUNS=alt`):
+/// twenty seconds in three steps, twenty copy by copy, in turn, each change
+/// said in the log: one run then measures both on the same scene (the card
+/// meter's "send-and-hash lists" in the frame log).
 fn sync_batched() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_SYNC_BATCH").is_none_or(|v| v != "0"))
+    /// 0 copy by copy, 1 in three steps, 2 in turn.
+    static MODE: OnceLock<u8> = OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_SYNC_BATCH").as_deref() {
+        Ok("0") => 0,
+        Ok("alt") => 2,
+        _ => 1,
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            let batched = (now_us() / 20_000_000) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(batched), Ordering::Relaxed) != u8::from(batched) {
+                tracing::info!(
+                    "the send-and-hash list from now (VICTORY_CARD_SYNC_BATCH=alt): {}",
+                    if batched { "IN THREE PARTS, every copy, then every change of state, then every hash pass" } else { "copy by copy, as before" }
+                );
+            }
+            batched
+        }
+    }
 }
+
+/// Since the last frame-rate line: send-and-hash lists recorded in three
+/// steps ([`sync_batched`]), and the copies whose hash passes they held.
+static SYNC_BATCHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
@@ -4677,6 +4705,8 @@ impl Host {
                     }
                     if batched {
                         hashes(list, &synced);
+                        SYNC_BATCHES[0].fetch_add(1, Ordering::Relaxed);
+                        SYNC_BATCHES[1].fetch_add(synced.iter().filter(|w| w.before.is_some()).count() as u64, Ordering::Relaxed);
                     }
                     crate::cardmeter::end(list, timed);
                     #[cfg(feature = "diagnostics")]
@@ -8432,6 +8462,13 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            let [batches, batched] = [0, 1].map(|i| SYNC_BATCHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if batches > 0.0 {
+                tracing::info!(
+                    "send-and-hash lists recorded in three steps per frame (VICTORY_CARD_SYNC_BATCH=0: copy by copy): {batches:.1}, \
+                     with the hash passes of {batched:.0} copies behind every copy and one change of state for all"
+                );
+            }
         }
         {
             let [own, asking, still, all] =
@@ -9854,6 +9891,146 @@ void main() {
         } else {
             eprintln!("queue2_tests: the direct queue alone (late {}, relay {})", late(), relay());
         }
+        drop(lists);
+    }
+
+    /// Several copies in the card's memory change on the CPU's side before
+    /// one submission, and its shaders write each of them: the one list
+    /// that sends the changed bytes up and hashes them serves them all, in
+    /// three steps (`sync_batched`) or copy by copy (`VICTORY_CARD_SYNC_BATCH=0`).
+    /// Either way every shader reads what the title wrote to its own
+    /// buffer, every shader write comes back, and nothing else moves.
+    ///
+    /// `VICTORY_D3D12_WARP=1 VICTORY_CARD_BUFFERS_MIN_MB=1 cargo test -p
+    ///  victory-gpu --features diagnostics several_copies -- --nocapture`,
+    /// once as it is and once with `VICTORY_CARD_SYNC_BATCH=0`.
+    #[test]
+    fn warp_several_copies_go_up_in_one_list_and_each_shader_write_comes_back() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 2 << 20;
+        const COPIES: usize = 3;
+        const ROUNDS: usize = 6;
+        // Three "title buffers", write-watched, as the title's memory is.
+        let mut titles: Vec<*mut u8> = Vec::new();
+        let mut shadows = Vec::new();
+        for j in 0..COPIES {
+            // SAFETY: a plain allocation of our own.
+            let title =
+                unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+            assert!(!title.is_null());
+            for i in 0..LEN / 4 {
+                // SAFETY: inside the allocation.
+                unsafe { title.add(i * 4).cast::<u32>().write_volatile(0x6B00_0000 | ((j as u32) << 20) | i as u32) };
+            }
+            crate::shadow::register(0x52_5200 + j, title as u64, LEN as u64);
+            let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+            if !shadow.carded() {
+                eprintln!("queue2_tests: skipped, the copies are not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+                return;
+            }
+            titles.push(title);
+            shadows.push(shadow);
+        }
+        let dword = |j: usize, at: usize| unsafe { titles[j].add(at).cast::<u32>() };
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        // Round k, buffer j: the title writes a dword in piece 1+k; the
+        // submission's shader adds 100 j + k to it and stores the sum in
+        // piece 20+k of the same buffer, a range declared as shader-written.
+        // Every buffer's piece 1+k therefore goes up in the same list, and
+        // the first round makes every buffer's hashes whole.
+        let from = |j: usize, k: usize| (1 + k) * PIECE + 4 * k + 64 + 16 * j;
+        let to = |j: usize, k: usize| (20 + k) * PIECE + 8 * k + 128 + 32 * j;
+        let wrote = |j: usize, k: usize| 0x0200_0000 + 0x1_0000 * j as u32 + 0x100 * k as u32 + 9;
+        let added = |j: usize, k: usize| 100 * j as u32 + k as u32;
+        let mut lists = Vec::new();
+        for k in 0..ROUNDS {
+            for j in 0..COPIES {
+                // SAFETY: inside the allocation.
+                unsafe { dword(j, from(j, k)).write_volatile(wrote(j, k)) };
+            }
+            let list = host.new_list().expect("a host list");
+            for (j, shadow) in shadows.iter().enumerate() {
+                shadow.refresh(&list, titles[j] as u64, LEN as u64);
+                shadow.gpu_writes(&list, (titles[j] as usize + (20 + k) * PIECE) as u64, PIECE as u64);
+                // SAFETY: an open list; the copy's buffer, with unordered
+                // access; the shader's own root signature.
+                unsafe {
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    let constants = [to(j, k) as u32, from(j, k) as u32, added(j, k), 3_000];
+                    list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                    list.list.Dispatch(1, 1, 1);
+                }
+            }
+            list.close();
+            if late() {
+                host.execute_own(&list);
+            } else {
+                host.execute(&[&list]);
+            }
+            lists.push(list);
+        }
+        settle_now(WHY_SYNC);
+        for j in 0..COPIES {
+            for k in 0..ROUNDS {
+                // SAFETY: inside the allocation.
+                let (sum, kept) = unsafe { (dword(j, to(j, k)).read_volatile(), dword(j, from(j, k)).read_volatile()) };
+                assert_eq!(kept, wrote(j, k), "buffer {j} round {k}: the title's own dword changed");
+                assert_eq!(
+                    sum,
+                    wrote(j, k) + added(j, k),
+                    "buffer {j} round {k}: the shader read {:#x} where the title had written {:#x}, or its write did not come back",
+                    sum.wrapping_sub(added(j, k)),
+                    wrote(j, k)
+                );
+            }
+            // Nothing else moved.
+            let touched: std::collections::HashSet<usize> = (0..ROUNDS).flat_map(|k| [from(j, k), to(j, k)]).collect();
+            for i in (0..LEN / 4).filter(|i| !touched.contains(&(i * 4))) {
+                // SAFETY: inside the allocation.
+                let got = unsafe { dword(j, i * 4).read_volatile() };
+                assert_eq!(got, 0x6B00_0000 | ((j as u32) << 20) | i as u32, "buffer {j}: dword {i} of title memory changed");
+            }
+        }
+        eprintln!(
+            "queue2_tests: {COPIES} copies, {ROUNDS} submissions: every shader write came back (send-and-hash list {}; late {}, relay {})",
+            if sync_batched() { "in three steps" } else { "copy by copy, VICTORY_CARD_SYNC_BATCH=0" },
+            late(),
+            relay()
+        );
         drop(lists);
     }
 
