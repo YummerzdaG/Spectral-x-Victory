@@ -2142,6 +2142,67 @@ fn rehash_runs() -> bool {
     }
 }
 
+/// Whether the list that brings copies in the card's memory up to date
+/// records each kind of its commands together: every range's copy first,
+/// then every copy's change of state in one call, then every hash pass
+/// (`VICTORY_CARD_SYNC_BATCH=1`; off by default).
+///
+/// As it is, a copy with hashes takes its turn whole: its ranges go up,
+/// its state changes, the hash pipeline is set and its passes run, and
+/// only then the next copy's ranges go up. So a hash pass stands between
+/// two copies out of the PC's memory and a change of state, and the card
+/// takes them one after the other. The compare after the lists records
+/// its passes one behind the other with nothing between. Measured by the
+/// card meter in two runs of the cell room (fps-next's g14l and g14m,
+/// 11-25): 190 hash passes and 97 compare passes a frame took 13 ms and
+/// 5.4 ms of the card; with every title buffer's copy in the card's memory
+/// (`VICTORY_CARD_BUFFERS_MIN_KB=64`) 400 hash passes took 62 ms and 395
+/// compare passes 6 ms, for the same bytes sent up (108 MB against 95). A
+/// compare pass more cost 2 microseconds, a hash pass more 230.
+///
+/// The commands and their operands are the same; only their order within
+/// our own list changes. A copy's hash pass reads that copy's buffer and
+/// writes that copy's hashes (`CARD_COMPARE` with `compare` 0 stores and
+/// touches nothing else), which no other copy's commands read or write,
+/// so every hash comes out as before.
+///
+/// `VICTORY_CARD_SYNC_BATCH=alt`: twenty seconds with, twenty without, in
+/// turn, each change said in the log: one run then measures both on the
+/// same scene (the card meter's "send-and-hash lists" in the frame log).
+fn sync_batch() -> bool {
+    /// 0 off, 1 on, 2 in turn.
+    static MODE: OnceLock<u8> = OnceLock::new();
+    match *MODE.get_or_init(|| match std::env::var("VICTORY_CARD_SYNC_BATCH").as_deref() {
+        Ok("1") => {
+            tracing::info!(
+                "the send-and-hash list is recorded in three parts: every copy, every change of state in one call, every hash pass (VICTORY_CARD_SYNC_BATCH=1)"
+            );
+            1
+        }
+        Ok("alt") => 2,
+        _ => 0,
+    }) {
+        0 => false,
+        1 => true,
+        _ => {
+            let batched = (now_us() / 20_000_000) % 2 == 1;
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            if LAST.swap(u8::from(batched), Ordering::Relaxed) != u8::from(batched) {
+                tracing::info!(
+                    "the send-and-hash list from now (VICTORY_CARD_SYNC_BATCH=alt): {}",
+                    if batched { "IN THREE PARTS, every copy, then every change of state, then every hash pass" } else { "copy by copy, as usual" }
+                );
+            }
+            batched
+        }
+    }
+}
+
+/// Since the last frame-rate line, with [`sync_batch`]: send-and-hash
+/// lists recorded in three parts, and the copies whose hash passes they
+/// held.
+static SYNC_BATCHES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
@@ -4586,37 +4647,19 @@ impl Host {
                     let shot_span = crate::shot::span_begin(list);
                     // Where the next range lies in the landing buffer.
                     let mut at = 0u64;
-                    for (shadow, ranges) in &dirty {
-                        let Some((staging, before, size)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        for &(a, b) in ranges {
-                            match &landed {
-                                Some(landing) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
-                                None => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
-                            }
-                            at += (b - a) as u64;
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
-                        }
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                        let Some(before) = before else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        if !ranges.is_empty() {
-                            list.ResourceBarrier(&[transition(
-                                &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            )]);
-                        }
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                    // With `sync_batch`: the copies whose pieces are hashed
+                    // once every range of every copy is on its way.
+                    let batched = sync_batch();
+                    type Hashed<'a> = (&'a Arc<crate::shadow::Shadow>, &'a Vec<(usize, usize)>, ID3D12Resource, u64);
+                    let mut later: Vec<Hashed> = Vec::new();
+                    // The hash passes of one copy, the hash pipeline being
+                    // set. No twin (it cost the card the copy's size again,
+                    // 399 MB in run 75): `before` holds a 128-bit hash of
+                    // each 64 KiB piece. The pieces just sent up are hashed
+                    // again, all of them the first time; the compare after
+                    // the lists hashes the declared pieces and flags those
+                    // whose hash is another.
+                    let hash = |shadow: &Arc<crate::shadow::Shadow>, ranges: &Vec<(usize, usize)>, before: &ID3D12Resource, size: u64| {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -4633,6 +4676,59 @@ impl Host {
                             let constants = [run.first, run.skew, shadow.card_hashed().unwrap_or(size) as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.Dispatch(hash_groups(run.pieces), 1, 1);
+                        }
+                    };
+                    for (shadow, ranges) in &dirty {
+                        let Some((staging, before, size)) = shadow.card_sides() else {
+                            continue;
+                        };
+                        for &(a, b) in ranges {
+                            match &landed {
+                                Some(landing) => list.CopyBufferRegion(&shadow.buffer, a as u64, landing, at, (b - a) as u64),
+                                None => list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64),
+                            }
+                            at += (b - a) as u64;
+                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                        }
+                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        let Some(before) = before else {
+                            continue;
+                        };
+                        if batched {
+                            later.push((shadow, ranges, before, size));
+                            continue;
+                        }
+                        if !ranges.is_empty() {
+                            list.ResourceBarrier(&[transition(
+                                &shadow.buffer,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            )]);
+                        }
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        hash(shadow, ranges, &before, size);
+                    }
+                    // `sync_batch`: every copy is recorded; now every
+                    // copy's change of state in one call, the hash pipeline
+                    // once, and the passes one behind the other.
+                    if !later.is_empty() {
+                        let moved: Vec<D3D12_RESOURCE_BARRIER> = later
+                            .iter()
+                            .filter(|(_, ranges, _, _)| !ranges.is_empty())
+                            .map(|(shadow, ..)| {
+                                transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                            })
+                            .collect();
+                        if !moved.is_empty() {
+                            list.ResourceBarrier(&moved);
+                        }
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        SYNC_BATCHES[0].fetch_add(1, Ordering::Relaxed);
+                        SYNC_BATCHES[1].fetch_add(later.len() as u64, Ordering::Relaxed);
+                        for (shadow, ranges, before, size) in &later {
+                            hash(shadow, ranges, before, *size);
                         }
                     }
                     crate::cardmeter::end(list, timed);
@@ -8382,11 +8478,18 @@ impl Meter {
         crate::shadow::back_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [batches, batched] = [0, 1].map(|i| SYNC_BATCHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+            if batches > 0.0 {
+                tracing::info!(
+                    "send-and-hash lists recorded in three parts per frame (VICTORY_CARD_SYNC_BATCH): {batches:.1}, with the hash \
+                     passes of {batched:.0} copies behind every copy and one change of state for all"
                 );
             }
         }
@@ -9811,6 +9914,146 @@ void main() {
         } else {
             eprintln!("queue2_tests: the direct queue alone (late {}, relay {})", late(), relay());
         }
+        drop(lists);
+    }
+
+    /// Several copies in the card's memory change on the CPU's side before
+    /// one submission, and its shaders write each of them: the one list
+    /// that sends the changed bytes up and hashes them serves them all, copy
+    /// by copy or in three parts (`VICTORY_CARD_SYNC_BATCH=1`, `sync_batch`).
+    /// Either way every shader reads what the title wrote to its own
+    /// buffer, every shader write comes back, and nothing else moves.
+    ///
+    /// `VICTORY_D3D12_WARP=1 VICTORY_CARD_BUFFERS_MIN_MB=1 cargo test -p
+    ///  victory-gpu --features diagnostics several_copies -- --nocapture`,
+    /// once as it is and once with `VICTORY_CARD_SYNC_BATCH=1`.
+    #[test]
+    fn warp_several_copies_go_up_in_one_list_and_each_shader_write_comes_back() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let Some(host) = host() else {
+            return;
+        };
+        // Never on a real card.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        if !software {
+            eprintln!("queue2_tests: skipped, the host device is not the software adapter (VICTORY_D3D12_WARP=1, diagnostics)");
+            return;
+        }
+        const PIECE: usize = 64 << 10;
+        const LEN: usize = 2 << 20;
+        const COPIES: usize = 3;
+        const ROUNDS: usize = 6;
+        // Three "title buffers", write-watched, as the title's memory is.
+        let mut titles: Vec<*mut u8> = Vec::new();
+        let mut shadows = Vec::new();
+        for j in 0..COPIES {
+            // SAFETY: a plain allocation of our own.
+            let title =
+                unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as *mut u8;
+            assert!(!title.is_null());
+            for i in 0..LEN / 4 {
+                // SAFETY: inside the allocation.
+                unsafe { title.add(i * 4).cast::<u32>().write_volatile(0x6B00_0000 | ((j as u32) << 20) | i as u32) };
+            }
+            crate::shadow::register(0x52_5200 + j, title as u64, LEN as u64);
+            let shadow = crate::shadow::find(title as u64, LEN as u64).expect("a host copy");
+            if !shadow.carded() {
+                eprintln!("queue2_tests: skipped, the copies are not in the card's memory (VICTORY_CARD_BUFFERS_MIN_MB=1)");
+                return;
+            }
+            titles.push(title);
+            shadows.push(shadow);
+        }
+        let dword = |j: usize, at: usize| unsafe { titles[j].add(at).cast::<u32>() };
+        let code = compile(ADD, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("the test's shader");
+        // SAFETY: the shader's own root signature; plain creation.
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).expect("a root signature");
+            let pso = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("a pipeline");
+            (root, pso)
+        };
+        // Round k, buffer j: the title writes a dword in piece 1+k; the
+        // submission's shader adds 100 j + k to it and stores the sum in
+        // piece 20+k of the same buffer, a range declared as shader-written.
+        // Every buffer's piece 1+k therefore goes up in the same list, and
+        // the first round makes every buffer's hashes whole.
+        let from = |j: usize, k: usize| (1 + k) * PIECE + 4 * k + 64 + 16 * j;
+        let to = |j: usize, k: usize| (20 + k) * PIECE + 8 * k + 128 + 32 * j;
+        let wrote = |j: usize, k: usize| 0x0200_0000 + 0x1_0000 * j as u32 + 0x100 * k as u32 + 9;
+        let added = |j: usize, k: usize| 100 * j as u32 + k as u32;
+        let mut lists = Vec::new();
+        for k in 0..ROUNDS {
+            for j in 0..COPIES {
+                // SAFETY: inside the allocation.
+                unsafe { dword(j, from(j, k)).write_volatile(wrote(j, k)) };
+            }
+            let list = host.new_list().expect("a host list");
+            for (j, shadow) in shadows.iter().enumerate() {
+                shadow.refresh(&list, titles[j] as u64, LEN as u64);
+                shadow.gpu_writes(&list, (titles[j] as usize + (20 + k) * PIECE) as u64, PIECE as u64);
+                // SAFETY: an open list; the copy's buffer, with unordered
+                // access; the shader's own root signature.
+                unsafe {
+                    list.list.SetComputeRootSignature(&root);
+                    list.list.SetPipelineState(&pso);
+                    let constants = [to(j, k) as u32, from(j, k) as u32, added(j, k), 3_000];
+                    list.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                    list.list.SetComputeRootUnorderedAccessView(1, shadow.buffer.GetGPUVirtualAddress());
+                    list.list.Dispatch(1, 1, 1);
+                }
+            }
+            list.close();
+            if late() {
+                host.execute_own(&list);
+            } else {
+                host.execute(&[&list]);
+            }
+            lists.push(list);
+        }
+        settle_now(WHY_SYNC);
+        for j in 0..COPIES {
+            for k in 0..ROUNDS {
+                // SAFETY: inside the allocation.
+                let (sum, kept) = unsafe { (dword(j, to(j, k)).read_volatile(), dword(j, from(j, k)).read_volatile()) };
+                assert_eq!(kept, wrote(j, k), "buffer {j} round {k}: the title's own dword changed");
+                assert_eq!(
+                    sum,
+                    wrote(j, k) + added(j, k),
+                    "buffer {j} round {k}: the shader read {:#x} where the title had written {:#x}, or its write did not come back",
+                    sum.wrapping_sub(added(j, k)),
+                    wrote(j, k)
+                );
+            }
+            // Nothing else moved.
+            let touched: std::collections::HashSet<usize> = (0..ROUNDS).flat_map(|k| [from(j, k), to(j, k)]).collect();
+            for i in (0..LEN / 4).filter(|i| !touched.contains(&(i * 4))) {
+                // SAFETY: inside the allocation.
+                let got = unsafe { dword(j, i * 4).read_volatile() };
+                assert_eq!(got, 0x6B00_0000 | ((j as u32) << 20) | i as u32, "buffer {j}: dword {i} of title memory changed");
+            }
+        }
+        eprintln!(
+            "queue2_tests: {COPIES} copies, {ROUNDS} submissions: every shader write came back (send-and-hash list {}; late {}, relay {})",
+            if sync_batch() { "in three parts, VICTORY_CARD_SYNC_BATCH" } else { "copy by copy" },
+            late(),
+            relay()
+        );
         drop(lists);
     }
 
