@@ -992,6 +992,10 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    // The driver numbers static sampler states as they are first met: with
+    // VICTORY_SAMPLER_ORDER=1 new ones are met first in the kept order
+    // (`crate::sampler_order`), so pipelines from the library sample right.
+    crate::sampler_order::register(device, samplers);
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {

@@ -204,8 +204,8 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first.
     fn of(dir: &std::path::Path) -> Blob {
-        let path = dir.join(LIBRARY_FILE);
-        let next = dir.join(NEXT_FILE);
+        let path = dir.join(library_file());
+        let next = dir.join(next_file());
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
@@ -439,6 +439,26 @@ const EARLY_FILE: &str = "early-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
 
+/// With `VICTORY_SAMPLER_ORDER=1` the library is a file of its own, of
+/// pipelines all stored under the kept static sampler order
+/// (`crate::sampler_order`); the one from before is left as it is.
+fn library_file() -> &'static str {
+    if crate::sampler_order::on() { "host-pipelines.ordered.bin" } else { LIBRARY_FILE }
+}
+
+fn rejected_file() -> &'static str {
+    if crate::sampler_order::on() { "host-pipelines.ordered.rejected.bin" } else { REJECTED_FILE }
+}
+
+fn next_file() -> &'static str {
+    if crate::sampler_order::on() { "host-pipelines.ordered.next" } else { NEXT_FILE }
+}
+
+/// Where the library and its lists are kept, once the title's cache is known.
+pub(crate) fn dir() -> Option<&'static PathBuf> {
+    DIR.get()
+}
+
 fn library() -> Option<&'static Library> {
     static LIBRARY: OnceLock<Option<Library>> = OnceLock::new();
     LIBRARY
@@ -451,6 +471,9 @@ fn library() -> Option<&'static Library> {
                 tracing::info!("RenderDoc is loaded: the host pipeline library is neither read nor saved in this run");
                 return None;
             }
+            // The static sampler states in the order the library's pipelines
+            // were stored under, before the library is read.
+            crate::sampler_order::start(&crate::host::host()?.device);
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
@@ -492,7 +515,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
             }
             Err(e) => {
                 rejected = true;
-                tracing::warn!(error = %e, "host pipeline library rejected; starting an empty one (the rejected file is kept as {REJECTED_FILE})");
+                tracing::warn!(error = %e, "host pipeline library rejected; starting an empty one (the rejected file is kept as {})", rejected_file());
             }
         }
     } else {
@@ -507,7 +530,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     // saved over 366 MB of built pipelines, and the next run drew black
     // until they were built again).
     if rejected && let Some(dir) = DIR.get() {
-        if let Err(e) = std::fs::rename(dir.join(LIBRARY_FILE), dir.join(REJECTED_FILE)) {
+        if let Err(e) = std::fs::rename(dir.join(library_file()), dir.join(rejected_file())) {
             tracing::warn!(error = %e, "the rejected host pipeline library could not be kept under its other name");
         }
     }
@@ -524,6 +547,12 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
+    // With VICTORY_SAMPLER_ORDER=1 the kept order's generation too: a
+    // pipeline stored under another order is not this one.
+    let salt = crate::sampler_order::salt();
+    if !salt.is_empty() {
+        h.update(salt.as_bytes());
+    }
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
@@ -605,7 +634,7 @@ pub(crate) fn save(now: bool) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
     }
-    let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
+    let tmp = dir.join(library_file()).with_extension("tmp");
     // The bytes of the library written to `tmp`; 0 when no pipeline was
     // added: the library on disk is then what it was, and only the early
     // list is written (a title pipeline first drawn with wrote all 1,352 MB
@@ -641,7 +670,7 @@ pub(crate) fn save(now: bool) {
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
-        let in_place = !dir.join(NEXT_FILE).exists();
+        let in_place = !dir.join(next_file()).exists();
         if in_place && VIEW[0].load(Ordering::Relaxed) != 0 {
             REPLACED[1].store(crate::host::now_ms(), Ordering::Relaxed);
             REPLACED[0].fetch_add(1, Ordering::Relaxed);
@@ -694,7 +723,7 @@ fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usiz
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    std::fs::rename(tmp, dir.join(library_file())).or_else(|_| std::fs::rename(tmp, dir.join(next_file())))
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
