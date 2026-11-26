@@ -329,6 +329,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         if !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) && ask_kernel(j, first, last) {
             j.ahead.push((first, last));
+            heap_mark(first, last);
         }
     }
     j.kept = !j.ahead.is_empty();
@@ -460,6 +461,10 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if ask_kernel(j, first, last) {
         j.ahead.push((first, last));
+        // The ranges asked, not the pages between them.
+        for &(a, b) in pieces {
+            heap_mark(a, b);
+        }
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -576,6 +581,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     #[cfg(feature = "diagnostics")]
     if failed && !known_view && guarded {
         failed_asking(first * PAGE, last * PAGE);
+    }
+    if !failed && guarded {
+        heap_mark(first, last);
     }
     let guarded = if failed {
         count = 0;
@@ -704,7 +712,10 @@ fn known_view(start: usize) -> bool {
     }
     let g = guards();
     let first = start / BLOCK;
-    g.protected.contains(&first) || g.absent.contains(&first) || (view_known() && g.viewed.contains(&first))
+    g.protected.contains(&first)
+        || g.absent.contains(&first)
+        || (view_known() && g.viewed.contains(&first))
+        || g.heap.contains(&first)
 }
 
 struct Guards {
@@ -723,6 +734,12 @@ struct Guards {
     /// runtime last mapped or unmapped them. They are view memory whether
     /// their guard stands now or a write has opened it.
     viewed: BTreeSet<usize>,
+    /// With [`heap_rest`]: blocks of write-watched title memory (the
+    /// title's heaps, private memory) that refreshes guard as they guard
+    /// views, in place of asking the kernel's write watch.
+    heap: BTreeSet<usize>,
+    /// Of those, when a write last opened each ([`now_us`]).
+    heap_opened: BTreeMap<usize, u64>,
 }
 
 /// Whether a block once guarded stays known as view memory while its
@@ -772,7 +789,115 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     absent: BTreeSet::new(),
     aliased: BTreeSet::new(),
     viewed: BTreeSet::new(),
+    heap: BTreeSet::new(),
+    heap_opened: BTreeMap::new(),
 });
+
+/// Whether refreshes guard the title's write-watched memory (its heaps) as
+/// they guard views, and for how long a block a write opened rests open
+/// before it is guarded again, in microseconds (`VICTORY_HEAP_GUARD`: `1`
+/// for 3,000, a number for that many; unset or `0`: off, the default).
+///
+/// Why: with the present behind the line (`VICTORY_ASYNC_PRESENT`) our
+/// submitting thread is the frame's limit, and of its refreshes the
+/// kernel's write watch was the most (11-26, nf1's set + ASYNC_PRESENT:
+/// some 2,200 askings a frame, 16 ms, over 6.6 GB of which 98% was
+/// unchanged: the same buffers asked again in each of 8.7 submissions).
+/// A guarded block costs nothing until it is written: the write faults
+/// once and opens it, and the next refresh takes it.
+///
+/// A range is taken over once the write watch has answered for it (so it
+/// is write-watched memory of ours) at a refresh's asking: from then on
+/// [`known_view`] is true for it, the submissions' askings ahead leave it
+/// out, and [`guard`] answers for it, reporting every block not yet
+/// guarded as written the first time. A block a write opened rests for
+/// the time given, counted written at each asking (after
+/// avatarmanz/VIctory-7900XTX 7bc7c074's VICTORY_GUARD_REST for views, as
+/// Neptune VE 2026-11-25l carries it: a block guarded again while the
+/// title still writes it faults at every refresh).
+///
+/// What it assumes: the title's heap pages keep their protection until
+/// the runtime is told otherwise. The runtime's own commits and frees say
+/// so ([`title_memory_committed`]); a decommit and commit the title makes
+/// through the host's own calls would give a guarded block write access
+/// back unseen. A system call writing into a guarded block fails, as for
+/// views; the runtime's file and DirectStorage reads open them first
+/// ([`writing`]).
+pub(crate) fn heap_rest() -> Option<u64> {
+    #[cfg(test)]
+    {
+        let forced = HEAP_TEST.load(std::sync::atomic::Ordering::Relaxed);
+        if forced != u64::MAX {
+            return Some(forced);
+        }
+    }
+    static REST: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *REST.get_or_init(|| {
+        let rest = match std::env::var("VICTORY_HEAP_GUARD").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            None | Some(0) => None,
+            Some(1) => Some(3_000),
+            Some(us) => Some(us),
+        };
+        if let Some(us) = rest {
+            tracing::info!(
+                rest_us = us,
+                "refreshes guard the title's write-watched memory as they guard views (VICTORY_HEAP_GUARD)"
+            );
+        }
+        rest
+    })
+}
+
+/// Tests: [`heap_rest`]'s answer (`u64::MAX`: the switch's).
+#[cfg(test)]
+static HEAP_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Since the last frame line, with [`heap_rest`]: heap blocks guarded,
+/// opened by a write, and found written and left open as they rest.
+static HEAP_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`HEAP_STATS`], taken, and the heap blocks held now; `None` without
+/// [`heap_rest`].
+pub(crate) fn heap_stats() -> Option<[u64; 4]> {
+    heap_rest()?;
+    let [guarded, opened, rested] = HEAP_STATS.each_ref().map(|s| s.swap(0, std::sync::atomic::Ordering::Relaxed));
+    Some([guarded, opened, rested, guards().heap.len() as u64])
+}
+
+/// With [`heap_rest`]: the write watch answered for pages `[first, last)`
+/// at a refresh's asking, so they are write-watched memory: from now on
+/// the guards answer for them.
+fn heap_mark(first: usize, last: usize) {
+    if heap_rest().is_none() || first >= last {
+        return;
+    }
+    guards().heap.extend(first * PAGE / BLOCK..(last * PAGE).div_ceil(BLOCK));
+}
+
+/// Microseconds since the first call, and never 0.
+fn now_us() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// The runtime committed, decommitted or freed title memory `[at, at +
+/// len)` that is no view: what stands there has the protection it was
+/// given, so the guards forget it (with [`heap_rest`]; the write watch
+/// answers for it again until it is taken over anew).
+pub fn title_memory_committed(at: usize, len: usize) {
+    if heap_rest().is_none() || len == 0 {
+        return;
+    }
+    let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    let mut g = guards();
+    let held: Vec<usize> = g.heap.range(range).copied().collect();
+    for block in held {
+        g.heap.remove(&block);
+        g.heap_opened.remove(&block);
+        g.protected.remove(&block);
+        g.clean.remove(&block);
+    }
+}
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
     GUARDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -799,12 +924,18 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) && {
         let g = guards();
         let first = start / BLOCK;
-        g.protected.contains(&first) || g.absent.contains(&first) || (view_known() && g.viewed.contains(&first))
+        g.protected.contains(&first)
+            || g.absent.contains(&first)
+            || (view_known() && g.viewed.contains(&first))
+            || g.heap.contains(&first)
     };
     if !known && !is_view(start, end) {
         return None;
     }
     install();
+    // With `heap_rest`: a heap block a write opened that long ago or less
+    // stays open, written.
+    let rest = heap_rest().filter(|&us| us > 0).map(|us| (us, now_us()));
     let mut g = guards();
     let mut written = Vec::new();
     let mut run: Option<usize> = None;
@@ -843,12 +974,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if g.protected.contains(&block) {
                 // Written through the runtime, still read-only.
                 g.clean.insert(block);
+            } else if rest.is_some_and(|(us, now)| {
+                g.heap_opened.get(&block).is_some_and(|&at| now.saturating_sub(at) <= us)
+            }) {
+                // A heap block that rests: written, and not guarded yet.
+                HEAP_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 run.get_or_insert(block);
                 continue;
             }
         }
         if let Some(from) = run.take() {
+            if g.heap.contains(&from) {
+                HEAP_STATS[0].fetch_add((block - from) as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             protect(&mut g, from, block);
         }
     }
@@ -1077,6 +1216,10 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        if g.heap.contains(&block) {
+            g.heap_opened.insert(block, now_us());
+            HEAP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     !blocks.is_empty()
 }
@@ -1330,6 +1473,11 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     for block in absent {
         g.absent.remove(&block);
     }
+    let held: Vec<usize> = g.heap.range(range.clone()).copied().collect();
+    for block in held {
+        g.heap.remove(&block);
+        g.heap_opened.remove(&block);
+    }
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
         g.protected.remove(&block);
@@ -1514,6 +1662,72 @@ mod tests {
         );
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_HEAP_GUARD`: a write-watched range the write watch answered
+    /// for is guarded from its next asking on (every block reported
+    /// written once), a write faults and opens its block, which the next
+    /// asking reports and guards again; a block that rests stays open and
+    /// written; the runtime's commit gives the range back to the write
+    /// watch.
+    #[test]
+    fn heap_ranges_are_guarded_once_the_write_watch_answered() {
+        use std::sync::atomic::Ordering::Relaxed;
+        HEAP_TEST.store(0, Relaxed);
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + 4 * PAGE);
+        let block = |k: usize| p / PAGE + k;
+        let pages = |w: &[(usize, u64)], now: u64| w.iter().filter(|&&(_, at)| at == now).map(|&(page, _)| page).collect::<Vec<_>>();
+        // The write watch answers: taken over.
+        let _ = writes(start, end, true).expect("watched");
+        assert!(known_view(start));
+        // The guards' first answer: every block, now guarded.
+        let (now, w) = writes(start, end, true).expect("guarded");
+        assert_eq!(pages(&w, now), [block(0), block(1), block(2), block(3)]);
+        let (now, w) = writes(start, end, true).expect("guarded");
+        assert!(pages(&w, now).is_empty());
+        // A write faults, opens its block, and the next asking reports it.
+        // SAFETY: committed pages of ours, made read-only by the guards.
+        unsafe { ((p + 2 * PAGE + 8) as *mut u8).write_volatile(7) };
+        assert_eq!(unsafe { ((p + 2 * PAGE + 8) as *const u8).read_volatile() }, 7);
+        let (now, w) = writes(start, end, true).expect("guarded");
+        assert_eq!(pages(&w, now), [block(2)]);
+        let (now, w) = writes(start, end, true).expect("guarded");
+        assert!(pages(&w, now).is_empty());
+        // Resting: an opened block stays open and written at each asking.
+        HEAP_TEST.store(60_000_000, Relaxed);
+        // SAFETY: as above.
+        unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
+        for _ in 0..2 {
+            let (now, w) = writes(start, end, true).expect("guarded");
+            assert_eq!(pages(&w, now), [block(1)]);
+        }
+        HEAP_TEST.store(0, Relaxed);
+        let (now, w) = writes(start, end, true).expect("guarded");
+        assert_eq!(pages(&w, now), [block(1)]);
+        let (now, w) = writes(start, end, true).expect("guarded");
+        assert!(pages(&w, now).is_empty());
+        // The runtime's commit: forgotten, back to the write watch.
+        title_memory_committed(start, 4 * PAGE);
+        assert!(!known_view(start));
+        HEAP_TEST.store(u64::MAX, Relaxed);
+        // The journal forgets these pages: the next test's allocation may
+        // land at the same addresses.
+        {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            j.written.retain(|&page, _| !(block(0)..=block(3)).contains(&page));
+            j.parts.retain(|&page, _| !(block(0)..=block(3)).contains(&page));
+        }
+        // SAFETY: our allocation, write access back first.
+        unsafe {
+            let mut old = 0;
+            windows_sys::Win32::System::Memory::VirtualProtect(p as *const _, 4 * PAGE, PAGE_READWRITE, &mut old);
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// A kernel read into a guarded view block fails; opened first, it

@@ -3928,6 +3928,13 @@ fn late_line(frames: f64) {
             "the relay's write-back per frame: {wrote:.0} pages of 64 KiB written into title memory, {kept:.0} of them kept \
              current in their copy (VICTORY_ECHO_SKIP=1), {left:.0} to be read in again by the next refresh (the echo)"
         );
+        if let Some([guarded, opened, rested, held]) = crate::watch::heap_stats() {
+            let [guarded, opened, rested] = [guarded, opened, rested].map(|n| n as f64 / frames);
+            tracing::info!(
+                "the title's heaps under guards per frame (VICTORY_HEAP_GUARD): {guarded:.0} blocks of 64 KiB guarded, {opened:.0} \
+                 opened by a write, {rested:.0} found resting (written, left open); {held} blocks held"
+            );
+        }
         if crate::watch::parts_on() {
             let [pages, left] = crate::shadow::parts_stats().map(|n| n as f64 / frames);
             tracing::info!(
