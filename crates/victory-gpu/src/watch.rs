@@ -708,7 +708,8 @@ fn tables_differ(which: usize, first: usize, last: usize) {
 /// With [`journal_tables`]: of the journal's last writes of `[start, end)`, the ones a copy has to hear of, as
 /// `(page, asking)` in page order. `copied` is the copy's note of when it took each page, from page `base` on
 /// (as for [`nothing_new`]). Left out: a page the copy took at or after its last write, and a page it never took
-/// (that one is taken whatever the journal says). A page whose note has the echo mark keeps its entry. So
+/// (that one is taken whatever the journal says; kept with `VICTORY_REFRESH_PARTS`, whose notes of parts are held
+/// against the page's last write). A page whose note has the echo mark keeps its entry. So
 /// `crate::shadow::page_stale` says the same of every page with this list as with [`writes`]' whole one, a missing
 /// entry counting as "never written" there.
 ///
@@ -719,10 +720,13 @@ pub(crate) fn newer(start: usize, end: usize, base: usize, copied: &[u64]) -> Ve
     use std::sync::atomic::Ordering::Relaxed;
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let taken = |page: usize| page.checked_sub(base).and_then(|at| copied.get(at)).copied();
+    // (With `VICTORY_REFRESH_PARTS` a page never taken whole is named too: what the copy holds of it is held
+    // against this write. `crate::shadow::page_stale` says the same of the page either way.)
+    let parts = crate::shadow::refresh_parts_kept();
     let hear = |page: usize, write: u64| match taken(page) {
         // (Outside the copy's notes: nothing known, the entry is given.)
         None => true,
-        Some(at) => at & crate::shadow::ECHO_BIT != 0 || (at != 0 && write > at),
+        Some(at) => at & crate::shadow::ECHO_BIT != 0 || (at != 0 && write > at) || (at == 0 && parts),
     };
     let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut list = Vec::new();
@@ -1201,6 +1205,14 @@ pub(crate) fn clean(page: usize) -> bool {
     guards().clean.contains(&page)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`light`] (whether the journal answers a refresh with nothing asked), for its thread
+    /// only. The bits of the light refresh are not kept by it: a test's ranges are answered inside a standing
+    /// asking ([`ask_once`]).
+    pub(crate) static TEST_LIGHT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_LIGHT_REFRESH`: 0 off, 1 on, 2 in turn ([`light`]).
 fn light_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
@@ -1241,6 +1253,10 @@ fn light_kept() -> bool {
 /// The bits are kept in both phases ([`light_kept`]) and asked in one.
 /// (After avatarmanz/VIctory-7900XTX 2aa8134b and 74045e46, by hand.)
 pub(crate) fn light() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LIGHT.get() {
+        return on;
+    }
     match light_mode() {
         0 => false,
         1 => true,
