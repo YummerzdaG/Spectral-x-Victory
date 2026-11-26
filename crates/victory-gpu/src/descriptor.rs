@@ -158,6 +158,22 @@ fn mirror(handle: u64) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    // `VICTORY_VIEW_NO_LINE=1` (off by default): once the host heap is there (it is from the
+    // first draw on) a view is mirrored without the heap's `pending` lock, which every view
+    // the title creates took, on all of its recording threads. Ported by hand from Neptune VE
+    // 2026-11-25l (descriptor.rs `mirror`, "no line to stand in"; its README: the recording
+    // threads queued on it 14 % of their time, 112 -> 95 ms a frame in the open world).
+    // `pending` is only filled before the host heap is made, and drained as it is made, so
+    // a heap that has it has nothing pending.
+    static NO_LINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_LINE.get_or_init(|| std::env::var_os("VICTORY_VIEW_NO_LINE").is_some_and(|v| v == "1")) {
+        if let Some(host) = heap.host.get() {
+            if let Some(host) = host {
+                host.mirror(index, handle, false);
+            }
+            return;
+        }
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -353,6 +369,16 @@ const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
 impl RtvRecord {
+    /// All the view it records is made from: records with equal keys have equal views (of
+    /// the same host texture). From Neptune VE 2026-11-25l, after avatarmanz/VIctory-7900XTX
+    /// ca1d519f (`VICTORY_DECLARE_ONCE`'s targets).
+    #[cfg(windows)]
+    pub(crate) fn key(&self) -> (usize, [u32; 7]) {
+        let mut words = [self.described; 7];
+        words[1..].copy_from_slice(&self.desc);
+        (self.resource as usize, words)
+    }
+
     /// The view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn desc(
@@ -905,6 +931,17 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }
+}
+
+/// The words of the record at `handle`, if they are a view's (`VICTORY_LIST_VIEWS`). From
+/// Neptune VE 2026-11-25l, after avatarmanz/VIctory-7900XTX 4e77a879.
+pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (words[0] == VIEW_TAG).then_some(words)
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
