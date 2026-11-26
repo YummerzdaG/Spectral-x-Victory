@@ -39,12 +39,22 @@ pub(crate) fn card_cap() -> Option<u64> {
 pub(crate) struct Machine {
     pub ram: u64,
     pub card: u64,
+    /// The budget of the card's memory the system gives us when first
+    /// asked (`Host::video_memory`, under `VICTORY_CARD_BUDGET_MB`); the
+    /// card's own memory if it cannot be asked.
+    pub budget: u64,
 }
 
-/// The machine, asked once (after the host device is made: the card's
-/// memory is the adapter's). A card of unknown size counts as 8 GB.
+/// The machine, asked once after the host device is made (the card's
+/// memory is the adapter's, the budget the system's). A card of unknown
+/// size counts as 8 GB.
 pub(crate) fn machine() -> Machine {
     static MACHINE: OnceLock<Machine> = OnceLock::new();
+    if MACHINE.get().is_none() && crate::host::host().is_none() {
+        // Before the host device: nothing to size from yet, and nothing
+        // kept, so a later ask gets the card's numbers. Sized as no copies.
+        return Machine { ram: installed_ram(), card: 0, budget: 0 };
+    }
     *MACHINE.get_or_init(|| {
         let ram = installed_ram();
         let adapter = crate::host::host().and_then(|h| h.dedicated_video_memory()).unwrap_or(8 << 30);
@@ -53,14 +63,17 @@ pub(crate) fn machine() -> Machine {
         if let Some(cap) = card_cap() {
             card = card.min(cap);
         }
-        let m = Machine { ram, card };
+        let budget = crate::host::host().and_then(|h| h.video_memory()).map_or(card, |[budget, ..]| budget);
+        let m = Machine { ram, card, budget };
         tracing::info!(
-            "machine: {} MB installed memory, {} MB of the card's own memory for the defaults (the adapter says {} MB{}{}); defaults from it: card copies of windows up to {} MB",
+            "machine: {} MB installed memory, {} MB of the card's own memory (the adapter says {} MB{}{}), a budget of {} MB; defaults from it: card copies of title buffers up to {} MB, of windows up to {} MB",
             ram >> 20,
             card >> 20,
             adapter >> 20,
             if said.is_some() { ", VICTORY_CARD_MB set" } else { "" },
             card_cap().map_or(String::new(), |c| format!(", VICTORY_CARD_BUDGET_MB caps the budget at {} MB", c >> 20)),
+            budget >> 20,
+            buffers_default(m) >> 20,
             windows_default(m) >> 20,
         );
         m
@@ -80,15 +93,38 @@ fn installed_ram() -> u64 {
     m.ullTotalPhys
 }
 
-/// The default of `VICTORY_CARD_WINDOWS_MB` for `m`: half of what the card
-/// has over 8 GB, at most 4,096 MB (8 GB: none; 12 GB: 2,048; 16 GB and
-/// more: 4,096, the launcher's setting that measured 5-7% faster on the
-/// 32 GB card). The card copies of windows add their bytes on the card and
-/// take none from the PC (the CPU's side exists either way), and each is
-/// still made only while a fifth of the budget is free.
+/// What the card copies of title buffers and windows may take in all: what
+/// nine tenths of the budget (the texture queue's line, `resource::room`)
+/// leaves over [`COPIES_KEEP`]. mem-budget 11-25 (c14d, launcher set): at a
+/// budget of 8,192 MB with 2,312 MB of copies the textures got 2,073 MB,
+/// 4,706 of their passes found no room and the cell was drawn unlit and
+/// untextured; at 12,288 MB with 2,441 MB of copies they got 3,003 MB and
+/// the picture held. Render targets were 2.9 GB and the rest of the card's
+/// use (levels on demand, pipelines, the driver) 2.1-3.3 GB in every arm.
+pub(crate) fn copies_room(m: Machine) -> u64 {
+    (m.budget / 10 * 9).saturating_sub(COPIES_KEEP)
+}
+
+/// What the copies leave the rest: render targets (2.9 GB at the launcher's
+/// size), other use (2.5 GB) and textures (3 GB, the least that drew the
+/// cell whole).
+const COPIES_KEEP: u64 = 8704 << 20;
+
+/// The default of `VICTORY_CARD_BUFFERS_MB` for `m`: [`copies_room`], at most
+/// 1,024 MB (the default before; title buffers' copies come first: shaders
+/// write them, and in the PC's memory the CPU looks for those writes).
+pub(crate) fn buffers_default(m: Machine) -> u64 {
+    copies_room(m).min(1 << 30) & !((1 << 20) - 1)
+}
+
+/// The default of `VICTORY_CARD_WINDOWS_MB` for `m`: what [`copies_room`]
+/// leaves after [`buffers_default`], at most 4,096 MB (the launcher's
+/// setting that measured 5-7% faster on the 32 GB card). Budget 8,192 MB:
+/// none; 12,288 MB: 1,331 MB; 16 GB and more: 4,096. The card copies of
+/// windows add their bytes on the card and take none from the PC (the
+/// CPU's side exists either way).
 pub(crate) fn windows_default(m: Machine) -> u64 {
-    const GB: u64 = 1 << 30;
-    (m.card.saturating_sub(8 * GB) / 2).min(4 * GB) & !((1 << 20) - 1)
+    (copies_room(m) - buffers_default(m)).min(4 << 30) & !((1 << 20) - 1)
 }
 
 /// Where mapped host buffers were made (diagnostics: which code holds the
@@ -173,12 +209,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn window_default_follows_the_card() {
-        let gb = |g: u64| Machine { ram: 16 << 30, card: g << 30 };
-        assert_eq!(windows_default(gb(4)), 0);
-        assert_eq!(windows_default(gb(8)), 0);
-        assert_eq!(windows_default(gb(12)), 2048 << 20);
-        assert_eq!(windows_default(gb(16)), 4096 << 20);
-        assert_eq!(windows_default(gb(32)), 4096 << 20);
+    fn copies_follow_the_budget() {
+        let mb = |b: u64| Machine { ram: 16 << 30, card: b << 20, budget: b << 20 };
+        for b in [4096, 7300, 8192] {
+            assert_eq!(buffers_default(mb(b)), 0, "{b}");
+            assert_eq!(windows_default(mb(b)), 0, "{b}");
+        }
+        assert_eq!(buffers_default(mb(11_000)), 1024 << 20);
+        assert_eq!(windows_default(mb(11_000)), 172 << 20);
+        assert_eq!(buffers_default(mb(12_288)), 1024 << 20);
+        assert_eq!(windows_default(mb(12_288)), 1331 << 20);
+        assert_eq!(windows_default(mb(16_384)), 4096 << 20);
+        assert_eq!(windows_default(mb(31_419)), 4096 << 20);
     }
 }

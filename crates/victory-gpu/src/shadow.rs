@@ -145,11 +145,17 @@ pub(crate) fn cards() -> bool {
 /// The smallest title buffer whose copy goes to the card's memory, and the
 /// most bytes of such copies (their "before" twins not counted: a copy
 /// shaders write takes its size twice), both in bytes:
-/// `VICTORY_CARD_BUFFERS_MIN_MB` (16) and `VICTORY_CARD_BUFFERS_MB` (512).
+/// `VICTORY_CARD_BUFFERS_MIN_MB` (16) and `VICTORY_CARD_BUFFERS_MB` (512;
+/// now sized from the card's budget by default, `crate::budget::buffers_default`).
 /// Run 69's gameplay has ten title buffers of 16 MiB or more, 494 MB, and
 /// 1,650 MB of the card's budget free.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    // The most is sized from the card's budget (`crate::budget`): before
+    // the host device there is none, so nothing is kept until there is.
+    if LIMITS.get().is_none() && host().is_none() {
+        return (u64::MAX, 0);
+    }
     *LIMITS.get_or_init(|| {
         let mb = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default) << 20
@@ -174,7 +180,11 @@ fn card_limits() -> (u64, u64) {
             Some(kib) if kib > 0 => kib << 10,
             _ => mb("VICTORY_CARD_BUFFERS_MIN_MB", 1).max(1 << 20),
         };
-        (least, mb("VICTORY_CARD_BUFFERS_MB", 1024))
+        let most = match std::env::var("VICTORY_CARD_BUFFERS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(mb) => mb << 20,
+            None => crate::budget::buffers_default(crate::budget::machine()),
+        };
+        (least, most)
     })
 }
 
@@ -365,9 +375,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; unset or `auto`, the default: sized
-/// from the card, `crate::budget::windows_default`: none on 8 GB, 2,048 MB
-/// on 12 GB, 4,096 MB from 16 GB up; it was 0 before mem-budget 11-25).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; unset, the default: sized from the
+/// card's budget, `crate::budget::windows_default`: none at 8 GB, 1,331 MB
+/// at 12 GB, 4,096 MB from 16 GB up; it was 0 before mem-budget 11-25).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -386,6 +396,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// alone; what moves is what shaders read.
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if MOST.get().is_none() && host().is_none() {
+        return 0;
+    }
     *MOST.get_or_init(|| {
         match std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             Some(mb) => mb << 20,
