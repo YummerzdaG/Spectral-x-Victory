@@ -9767,9 +9767,9 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // High (>= 85%, including over-budget)
         assert_eq!(vram_idle_ms(Some([100, 85, 0, 0])), high);
         assert_eq!(vram_idle_ms(Some([10 * gib, 12 * gib, 0, 0])), high);
-        // Missing or zero budget falls back to normal
-        assert_eq!(vram_idle_ms(None), normal);
-        assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), normal);
+        // Missing or zero budget falls back to the built-in normal time (as Neptune VE)
+        assert_eq!(vram_idle_ms(None), 5_000);
+        assert_eq!(vram_idle_ms(Some([0, 100, 0, 0])), 5_000);
     }
 
     #[test]
