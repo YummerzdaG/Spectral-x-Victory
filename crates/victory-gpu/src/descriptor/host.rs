@@ -1265,6 +1265,267 @@ pub(crate) fn probe_view_limit() {
 /// table past them is made afresh in these slots like any other.
 pub(crate) const DYNAMIC: u32 = 1 << 18;
 
+/// `VICTORY_TABLE_ROOM`: whether a list waits, before it records, until the ring of dynamic slots has room for what
+/// its recordings took before ([`room_wait`]; `=1`), only counts the lists that would have waited (`check`), or
+/// neither (unset, as before). 0 off, 1 on, 2 check.
+///
+/// Why: in the owner's open-world session the ring ran dry and every draw whose table found no room was dropped
+/// (580,059 tables in 30 minutes: shadow maps, the world's surfaces, trees, lighting passes). A frame there asks up
+/// to 219,869 slots with about 2.2 frames' tables alive, the cell 54,738 (`face\OWNER_BUGS_map.md` 2.1). Slots come
+/// back when a list's flight lands, so a wait for room must stand where slots are taken: before a list records, on
+/// its own thread, holding no lock of ours (`face\DESIGN_table_room.md`, the lock order in its section 3).
+///
+/// What is the same: every command recorded and every table made; only when a list starts recording changes. A
+/// table still refused keeps the draw dropped as before, counted ([`ROOM_STATS`]`[7]`).
+pub(crate) fn table_room() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_ROOM.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_TABLE_ROOM").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                mode = if mode == 1 { "1" } else { "check" },
+                "a list waits before it records until the ring of table slots has room for what it took before (VICTORY_TABLE_ROOM; check: counts only)"
+            );
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOM: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: what [`in_air`] answers (0: the line's own answer, 1: nothing in the air, 2: something).
+#[cfg(test)]
+static TEST_AIR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+// Tests: the free count of the test's own heap, read by `ring_free` on that thread in place of
+// `RING_FREE`, which every test that takes slots changes.
+#[cfg(test)]
+thread_local! {
+    static TEST_RING: std::cell::Cell<Option<*const std::sync::atomic::AtomicU32>> = const { std::cell::Cell::new(None) };
+}
+
+/// The free slots of the ring ([`RING_FREE`]).
+fn ring_free() -> u32 {
+    #[cfg(test)]
+    if let Some(free) = TEST_RING.get() {
+        // SAFETY: set by a test to its own heap's count, cleared before the heap goes.
+        return unsafe { (*free).load(Ordering::Relaxed) };
+    }
+    RING_FREE.load(Ordering::Relaxed)
+}
+
+/// Slots promised to lists being recorded ([`room_wait`]) and not yet taken by their tables.
+static PROMISED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The free slots of the ring lists take from: the view heap that last took, gave back or was made with slots
+/// ([`HostHeap::dynamic`], [`HostHeap::release`]); the title records into one view heap at a time.
+static RING_FREE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DYNAMIC - 1);
+
+/// Taken by [`room_wait`] alone, with nothing else of ours held. Its condvar is told when slots are given back,
+/// without any lock (`face\DESIGN_table_room.md` section 3).
+static ROOM: Mutex<()> = Mutex::new(());
+static ROOM_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Lists waiting in [`room_wait`] now: [`HostHeap::release`] tells [`ROOM_FREED`] only when there are some.
+static ROOM_WAITERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The longest a list waits for room before it records all the same.
+const ROOM_MOST: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Since the last line ([`room_line`]): 0 lists promised slots; 1 lists that waited for room (`=1`) or would have
+/// (`check`); 2 microseconds waited, all threads; 3 the longest wait in microseconds; 4 lists let in with no room
+/// and nothing in the air that could give slots back; 5 lists let in after [`ROOM_MOST`]; 6 the most slots promised
+/// at once. 7: tables refused for want of slots since the start, in every mode (with `=1` it MUST BE 0).
+pub(crate) static ROOM_STATS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// Whether a list that wants `wanted` slots has room: the free slots less those promised to lists recording now.
+fn room_for(free: u32, promised: i64, wanted: u32) -> bool {
+    i64::from(free) - promised.max(0) >= i64::from(wanted)
+}
+
+/// What a list remembers of the slots its recordings took: the most, less an eighth each recording.
+pub(crate) fn room_most(old: u32, taken: u32) -> u32 {
+    taken.max(old - old / 8)
+}
+
+/// Whether anything in the air will give slots back without the title (`crate::host::tables_in_air`).
+fn in_air() -> bool {
+    #[cfg(test)]
+    {
+        match TEST_AIR.load(Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+    }
+    crate::host::tables_in_air()
+}
+
+/// Before a list records ([`table_room`]): with `=1` waits until the ring has room for `wanted` slots (what the
+/// list took before), until nothing in the air could give slots back, or [`ROOM_MOST`]; then promises them.
+/// Returns the promise, for the list's state (`crate::draw::State::room_promise`; [`room_taken`], [`room_end`]).
+/// Called by the title's thread at the top of its `Reset`, holding nothing of ours; takes [`ROOM`], and under it
+/// the line's lock briefly, only when there is no room.
+pub(crate) fn room_wait(wanted: u32) -> u32 {
+    let mode = table_room();
+    if mode == 0 || wanted == 0 {
+        return 0;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut guard = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    if !room_for(ring_free(), PROMISED.load(Relaxed), wanted) {
+        if !in_air() {
+            ROOM_STATS[4].fetch_add(1, Relaxed);
+        } else if mode == 2 {
+            ROOM_STATS[1].fetch_add(1, Relaxed);
+        } else {
+            ROOM_STATS[1].fetch_add(1, Relaxed);
+            ROOM_WAITERS.fetch_add(1, Relaxed);
+            let started = std::time::Instant::now();
+            loop {
+                let left = ROOM_MOST.saturating_sub(started.elapsed());
+                if left.is_zero() {
+                    ROOM_STATS[5].fetch_add(1, Relaxed);
+                    break;
+                }
+                // In slices: a release between the look and the wait is seen at the next slice.
+                guard = ROOM_FREED
+                    .wait_timeout(guard, left.min(std::time::Duration::from_millis(2)))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                if room_for(ring_free(), PROMISED.load(Relaxed), wanted) {
+                    break;
+                }
+                if !in_air() {
+                    ROOM_STATS[4].fetch_add(1, Relaxed);
+                    break;
+                }
+            }
+            ROOM_WAITERS.fetch_sub(1, Relaxed);
+            let us = started.elapsed().as_micros() as u64;
+            ROOM_STATS[2].fetch_add(us, Relaxed);
+            ROOM_STATS[3].fetch_max(us, Relaxed);
+        }
+    }
+    let promised = PROMISED.fetch_add(i64::from(wanted), Relaxed) + i64::from(wanted);
+    drop(guard);
+    ROOM_STATS[0].fetch_add(1, Relaxed);
+    ROOM_STATS[6].fetch_max(promised.max(0) as u64, Relaxed);
+    wanted
+}
+
+/// A table took `n` slots: they count against its list's promise `left` ([`room_wait`]).
+pub(crate) fn room_taken(left: &mut u32, n: u32) {
+    if *left == 0 {
+        return;
+    }
+    let k = n.min(*left);
+    *left -= k;
+    PROMISED.fetch_sub(i64::from(k), Ordering::Relaxed);
+}
+
+/// What a list did not take of its promise goes back: at its close, its reset, the drop of its state.
+pub(crate) fn room_end(left: &mut u32) {
+    if *left == 0 {
+        return;
+    }
+    PROMISED.fetch_sub(i64::from(*left), Ordering::Relaxed);
+    *left = 0;
+}
+
+/// The line beside the frame-rate line, each reading while [`table_room`] is set or once a table was refused, per
+/// frame over the reading's `frames`, with each count in all beside it. The two ways a list starts without room
+/// (nothing in the air, the cap) are where a table can still be refused, so each has its own count.
+pub(crate) fn room_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let refused = ROOM_STATS[7].load(Relaxed);
+    let mode = table_room();
+    if mode == 0 && refused == 0 {
+        return;
+    }
+    let s: Vec<u64> = ROOM_STATS[..7].iter().map(|a| a.swap(0, Relaxed)).collect();
+    let f = frames.max(1.0);
+    let per = |n: u64| n as f64 / f;
+    tracing::info!(
+        "table room (VICTORY_TABLE_ROOM={}), a frame over {:.0} frames: lists promised slots {:.1} ({}); {} for room {:.2} ({}), {:.2} ms a frame on all threads, the longest wait {:.1} ms; let in with no room and nothing in the air {:.2} ({}); let in after {} ms {:.2} ({}); the most slots promised at once {}; tables refused for want of slots since the start: {}{}",
+        match mode {
+            1 => "1",
+            2 => "check",
+            _ => "unset",
+        },
+        frames,
+        per(s[0]),
+        s[0],
+        if mode == 2 { "would have waited" } else { "waited" },
+        per(s[1]),
+        s[1],
+        s[2] as f64 / 1000.0 / f,
+        s[3] as f64 / 1000.0,
+        per(s[4]),
+        s[4],
+        ROOM_MOST.as_millis(),
+        per(s[5]),
+        s[5],
+        s[6],
+        refused,
+        if mode == 1 { " (MUST BE 0)" } else { "" },
+    );
+}
+
+/// `VICTORY_TABLE_RING=<slots>` (diagnostics builds only): the ring of dynamic slots cut to its first `slots`
+/// (1,024 to 262,143), so that a test scene runs it dry as the open world does: the proof of [`table_room`].
+/// Never for play: without `VICTORY_TABLE_ROOM=1` it drops draws. So it acts only together with
+/// `VICTORY_TABLE_RING_PROOF=1`, which only a queue run sets: the owner's launcher runs a diagnostics build, and one
+/// stray line must not make his game drop draws. Alone, it is refused with a warning.
+#[cfg(feature = "diagnostics")]
+fn table_ring() -> Option<u32> {
+    let n: u32 = std::env::var("VICTORY_TABLE_RING").ok()?.trim().parse().ok()?;
+    if std::env::var_os("VICTORY_TABLE_RING_PROOF").is_none_or(|v| v != "1") {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!("VICTORY_TABLE_RING refused: it cuts the ring of table slots only with VICTORY_TABLE_RING_PROOF=1, which only a queue run sets")
+        });
+        return None;
+    }
+    (1024..DYNAMIC).contains(&n).then_some(n)
+}
+
+/// What a list knows of its recordings before its first close (`crate::list`'s `took`).
+pub(crate) const NO_HISTORY: u32 = u32::MAX;
+
+/// A mean of what lists' recordings took, a sixteenth each close ([`room_learn`]): what a list with no recording
+/// yet asks room for.
+static MEAN_TOOK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What a list asks room for before it records ([`room_wait`]): the most its recordings took (less an eighth a
+/// recording, [`room_most`]) and a quarter more. A quarter, because a list grows as the view moves into a denser
+/// place, and asking for last time's figure would ask too little exactly when the ring is tightest: the open world's
+/// readings with refusals held 27 % more slots a frame than readings of as many draws without
+/// (`face\BUDGET_open_world.md` 2b, "fresh tables: new places"). A list with no recording yet asks the lists' mean.
+pub(crate) fn room_wanted(took: u32) -> u32 {
+    if took == NO_HISTORY {
+        MEAN_TOOK.load(Ordering::Relaxed)
+    } else {
+        took.saturating_add(took / 4)
+    }
+}
+
+/// A list's recording took `taken` slots: into the lists' mean ([`MEAN_TOOK`]).
+pub(crate) fn room_learn(taken: u32) {
+    let _ = MEAN_TOOK.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| Some(old - old / 16 + taken / 16));
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -1411,6 +1672,25 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        if !sampler {
+            RING_FREE.store(h.free.load(Ordering::Relaxed), Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            if let Some(slots) = table_ring() {
+                h.cut_ring(slots);
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(
+                        slots,
+                        "the ring of table slots is cut to {slots} of {DYNAMIC} for a test (VICTORY_TABLE_RING with VICTORY_TABLE_RING_PROOF=1): without VICTORY_TABLE_ROOM=1 draws are dropped"
+                    )
+                });
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            if std::env::var_os("VICTORY_TABLE_RING").is_some() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!("VICTORY_TABLE_RING is for diagnostics builds only: ignored"));
+            }
+        }
         Some(h)
     }
 
@@ -1539,6 +1819,8 @@ impl HostHeap {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "no free dynamic descriptor slots: a table is not made"));
+            // Every mode: the count that must be 0 with VICTORY_TABLE_ROOM=1 ([`room_line`]).
+            ROOM_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1551,8 +1833,30 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
         taken[first..first + n].fill(true);
         self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        RING_FREE.store(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
         *next = ((first + n) % DYNAMIC as usize) as u32;
         Some(self.count + first as u32)
+    }
+
+    /// Cuts the ring of dynamic slots to its first `slots`: the rest are taken for good, the title's slots and the
+    /// heap's size stay as they are (`VICTORY_TABLE_RING`, diagnostics builds; the tests).
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn cut_ring(&self, slots: u32) {
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let (next, taken) = &mut *guard;
+        let from = (slots as usize).min(taken.len());
+        let mut gone = 0;
+        for slot in &mut taken[from..] {
+            if !*slot {
+                *slot = true;
+                gone += 1;
+            }
+        }
+        if *next as usize >= from {
+            *next = 0;
+        }
+        self.free.fetch_sub(gone, std::sync::atomic::Ordering::Relaxed);
+        RING_FREE.store(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -2609,6 +2913,12 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
+            RING_FREE.store(self.free.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
+        }
+        drop(guard);
+        // A list waiting for room before it records looks again ([`room_wait`]); told with no lock held.
+        if ROOM_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            ROOM_FREED.notify_all();
         }
     }
 
@@ -6223,6 +6533,177 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         heap.release(heap.id(), a, 50);
         assert_eq!(heap.dynamic(50), Some(4));
         assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 41));
+    }
+
+    /// The room tests share the promise and the room's counts (`VICTORY_TABLE_ROOM`).
+    static ROOM_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A room test's start: the promise at 0, the counts cleared, nothing in the air unless it says so, the ring read
+    /// from `free` (the test's own heap) on this thread.
+    fn room_start(mode: u8, free: Option<&std::sync::atomic::AtomicU32>) {
+        PROMISED.store(0, Ordering::Relaxed);
+        for stat in &ROOM_STATS[..7] {
+            stat.store(0, Ordering::Relaxed);
+        }
+        TEST_AIR.store(1, Ordering::Relaxed);
+        TEST_ROOM.set(Some(mode));
+        TEST_RING.set(free.map(std::ptr::from_ref));
+    }
+
+    fn room_done() {
+        TEST_ROOM.set(None);
+        TEST_RING.set(None);
+        TEST_AIR.store(0, Ordering::Relaxed);
+        PROMISED.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_room_rule_is_free_less_promised_and_a_promise_is_counted_down() {
+        let _one = ROOM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(room_for(100_000, 30_000, 60_000));
+        assert!(!room_for(100_000, 50_000, 60_000));
+        assert!(room_for(100, -5, 100), "a promise below 0 counts as none");
+        // What a list remembers: the most it took, less an eighth each recording.
+        assert_eq!((room_most(0, 5_000), room_most(8_000, 1_000), room_most(8_000, 9_000)), (5_000, 7_000, 9_000));
+        // What it asks: a quarter over that; with no recording yet, the lists' mean.
+        assert_eq!(room_wanted(8_000), 10_000);
+        MEAN_TOOK.store(0, Ordering::Relaxed);
+        room_learn(1_600);
+        assert_eq!((room_wanted(NO_HISTORY), room_wanted(0)), (100, 0));
+        let free = std::sync::atomic::AtomicU32::new(10_000);
+        room_start(1, Some(&free));
+        // Room for 4,000: promised at once, then counted down by the tables, never below 0.
+        let mut left = room_wait(4_000);
+        assert_eq!((left, PROMISED.load(Ordering::Relaxed)), (4_000, 4_000));
+        room_taken(&mut left, 1_500);
+        assert_eq!((left, PROMISED.load(Ordering::Relaxed)), (2_500, 2_500));
+        room_taken(&mut left, 9_000);
+        assert_eq!((left, PROMISED.load(Ordering::Relaxed)), (0, 0));
+        // Promised and not taken: given back at the close.
+        let mut second = room_wait(3_000);
+        assert_eq!(PROMISED.load(Ordering::Relaxed), 3_000);
+        room_end(&mut second);
+        assert_eq!((second, PROMISED.load(Ordering::Relaxed)), (0, 0));
+        // No history, or the switch unset: nothing promised, nothing waited.
+        assert_eq!(room_wait(0), 0);
+        TEST_ROOM.set(Some(0));
+        assert_eq!(room_wait(50_000), 0);
+        assert_eq!(ROOM_STATS[1].load(Ordering::Relaxed), 0);
+        room_done();
+    }
+
+    #[test]
+    fn a_small_ring_runs_dry_without_the_switch_and_not_with_it() {
+        let _one = ROOM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return; // no host GPU
+        };
+        heap.cut_ring(4_096);
+        assert_eq!(heap.free.load(Ordering::Relaxed), 4_096);
+        // A list in the air holds 3,000 slots.
+        let flying = heap.dynamic(3_000).expect("3,000 of 4,096");
+        // Unset: a list that took 2,000 before records at once, and its table is refused.
+        room_start(0, Some(&heap.free));
+        TEST_AIR.store(2, Ordering::Relaxed);
+        assert_eq!(room_wait(2_000), 0);
+        assert_eq!(heap.dynamic(2_000), None, "the ring is dry without the switch");
+        // =1: the list waits before it records until the one in the air lands (another thread gives its slots
+        // back 30 ms on); then its table fits.
+        room_start(1, Some(&heap.free));
+        TEST_AIR.store(2, Ordering::Relaxed);
+        struct Lands<'a>(&'a HostHeap, u32);
+        // SAFETY: the other thread only gives slots back (`HostHeap::release`: the ring's lock and atomics).
+        unsafe impl Send for Lands<'_> {}
+        let lands = Lands(&heap, flying);
+        let started = std::time::Instant::now();
+        let mut promise = std::thread::scope(|s| {
+            s.spawn(move || {
+                let Lands(heap, first) = lands;
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                heap.release(heap.id(), first, 3_000);
+            });
+            room_wait(2_000)
+        });
+        let waited = started.elapsed();
+        assert_eq!(promise, 2_000);
+        assert!(waited >= std::time::Duration::from_millis(25), "waited {waited:?}");
+        assert!(waited < ROOM_MOST, "waited {waited:?}");
+        assert!(heap.dynamic(2_000).is_some(), "no table refused with the switch");
+        room_taken(&mut promise, 2_000);
+        assert_eq!(promise, 0);
+        // One list waited; none let in without room.
+        let counts: Vec<u64> = ROOM_STATS[..6].iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        assert_eq!((counts[0], counts[1], counts[4], counts[5]), (1, 1, 0, 0), "{counts:?}");
+        // With nothing in the air there is nothing to wait for: let in at once, counted.
+        TEST_AIR.store(1, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let mut none = room_wait(4_000);
+        assert!(started.elapsed() < std::time::Duration::from_millis(20));
+        assert_eq!(ROOM_STATS[4].load(Ordering::Relaxed), 1);
+        room_end(&mut none);
+        room_done();
+    }
+
+    #[test]
+    fn the_check_waits_for_nothing_and_takes_the_slots_unset_takes() {
+        let _one = ROOM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(a), Some(b)) = (HostHeap::new(false, 4), HostHeap::new(false, 4)) else {
+            return; // no host GPU
+        };
+        let mut took = Vec::new();
+        for (mode, heap) in [(0u8, &a), (2u8, &b)] {
+            heap.cut_ring(4_096);
+            room_start(mode, Some(&heap.free));
+            TEST_AIR.store(2, Ordering::Relaxed);
+            let flying = heap.dynamic(3_000);
+            let started = std::time::Instant::now();
+            let mut promise = room_wait(2_000);
+            assert!(started.elapsed() < std::time::Duration::from_millis(20), "mode {mode} waited");
+            let slots = [heap.dynamic(2_000), heap.dynamic(500), heap.dynamic(100)];
+            room_end(&mut promise);
+            took.push((flying, slots, ROOM_STATS[1].load(Ordering::Relaxed)));
+        }
+        // The same slots, the same refusal; only the check counts the list that would have waited.
+        assert_eq!((took[0].0, took[0].1), (took[1].0, took[1].1));
+        assert_eq!(took[0].1, [None, Some(4 + 3_000), Some(4 + 3_500)]);
+        assert_eq!((took[0].2, took[1].2), (0, 1));
+        assert_eq!(PROMISED.load(Ordering::Relaxed), 0);
+        room_done();
+    }
+
+    #[test]
+    fn a_promise_goes_back_when_its_list_is_closed_reset_or_dropped() {
+        let _one = ROOM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let free = std::sync::atomic::AtomicU32::new(100_000);
+        room_start(1, Some(&free));
+        let promised = || PROMISED.load(Ordering::Relaxed);
+        // A list released while it records: its state's drop gives the promise back.
+        let mut state = crate::draw::State::default();
+        state.room_promise(room_wait(500));
+        assert_eq!(promised(), 500);
+        drop(state);
+        assert_eq!(promised(), 0, "dropped");
+        // Reset again without a close or a submission.
+        let mut state = crate::draw::State::default();
+        state.room_promise(room_wait(300));
+        state.reset(std::ptr::null());
+        assert_eq!(promised(), 0, "reset");
+        // Promised twice (a reset of a list still open): the older promise ends.
+        state.room_promise(room_wait(200));
+        state.room_promise(room_wait(100));
+        assert_eq!(promised(), 100, "promised again");
+        // Closed: what its tables took is counted, what they did not take goes back.
+        state.took_slots(40);
+        assert_eq!(promised(), 60);
+        assert_eq!(state.room_close(), 40);
+        assert_eq!(promised(), 0, "closed");
+        // More than promised: the promise is used up and no lower.
+        state.room_promise(room_wait(30));
+        state.took_slots(90);
+        assert_eq!((state.room_close(), promised()), (90, 0));
+        drop(state);
+        assert_eq!(promised(), 0);
+        room_done();
     }
 }
 

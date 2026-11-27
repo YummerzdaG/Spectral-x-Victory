@@ -127,6 +127,12 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// With `VICTORY_TABLE_ROOM`: the dynamic slots this list's recordings
+    /// took, the most less an eighth a recording
+    /// (`crate::descriptor::host::room_most`): what it asks room for before
+    /// it records again. Read at its reset without the state's lock.
+    #[cfg(windows)]
+    took: std::sync::atomic::AtomicU32,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -601,6 +607,8 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(windows)]
+        took: std::sync::atomic::AtomicU32::new(crate::descriptor::host::NO_HISTORY),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -634,12 +642,36 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         host.close();
     }
+    // With VICTORY_TABLE_ROOM: what the recording did not take of its promise
+    // goes back, and the list remembers what it took.
+    #[cfg(windows)]
+    if crate::descriptor::host::table_room() != 0 {
+        let mut taken = 0;
+        with_state(this, |_, state| taken = state.room_close());
+        // SAFETY: the title passes one of our lists.
+        let took = unsafe { &(*this.cast::<List>()).took };
+        let old = match took.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::descriptor::host::NO_HISTORY => 0,
+            old => old,
+        };
+        took.store(crate::descriptor::host::room_most(old, taken), std::sync::atomic::Ordering::Relaxed);
+        crate::descriptor::host::room_learn(taken);
+    }
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    // With VICTORY_TABLE_ROOM: room in the ring of table slots for what this
+    // list took before, waited for here, before it records and with nothing
+    // of ours held (face\DESIGN_table_room.md, its section 3).
+    #[cfg(windows)]
+    let mut promise = {
+        // SAFETY: the title passes one of our lists.
+        let took = unsafe { &(*this.cast::<List>()).took };
+        crate::descriptor::host::room_wait(crate::descriptor::host::room_wanted(took.load(std::sync::atomic::Ordering::Relaxed)))
+    };
     // A wait recorded and never submitted goes with the recording.
     VALUE_WAITS
         .lock()
@@ -663,7 +695,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     with_state(this, |host, state| {
         host.reset();
         state.reset(pipeline);
+        state.room_promise(std::mem::take(&mut promise));
     });
+    // A list with no host side records nothing: its promise goes back.
+    #[cfg(windows)]
+    crate::descriptor::host::room_end(&mut promise);
     #[cfg(not(windows))]
     let _ = (this, pipeline);
     S_OK

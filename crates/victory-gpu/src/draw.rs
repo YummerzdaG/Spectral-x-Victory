@@ -595,13 +595,44 @@ pub(crate) struct State {
     /// tables it makes twice are told ([`table_asked`]); 0 until its first.
     #[cfg(feature = "diagnostics")]
     recording: u64,
+    /// With `VICTORY_TABLE_ROOM`: the slots promised to this recording before
+    /// it began and not yet taken by its tables
+    /// (`crate::descriptor::host::room_wait`).
+    room_left: u32,
+    /// The dynamic slots this recording's tables took, for what the list
+    /// asks room for before it records again.
+    room_took: u32,
 }
 
 impl Drop for State {
     fn drop(&mut self) {
+        crate::descriptor::host::room_end(&mut self.room_left);
         for &(heap, id, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+    }
+}
+
+impl State {
+    /// The promise [`crate::descriptor::host::room_wait`] made this
+    /// recording, given after its reset (which ends any older one).
+    pub(crate) fn room_promise(&mut self, promise: u32) {
+        crate::descriptor::host::room_end(&mut self.room_left);
+        self.room_left = promise;
+        self.room_took = 0;
+    }
+
+    /// The recording is closed: what it did not take of its promise goes
+    /// back. The slots its tables took.
+    pub(crate) fn room_close(&mut self) -> u32 {
+        crate::descriptor::host::room_end(&mut self.room_left);
+        self.room_took
+    }
+
+    /// A table of this recording took `n` dynamic slots.
+    pub(crate) fn took_slots(&mut self, n: u32) {
+        self.room_took = self.room_took.saturating_add(n);
+        crate::descriptor::host::room_taken(&mut self.room_left, n);
     }
 }
 
@@ -2384,6 +2415,7 @@ impl State {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
+                self.took_slots(1);
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2457,6 +2489,7 @@ impl State {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
+                self.took_slots(1);
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4755,6 +4788,7 @@ impl State {
             }
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
+            self.took_slots(n);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
