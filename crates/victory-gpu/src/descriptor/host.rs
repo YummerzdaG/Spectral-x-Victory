@@ -3211,6 +3211,27 @@ impl HostHeap {
         Some(view)
     }
 
+    /// Whether host slot `index` is made from the record with `key` now: what [`HostHeap::mirror`] looks at
+    /// first for a draw, with no lock (`made_now` is kept in step with `made` under the slots' lock). For
+    /// `crate::draw`'s memo of entries made ready (`VICTORY_READY_ONCE`): a slot another thread made stale since
+    /// is not taken for made. Never with `VICTORY_STALE_KEEP_MS`, whose slots kept past their view count as not
+    /// made in `made` alone ([`HostHeap::stale_kept`]).
+    pub(crate) fn made_from(&self, index: u32, key: u64) -> bool {
+        key != 0
+            && stale_keep_ms() == 0
+            && self
+                .made_now
+                .get(index as usize)
+                .is_some_and(|made| made.load(std::sync::atomic::Ordering::Acquire) == key)
+    }
+
+    /// Whether title slot `index` is stamped as read through a table in frame `frame`
+    /// ([`HostHeap::texture_slot_tabled`] with `read`): a second stamp in that frame changes nothing.
+    pub(crate) fn tabled_read_in(&self, index: u32, frame: u64) -> bool {
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        self.tabled_stamp(index) == now | TABLED_READ
+    }
+
     /// Whether slot `index` is backed by a made host descriptor (tests).
     #[cfg(test)]
     pub(crate) fn made(&self, index: u32) -> bool {

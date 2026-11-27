@@ -1139,6 +1139,27 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
+/// How often a released resource took views with it ([`forget`]): while the count is the same, a record that
+/// named a view names it still (`crate::draw`'s memo of entries made ready, `VICTORY_READY_ONCE`).
+static VIEWS_FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`VIEWS_FORGOTTEN`] now.
+pub(crate) fn views_forgotten() -> u64 {
+    VIEWS_FORGOTTEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// What says which view the record at `handle` names (the key a host slot is made from,
+/// `host::HostHeap::made_from`), if it is a record of ours; nothing is looked up.
+#[cfg(windows)]
+pub(crate) fn record_key(handle: u64) -> Option<u64> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: as in `view`.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    (tag == VIEW_TAG).then_some(u64::from(generation) << 32 | u64::from(i))
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1150,6 +1171,8 @@ pub(crate) fn forget(resource: usize) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // Counted before the entries go, under the lock: who remembers what a record named looks again.
+    VIEWS_FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1509,6 +1532,26 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+/// Tests elsewhere in the crate: a shader-visible view heap of `count` slots that allocates its own memory
+/// (released through its method 0x10).
+#[cfg(all(test, windows))]
+pub(crate) fn test_view_heap(count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc {
+            kind: VIEWS_KIND,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 1,
+        },
+        Placement { address: 0, size: 0 },
+    );
+    let mut h: This = std::ptr::null();
+    assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut h), crate::object::S_OK);
+    h
+}
 
 #[cfg(test)]
 mod tests {
@@ -1943,5 +1986,248 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// A view heap of four slots whose slot 1 holds a view of 256 bytes of `memory` as 32-bit values: the heap,
+    /// its first slot's address (a table's start), and the entry of a program that reads the view through a
+    /// table in root parameter 1.
+    #[cfg(windows)]
+    fn table_of_a_buffer_view(memory: &[u64; 64]) -> (This, u64, victory_shader::UsedResource) {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let h = test_view_heap(4);
+        let title = heap(h);
+        let (first, second) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        let address = memory.as_ptr() as u64;
+        let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut words = [0u32; 16];
+        // R32_FLOAT, a buffer view of 64 elements.
+        words[..10].copy_from_slice(&[41, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        words[10] = address as u32;
+        words[11] = (address >> 32) as u32;
+        create_placed_srv(std::ptr::null(), &resource, &words, second);
+        let entry = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        (h, first, entry)
+    }
+
+    /// Binds until a bind finds what the memo stands on unchanged (the first one makes the buffer's host copy,
+    /// which changes the buffer tables and empties the memo at the next).
+    #[cfg(windows)]
+    fn settled(mut bind: impl FnMut()) {
+        let mut world = crate::draw::ready_world();
+        for _ in 0..8 {
+            bind();
+            let now = crate::draw::ready_world();
+            if now == world {
+                return;
+            }
+            world = now;
+        }
+    }
+
+    /// With `VICTORY_READY_ONCE`: an entry of the title's own slots is made ready once a list: the second draw
+    /// finds the slot mirrored and the view made readable, until a title copy is recorded in the list, after
+    /// which its refresh is queued again, once. (The counts are held only while nothing else in the process
+    /// changed what the memo stands on meanwhile; the steps always.)
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_of_the_titles_own_slots_is_made_ready_once_a_list() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let memory = [0u64; 64];
+        let (h, first, entry) = table_of_a_buffer_view(&memory);
+        let list = device.new_list().expect("a host list");
+        crate::draw::TEST_READY_ONCE.set(Some(1));
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, first);
+        let bind = |state: &mut crate::draw::State| {
+            let world = crate::draw::ready_world();
+            let before = crate::draw::ready_tallied();
+            let made = state.tables(&list, &[entry], &[], &[], true, &[], &mut Vec::new());
+            assert!(made.is_empty(), "no table is made afresh for a table without constants");
+            let after = crate::draw::ready_tallied();
+            let counts: [u64; 8] = std::array::from_fn(|i| after[i] - before[i]);
+            (counts, crate::draw::ready_world() == world)
+        };
+        settled(|| {
+            bind(&mut state);
+        });
+        let steps = list.steps();
+        assert!(steps >= 1, "the buffer's refresh is queued");
+        // The same draw again: the slot found mirrored, the entry found made ready.
+        let (counts, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps);
+        if stable {
+            assert_eq!(counts, [1, 1, 0, 0, 0, 1, 1, 0], "asked, found; the slot asked, found");
+        }
+        // A title copy recorded in the list: what was refreshed before it is refreshed again.
+        let (from, mut to) = ([0u8; 16], [0u8; 16]);
+        list.defer_copy(to.as_mut_ptr(), from.as_ptr(), 16);
+        let (counts, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps + 2, "the copy, and the refresh after it");
+        if stable {
+            assert_eq!(counts, [1, 0, 0, 1, 0, 1, 1, 0], "from before a change of the list; the slot stands");
+        }
+        let (counts, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps + 2);
+        if stable {
+            assert_eq!(counts, [1, 1, 0, 0, 0, 1, 1, 0]);
+        }
+        // Without the switch nothing is asked of the memo, and the list drops the repeat itself.
+        crate::draw::TEST_READY_ONCE.set(Some(0));
+        let (counts, _) = bind(&mut state);
+        assert_eq!(list.steps(), steps + 2);
+        assert_eq!(counts, [0; 8]);
+        crate::draw::TEST_READY_ONCE.set(None);
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
+    /// `VICTORY_READY_ONCE=check` makes every entry ready whole and holds a remembered one against it: nothing
+    /// is counted while the list's counts tell of every change, and a refresh the list forgot without telling
+    /// (what the check is there to find) is counted as a step a remembered entry queued.
+    #[cfg(windows)]
+    #[test]
+    fn the_check_finds_an_entry_remembered_as_ready_that_was_not() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let memory = [0u64; 64];
+        let (h, first, entry) = table_of_a_buffer_view(&memory);
+        let list = device.new_list().expect("a host list");
+        crate::draw::TEST_READY_ONCE.set(Some(2));
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, first);
+        let bind = |state: &mut crate::draw::State| {
+            let world = crate::draw::ready_world();
+            let before = crate::draw::ready_tallied();
+            state.tables(&list, &[entry], &[], &[], true, &[], &mut Vec::new());
+            let after = crate::draw::ready_tallied();
+            (after[1] - before[1], crate::draw::ready_world() == world)
+        };
+        settled(|| {
+            bind(&mut state);
+        });
+        let steps = list.steps();
+        let differed = crate::draw::ready_differed();
+        let (found, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps, "made ready whole again: the list drops the repeat");
+        if stable {
+            assert_eq!(found, 1);
+        }
+        assert_eq!(crate::draw::ready_differed(), differed, "the whole path changed nothing");
+        list.forget_refreshed_quietly();
+        let (found, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps + 1, "the refresh is queued again");
+        if stable {
+            assert_eq!(found, 1, "the memo knew of no change");
+            let now = crate::draw::ready_differed();
+            assert_eq!(now[0], differed[0] + 1, "a remembered entry queued a step");
+            assert_eq!(now[1..], differed[1..]);
+        }
+        crate::draw::TEST_READY_ONCE.set(None);
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
+    /// With `VICTORY_READY_ONCE`: the entries of a table made afresh (one with a constant view) are made
+    /// readable once a list too: the same table bound again is found in the list's memory and its entry is not
+    /// looked up; the table with other constants is made anew, and only its constants' fill is queued.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_of_tables_made_and_found_is_made_ready_once_a_list() {
+        use victory_shader::{ResourceType, UsedResource};
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let memory = [0u64; 64];
+        let constants = [[0u8; 256]; 2];
+        let (h, first, entry) = table_of_a_buffer_view(&memory);
+        let constant = |n: usize| {
+            let at = constants[n].as_ptr() as u64;
+            create_cbv(std::ptr::null(), &[at as u32, (at >> 32) as u32, 64, 0], first);
+        };
+        constant(0);
+        let entries = [
+            UsedResource {
+                kind: ResourceType::Cbv,
+                table_offset_dwords: 0,
+                ..entry
+            },
+            entry,
+        ];
+        let list = device.new_list().expect("a host list");
+        crate::draw::TEST_READY_ONCE.set(Some(1));
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, first);
+        let bind = |state: &mut crate::draw::State| {
+            let world = crate::draw::ready_world();
+            let before = crate::draw::ready_tallied();
+            let made = state.tables(&list, &entries, &[], &[], true, &[], &mut Vec::new());
+            assert!(
+                matches!(made[..], [(1, offset)] if offset != u32::MAX),
+                "one fresh table for root parameter 1, not {made:?}"
+            );
+            let after = crate::draw::ready_tallied();
+            (after[0] - before[0], after[1] - before[1], crate::draw::ready_world() == world)
+        };
+        settled(|| {
+            bind(&mut state);
+        });
+        let steps = list.steps();
+        assert!(steps >= 2, "the constants' fill and the buffer's refresh");
+        // The same table: found in the list's memory, its entry known.
+        let (asked, found, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps);
+        if stable {
+            assert_eq!((asked, found), (1, 1));
+        }
+        // Other constants: the table is made anew, the buffer view in it is known.
+        constant(1);
+        let (asked, found, stable) = bind(&mut state);
+        assert_eq!(list.steps(), steps + 1, "the new constants' fill alone");
+        if stable {
+            assert_eq!((asked, found), (1, 1));
+        }
+        crate::draw::TEST_READY_ONCE.set(None);
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
+    /// What `VICTORY_READY_ONCE` goes by: a list's two counts are numbers no other list has, a first use is a
+    /// first note and changes neither, and a title copy changes the one a refreshed range stands on.
+    #[cfg(windows)]
+    #[test]
+    fn a_lists_counts_change_where_what_was_made_ready_no_longer_stands() {
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let (a, b) = (device.new_list().expect("a host list"), device.new_list().expect("a host list"));
+        assert_ne!(a.written(), b.written());
+        assert_ne!(a.moved(), b.moved());
+        assert_ne!(a.written(), a.moved());
+        let (written, moved) = (a.written(), a.moved());
+        assert!(a.first_use(7));
+        assert!(!a.first_use(7));
+        assert_eq!(a.firsts(), 1, "a first use is a first note, once");
+        assert_eq!((a.written(), a.moved()), (written, moved), "and changes neither count");
+        let (from, mut to) = ([0u8; 16], [0u8; 16]);
+        a.defer_copy(to.as_mut_ptr(), from.as_ptr(), 16);
+        assert_ne!(a.written(), written, "a title copy: refreshes after it copy again");
+        assert_eq!(a.moved(), moved);
+        assert_eq!(a.steps(), 1);
+        assert_eq!((b.steps(), b.firsts()), (0, 0));
     }
 }

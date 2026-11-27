@@ -1083,6 +1083,14 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Whether another [`upload_from`] of `resource` from level `first`, in a list that made one, returns at once:
+/// the host wrote the texture, or it has a staging buffer from that level or a lower one (the list that made
+/// the first holds it, and its first level only falls). Not so for a texture whose staging buffer could not be
+/// made (its memory is not mapped yet): the next draw asks again (`crate::draw`, `VICTORY_READY_ONCE`).
+pub(crate) fn upload_settled(resource: This, first: u32) -> bool {
+    host_wrote(resource as usize) || staged_from(resource) <= first
+}
+
 /// Records, once per list, the copy of `resource`'s staging buffer into
 /// its host copy, and the detiling that refreshes the staging buffer at
 /// submission if the memory changed. Leaves the texture in the copy
@@ -1954,13 +1962,142 @@ pub(crate) fn is_staged(resource: This) -> bool {
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
-/// if the texture has been staged for upload.
-pub(crate) fn staged(resource: This) -> Option<(u64, bool)> {
+/// if the texture has been staged for upload: for the pass over textures
+/// picked by index, after it recorded the upload. `looked`: the memory (an
+/// address and its bytes) every block of which the pass has just found
+/// mapped, block by block ([`mapped_bytes`]); `None`: it looked at nothing.
+///
+/// "All of it mapped" was asked again here, page by page, of the memory the
+/// pass had asked about a moment before: 256 pages a question, and a
+/// one-byte read through the kernel for every page not in this process's
+/// working set, which is most pages of a texture that has just streamed in
+/// (3.6 ms a presented frame in the opening's cafe, 10.5 in its montage, on
+/// the thread that records the frame: cut35w's profile). With
+/// `VICTORY_MAPPED_ONCE=1` the blocks' answer stands where the staging
+/// buffer reads no byte outside what the pass looked at ([`whole_after`]).
+pub(crate) fn staged_after(resource: This, looked: Option<(u64, u64)>) -> Option<(u64, bool)> {
     let s = {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    Some((s.size as u64, committed(s.memory, s.size)))
+    let within = within(s.memory as u64, s.size as u64, looked);
+    Some((s.size as u64, whole_after(mapped_once_mode(), within, || committed(s.memory, s.size))))
+}
+
+/// `VICTORY_MAPPED_ONCE` (off by default): 0 off, 1 on, 2 check. The pass
+/// over textures picked by index asks the kernel once what of a texture's
+/// memory is mapped: every block's page in one question ([`mapped_bytes`]),
+/// and no second look page by page after the upload ([`staged_after`]).
+/// `=check` asks both ways everywhere, goes by the answers as before, and
+/// counts where the two differ ([`mapped_once_line`]: 0 and 0 expected).
+fn mapped_once_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MAPPED_ONCE.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_MAPPED_ONCE").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "what of a texture's memory is mapped is asked of the kernel once: every block in one question, and no look page by page after the upload (VICTORY_MAPPED_ONCE=1)"
+            ),
+            2 => tracing::info!(
+                "what of a texture's memory is mapped is asked both ways and the answers are held against each other (VICTORY_MAPPED_ONCE=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_MAPPED_ONCE` (0 off, 1 on, 2 check), for its thread only.
+    static TEST_MAPPED_ONCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// With `VICTORY_MAPPED_ONCE` set. Since the last line: lookings by blocks
+/// made with one question for all their pages, the questions they took, the
+/// questions they took before (one a block and two more), and looks page by
+/// page spared after an upload. Since the start, with `=check`: lookings
+/// held against the way before and those that gave another sum; looks page
+/// by page the blocks' answer would have spared and those that found a page
+/// missing where every block was there.
+static MAPPED_ONCE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+const LOOKINGS: usize = 0;
+const QUESTIONS: usize = 1;
+const QUESTIONS_BEFORE: usize = 2;
+const WALKS_SPARED: usize = 3;
+const SUMS_COMPARED: usize = 4;
+const SUMS_DIFFERED: usize = 5;
+const WHOLES_COMPARED: usize = 6;
+const WHOLES_DIFFERED: usize = 7;
+
+/// With the frame-rate lines: what `VICTORY_MAPPED_ONCE` did per frame over
+/// `frames`, and what `=check` found.
+pub(crate) fn mapped_once_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = mapped_once_mode();
+    if mode == 0 {
+        return;
+    }
+    let [lookings, questions, before, spared] =
+        [LOOKINGS, QUESTIONS, QUESTIONS_BEFORE, WALKS_SPARED].map(|i| MAPPED_ONCE[i].swap(0, Relaxed) as f64 / frames);
+    if mode == 2 {
+        let [sums, sums_differed, wholes, wholes_differed] =
+            [SUMS_COMPARED, SUMS_DIFFERED, WHOLES_COMPARED, WHOLES_DIFFERED].map(|i| MAPPED_ONCE[i].load(Relaxed));
+        tracing::info!(
+            "what of textures' memory is mapped, per frame (VICTORY_MAPPED_ONCE=check: asked both ways): {lookings:.1} lookings by \
+             blocks would take {questions:.1} questions to the kernel in place of {before:.1}; since the start {sums} lookings held \
+             against the way before, {sums_differed} gave another sum (must be 0); {wholes} looks page by page the blocks' answer \
+             would have spared, {wholes_differed} of them found a page missing (must be 0)"
+        );
+    } else {
+        tracing::info!(
+            "what of textures' memory is mapped, per frame (VICTORY_MAPPED_ONCE=1): {lookings:.1} lookings by blocks took \
+             {questions:.1} questions to the kernel in place of {before:.1}; {spared:.1} looks page by page spared after an upload"
+        );
+    }
+}
+
+/// Whether a staging buffer that reads `size` bytes of title memory at
+/// `memory` reads no byte outside what the pass looked at (`looked`: an
+/// address and its bytes).
+fn within(memory: u64, size: u64, looked: Option<(u64, u64)>) -> bool {
+    looked.is_some_and(|(at, len)| memory >= at && memory.saturating_add(size) <= at.saturating_add(len))
+}
+
+/// Whether all of a staged texture's memory is mapped, after its upload by
+/// the pass over textures picked by index ([`staged_after`]). `walk` asks
+/// page by page, as before. With `mode` 1 and `within` (every block of
+/// that memory was found mapped a moment ago) the walk is not made: title
+/// memory is mapped by the console's page of 64 KiB, so a block whose first
+/// page is there is there. With `mode` 2 the walk is made and says, and a
+/// page it finds missing where the blocks said whole is counted.
+fn whole_after(mode: u8, within: bool, walk: impl FnOnce() -> bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if mode == 1 && within {
+        MAPPED_ONCE[WALKS_SPARED].fetch_add(1, Relaxed);
+        return true;
+    }
+    let whole = walk();
+    if mode == 2 && within {
+        MAPPED_ONCE[WHOLES_COMPARED].fetch_add(1, Relaxed);
+        if !whole {
+            let n = MAPPED_ONCE[WHOLES_DIFFERED].fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    "VICTORY_MAPPED_ONCE=check: a texture's blocks were all found mapped and a page of it is not there ({n} such so far): the switch would have taken it for whole"
+                );
+            }
+        }
+    }
+    whole
 }
 
 /// The first mip a title texture's staging buffer holds; `u32::MAX` without
@@ -2070,6 +2207,135 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if len == 0 {
+        return 0;
+    }
+    // Only the look by blocks has another way (`VICTORY_MAPPED_ONCE`).
+    let mode = if by_query() || by_page() { 0 } else { mapped_once_mode() };
+    let (start, end) = (at as usize, (at as usize).saturating_add(len));
+    if mode == 1 {
+        return mapped_by_blocks_at_once(start, end);
+    }
+    let before = mapped_bytes_as_before(at, len);
+    if mode == 2 {
+        let at_once = mapped_by_blocks_at_once(start, end);
+        MAPPED_ONCE[SUMS_COMPARED].fetch_add(1, Relaxed);
+        if at_once != before {
+            let n = MAPPED_ONCE[SUMS_DIFFERED].fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!(
+                    address = format_args!("{start:#x}"),
+                    bytes = len,
+                    before,
+                    at_once,
+                    "VICTORY_MAPPED_ONCE=check: the blocks asked in one question give another sum than asked one by one ({n} such so far)"
+                );
+            }
+        }
+    }
+    before
+}
+
+/// Whether [`mapped_bytes`] asks page by page (`VICTORY_MAPPED_BY_PAGE=1`).
+fn by_page() -> bool {
+    static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the kernel's page that holds each address of `at` (256 at most)
+/// can be read, into `there`: one question for all of them, then a one-byte
+/// read through the kernel for each page not in the working set. The two
+/// tests [`readable`] makes of each page, for pages that need not lie in a
+/// row.
+fn pages_there(at: &[usize], there: &mut [bool]) {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const KERNEL_PAGE: usize = 4096;
+    let n = at.len().min(256).min(there.len());
+    // SAFETY: plain data.
+    let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
+    for (entry, &address) in info[..n].iter_mut().zip(at) {
+        entry.VirtualAddress = (address & !(KERNEL_PAGE - 1)) as *mut _;
+    }
+    // SAFETY: `n` entries of the size given; our own process.
+    let asked = unsafe {
+        K32QueryWorkingSetEx(
+            GetCurrentProcess(),
+            info.as_mut_ptr().cast(),
+            (n * size_of::<PSAPI_WORKING_SET_EX_INFORMATION>()) as u32,
+        )
+    } != 0;
+    for (i, entry) in info[..n].iter().enumerate() {
+        // Bit 0 of the answer: the page is in the working set.
+        // SAFETY: plain data the query filled in.
+        let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
+        let mut byte = [0u8];
+        there[i] = valid || crate::host::read_into((at[i] & !(KERNEL_PAGE - 1)) as *const u8, &mut byte);
+    }
+}
+
+/// [`mapped_bytes`] of `[start, end)` (`end > start`) by 64 KiB block, the
+/// kernel asked once for up to 256 pages: the range's last page and the
+/// page each block is judged by, which are the pages the way before asks
+/// about one at a time (the first and the last page, then each block's;
+/// the first block's is the first page). The same tests of the same pages
+/// and the same sum: with neither the first nor the last page there, none;
+/// else the bytes of the blocks whose page is there.
+///
+/// One by one a texture of 232 KiB, the opening's mean, was six questions;
+/// the pass over textures picked by index asks of each due texture twice
+/// (when a thread of ours is to make its host copy ahead, and when the pass
+/// comes to it): 2.9 ms a presented frame in the cafe, 5.5 in the montage,
+/// on the thread that records the frame (cut35w's profile).
+fn mapped_by_blocks_at_once(start: usize, end: usize) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    const BLOCK: usize = 64 << 10;
+    let last = end - 1;
+    let first_block = start & !(BLOCK - 1);
+    let blocks = last / BLOCK - start / BLOCK + 1;
+    let (mut asked, mut answers) = ([0usize; 256], [false; 256]);
+    let (mut there, mut done) = (0u64, 0usize);
+    let mut questions = 0;
+    while done < blocks {
+        // The first question also asks about the range's last page.
+        let mut count = usize::from(done == 0);
+        if done == 0 {
+            asked[0] = last;
+        }
+        let from = done;
+        while done < blocks && count < asked.len() {
+            asked[count] = first_block.saturating_add(done * BLOCK).max(start);
+            count += 1;
+            done += 1;
+        }
+        pages_there(&asked[..count], &mut answers[..count]);
+        questions += 1;
+        let of_blocks = if from == 0 {
+            // (`answers[1]` is the first block's page: the range's first.)
+            if !answers[0] && !answers[1] {
+                MAPPED_ONCE[LOOKINGS].fetch_add(1, Relaxed);
+                MAPPED_ONCE[QUESTIONS].fetch_add(1, Relaxed);
+                MAPPED_ONCE[QUESTIONS_BEFORE].fetch_add(2, Relaxed);
+                return 0;
+            }
+            &answers[1..count]
+        } else {
+            &answers[..count]
+        };
+        for (i, _) in of_blocks.iter().enumerate().filter(|(_, is_there)| **is_there) {
+            let block = first_block.saturating_add((from + i) * BLOCK);
+            there += (block.saturating_add(BLOCK).min(end) - block.max(start)) as u64;
+        }
+    }
+    MAPPED_ONCE[LOOKINGS].fetch_add(1, Relaxed);
+    MAPPED_ONCE[QUESTIONS].fetch_add(questions, Relaxed);
+    MAPPED_ONCE[QUESTIONS_BEFORE].fetch_add(blocks as u64 + 2, Relaxed);
+    there
+}
+
+/// [`mapped_bytes`] as it was before `VICTORY_MAPPED_ONCE`.
+fn mapped_bytes_as_before(at: *const u8, len: usize) -> u64 {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
@@ -2080,8 +2346,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         return 0;
     }
     if !by_query() {
-        static BY_PAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *BY_PAGE.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_PAGE").is_some_and(|v| v == "1")) {
+        if by_page() {
             // By page, without the walk: whole pages, cut to the range.
             let (there, _) = readable(start, len, false);
             return (there as u64 * 4096).min(len as u64);
@@ -2519,6 +2784,177 @@ mod hash_fast_tests {
                 time(&|b| hash128(b)[0]),
                 time(&|b| hash128_plain(b)[0])
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod mapped_once_tests {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use windows_sys::Win32::System::Memory::*;
+
+    use super::*;
+
+    const BLOCK: usize = 64 << 10;
+
+    /// The tests below read the same counts.
+    static COUNTS: Mutex<()> = Mutex::new(());
+
+    fn counts() -> [u64; 8] {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|i| MAPPED_ONCE[i].load(Relaxed))
+    }
+
+    /// Memory as a title's streaming leaves it: blocks mapped and not, in
+    /// the working set and never touched, a page taken away at the start of
+    /// a block and inside one, a page that may not be read. Asked in one
+    /// question, the blocks give the sum they give asked one by one, for
+    /// ranges that start and end anywhere, also past one question's 256
+    /// pages; and `=check` finds no difference.
+    #[test]
+    fn blocks_asked_at_once_give_the_same_sum() {
+        const BLOCKS: usize = 600;
+        let _counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: a private reservation of our own; only committed pages
+        // are written in place.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), BLOCKS * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            let there = |b: usize| b % 3 != 0 && !(100..140).contains(&b) && b < BLOCKS - 5;
+            for b in (0..BLOCKS).filter(|&b| there(b)) {
+                assert!(!VirtualAlloc(base.add(b * BLOCK).cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+                // Every fourth is in the working set; the others were never touched.
+                if b % 4 == 0 {
+                    base.add(b * BLOCK).write(1);
+                }
+            }
+            assert_ne!(VirtualFree(base.add(7 * BLOCK).cast(), 4096, MEM_DECOMMIT), 0);
+            assert_ne!(VirtualFree(base.add(10 * BLOCK + 4096).cast(), 4096, MEM_DECOMMIT), 0);
+            let mut old = 0;
+            assert_ne!(VirtualProtect(base.add(11 * BLOCK).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            let ranges = [
+                (0, BLOCKS * BLOCK),
+                (BLOCK, BLOCK),
+                (BLOCK + 100, 3 * BLOCK),
+                (0, 1),
+                (BLOCK, 1),
+                (5 * BLOCK - 1, 2),
+                (3 * BLOCK, BLOCK),
+                (3 * BLOCK, 2 * BLOCK),
+                (0, 4 * BLOCK),
+                (2 * BLOCK + 4096, 300 * BLOCK),
+                (BLOCK / 2, 256 * BLOCK),
+                (BLOCK, 255 * BLOCK),
+                (BLOCK, 256 * BLOCK),
+                (99 * BLOCK, 43 * BLOCK),
+                (7 * BLOCK, BLOCK),
+                (7 * BLOCK + 4096, BLOCK),
+                (10 * BLOCK, BLOCK),
+                (11 * BLOCK, 2 * BLOCK),
+                ((BLOCKS - 7) * BLOCK, 7 * BLOCK),
+                ((BLOCKS - 4) * BLOCK, 3 * BLOCK),
+            ];
+            TEST_MAPPED_ONCE.set(Some(0));
+            for (from, len) in ranges {
+                let before = mapped_bytes_as_before(base.add(from), len);
+                assert_eq!(mapped_bytes(base.add(from), len), before, "off: as before");
+                let at_once = mapped_by_blocks_at_once(base as usize + from, base as usize + from + len);
+                assert_eq!(at_once, before, "the range {from:#x} + {len:#x}");
+            }
+            // (The sums are not all nothing: what a few of them are.)
+            assert_eq!(mapped_bytes_as_before(base.add(BLOCK), BLOCK), BLOCK as u64);
+            assert_eq!(mapped_bytes_as_before(base.add(BLOCK), 3 * BLOCK), 2 * BLOCK as u64);
+            assert_eq!(mapped_bytes_as_before(base.add(3 * BLOCK), BLOCK), 0);
+            // Neither end there: none, whatever lies between.
+            assert_eq!(mapped_by_blocks_at_once(base as usize, base as usize + 4 * BLOCK), 0);
+            // A block whose first page is gone counts as not there, one
+            // with a page gone inside as there, one whose first page may
+            // not be read as not there.
+            assert_eq!(mapped_by_blocks_at_once(base as usize + 7 * BLOCK, base as usize + 9 * BLOCK), BLOCK as u64);
+            assert_eq!(mapped_by_blocks_at_once(base as usize + 10 * BLOCK, base as usize + 11 * BLOCK), BLOCK as u64);
+            assert_eq!(mapped_by_blocks_at_once(base as usize + 11 * BLOCK, base as usize + 12 * BLOCK), 0);
+            // On: the same sums, and the questions counted. Blocks 1 to
+            // 593, both ends mapped: three questions where they were 595.
+            let was = counts();
+            TEST_MAPPED_ONCE.set(Some(1));
+            let sum = mapped_bytes(base.add(BLOCK), 593 * BLOCK);
+            let now = counts();
+            assert_eq!(sum, mapped_bytes_as_before(base.add(BLOCK), 593 * BLOCK));
+            assert!(sum > 300 * BLOCK as u64);
+            assert_eq!(now[LOOKINGS] - was[LOOKINGS], 1);
+            assert_eq!(now[QUESTIONS] - was[QUESTIONS], 3);
+            assert_eq!(now[QUESTIONS_BEFORE] - was[QUESTIONS_BEFORE], 595);
+            // Neither end mapped: one question where they were two.
+            let was = counts();
+            assert_eq!(mapped_bytes(base, BLOCKS * BLOCK), 0);
+            let now = counts();
+            assert_eq!((now[QUESTIONS] - was[QUESTIONS], now[QUESTIONS_BEFORE] - was[QUESTIONS_BEFORE]), (1, 2));
+            // Check: both ways for every range, none differs.
+            let was = counts();
+            TEST_MAPPED_ONCE.set(Some(2));
+            for (from, len) in ranges {
+                assert_eq!(mapped_bytes(base.add(from), len), mapped_bytes_as_before(base.add(from), len));
+            }
+            let now = counts();
+            assert_eq!(now[SUMS_COMPARED] - was[SUMS_COMPARED], ranges.len() as u64);
+            assert_eq!(now[SUMS_DIFFERED] - was[SUMS_DIFFERED], 0);
+            TEST_MAPPED_ONCE.set(None);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// After an upload "all of it mapped" is the blocks' answer only with
+    /// the switch on and only where the staging buffer reads nothing outside
+    /// what the pass looked at; else the look page by page says, as before.
+    #[test]
+    fn the_look_page_by_page_is_spared_only_inside_what_was_looked_at() {
+        let _counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        // A staging that reads 0x3000 bytes at 0x10000.
+        assert!(within(0x1_0000, 0x3000, Some((0x1_0000, 0x3000))));
+        assert!(within(0x1_0000, 0x3000, Some((0x8000, 0x1_0000))));
+        assert!(!within(0x1_0000, 0x3000, Some((0x1_0000, 0x2fff))), "it reads a byte more");
+        assert!(!within(0x1_0000, 0x3000, Some((0x1_0001, 0x4000))), "it starts before");
+        assert!(!within(0x1_0000, 0x3000, None), "the pass looked at nothing (a texture object)");
+        assert!(within(u64::MAX - 1, 8, Some((0, u64::MAX))), "no wrapping");
+        let was = counts();
+        assert!(whole_after(1, true, || panic!("the look page by page is spared")));
+        assert!(!whole_after(1, false, || false), "outside what was looked at: the pages say");
+        assert!(whole_after(1, false, || true));
+        assert!(whole_after(0, true, || true), "off: the pages say");
+        assert!(!whole_after(0, true, || false));
+        assert!(whole_after(2, true, || true), "check: the pages say, and agree");
+        assert!(!whole_after(2, true, || false), "check: the pages say, and the difference is counted");
+        assert!(!whole_after(2, false, || false), "check: nothing to hold against");
+        let now = counts();
+        assert_eq!(now[WALKS_SPARED] - was[WALKS_SPARED], 1);
+        assert_eq!(now[WHOLES_COMPARED] - was[WHOLES_COMPARED], 2);
+        assert_eq!(now[WHOLES_DIFFERED] - was[WHOLES_DIFFERED], 1);
+    }
+
+    /// On mapped memory the blocks and the pages agree that a texture is
+    /// whole. The one case in which they would not, a page gone inside a
+    /// block whose first page is there, is what `=check` counts.
+    #[test]
+    fn the_check_sees_a_page_gone_inside_a_block() {
+        let _counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        let len = 4 * BLOCK;
+        // SAFETY: a private reservation of our own.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            TEST_MAPPED_ONCE.set(Some(1));
+            assert_eq!(mapped_bytes(base, len), len as u64);
+            assert!(committed(base, len));
+            let was = counts();
+            assert!(whole_after(2, true, || committed(base, len)));
+            assert_eq!(counts()[WHOLES_DIFFERED], was[WHOLES_DIFFERED]);
+            assert_ne!(VirtualFree(base.add(2 * BLOCK + 8192).cast(), 4096, MEM_DECOMMIT), 0);
+            assert_eq!(mapped_bytes(base, len), len as u64, "every block's first page is there");
+            assert!(!committed(base, len), "a page is not");
+            assert!(!whole_after(2, true, || committed(base, len)), "the pages' answer stands");
+            assert_eq!(counts()[WHOLES_DIFFERED], was[WHOLES_DIFFERED] + 1);
+            TEST_MAPPED_ONCE.set(None);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }

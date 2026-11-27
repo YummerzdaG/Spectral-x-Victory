@@ -589,6 +589,8 @@ pub(crate) struct State {
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// With [`ready_once`]: the table entries this recording made ready.
+    ready: Ready,
     /// Diagnostics: the number of this recording of the list, by which the
     /// tables it makes twice are told ([`table_asked`]); 0 until its first.
     #[cfg(feature = "diagnostics")]
@@ -625,12 +627,283 @@ impl State {
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.ready.forget();
         self.tables_gone = true;
         #[cfg(feature = "diagnostics")]
         {
             self.recording = 0;
         }
     }
+}
+
+/// Whether a table entry made ready earlier in its list, with nothing changed since, is not made ready again
+/// (`VICTORY_READY_ONCE`: 0 unset, 1 on, 2 `check`). Off by default. After Yaekai's `VICTORY_TABLE_MEMO`
+/// (victory-scarlett-3070, scarlett-fox `draw.rs`, "Fox T", GPL-3.0-or-later): the idea, the list's count of its
+/// changes and the check are theirs; what is remembered and what it stands on are worked out for this tree
+/// (`PORTPort/face/DESIGN_recording_threads.md`).
+///
+/// Every draw and dispatch makes each table entry its programs read ready ([`State::tables`]): the entry's view
+/// is looked up, a buffer view's host copy found (two or three asks) and its refresh queued, which the list then
+/// drops as a repeat; a texture's alias, host copy (four times), staging, twin and state in the list are asked
+/// for, each behind a lock. Nine entries in ten were made ready earlier in the same list (two captured frames:
+/// 87.7 and 89.2 % of 144,349 and 54,218), and all of that ends in nothing for them: 90,700 calls of [`readable`]
+/// a frame, 28.5 ms of the title's five recording threads together, 10 more in [`HostHeap::mirror`] of the
+/// title's own slots (run skp, the prologue's cell).
+///
+/// With the switch a [`State`] remembers ([`Ready`]) the entries it made readable by their record (the eight
+/// bytes that name the view), how they are read and the depth target the draw tests, with the list's count the
+/// entry stands on: `HostList::written` for a buffer view (another number wherever the list empties its own note
+/// of what it refreshed), `HostList::moved` for a texture (another number wherever a texture's state in the list
+/// or a depth twin's use changes). While that count is the same the entry is not made readable again; of an
+/// entry of the title's own slots the mirror and the texture queue's stamp are left too, if this list did them
+/// for that slot and record in this frame and the slot still shows the record. The memo is emptied when the
+/// buffer tables change (`crate::shadow::tables_count`), a released resource takes views with it
+/// (`crate::descriptor::views_forgotten`), the table of targets changes (`crate::resource::targets_changed`: an
+/// alias may appear) or the frame count moves on. Never remembered, always made ready whole: an entry written
+/// through (its declaration is a step and ends the open segment of gathered records every time), a texture view
+/// with an alias source, an entry without a view, a texture without a host copy.
+///
+/// What a remembered entry's whole path would still do is note a use (`Shadow::used`, the texture's `used`):
+/// those notes are then from its first use in the list, which holds what it uses until its reset.
+///
+/// `check`: remembers and counts, and makes every entry ready whole all the same; a remembered entry whose whole
+/// path queues a step, changes a count of the list, notes something for the first time in the list, leaves
+/// another tested-depth answer or finds no view is counted ([`READY`], [`ready_line`]): must read 0.
+fn ready_once() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_READY_ONCE.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_READY_ONCE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`ready_once`] for this thread's tests.
+    pub(crate) static TEST_READY_ONCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// A hash for the keys of [`Ready`]: record words, addresses and small numbers, mixed a word at a time (the
+/// standard one takes a tenth of a microsecond a key, which is what a remembered entry is to save).
+#[derive(Default)]
+struct PlainHasher(u64);
+
+impl std::hash::Hasher for PlainHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u16(&mut self, v: u16) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+}
+
+type Plain = std::hash::BuildHasherDefault<PlainHasher>;
+
+/// The kind of an entry in a key of [`Ready`]; [`BY_VIEW`] for an entry read as its view says ([`view_kind`]).
+fn kind_code(kind: ResourceType) -> u16 {
+    match kind {
+        ResourceType::Srv => 0,
+        ResourceType::Sampler => 1,
+        ResourceType::Cbv => 2,
+        ResourceType::Uav => 3,
+        ResourceType::Other(n) => 0x100 | u16::from(n),
+    }
+}
+
+const BY_VIEW: u16 = u16::MAX;
+
+/// The most entries a part of [`Ready`] holds before it starts again.
+const READY_MOST: usize = 1 << 12;
+
+/// An entry [`State::ready`] remembers: the list's count it stands on when it was made readable
+/// (`HostList::moved` for a texture, `HostList::written` otherwise), and whether making it readable found it
+/// to be of the depth target the draw tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Made {
+    stamp: u64,
+    texture: bool,
+    depth: bool,
+}
+
+/// With [`ready_once`]: what a [`State`] remembers of the table entries it made ready in this recording.
+#[derive(Default)]
+struct Ready {
+    /// What all of it stands on beside the list: the buffer tables' count, the views forgotten, the targets'
+    /// count, the frame ([`State::ready_begin`]).
+    world: [u64; 4],
+    /// Entries made readable: (record, kind, tested depth target).
+    views: std::collections::HashMap<(u64, u16, usize), Made, Plain>,
+    /// The title's own slots mirrored from a record and stamped for the texture queue in this frame: (slot's
+    /// address, record), and whether the record names a texture view (stamped).
+    slots: std::collections::HashMap<(u64, u64), bool, Plain>,
+}
+
+impl Ready {
+    fn forget(&mut self) {
+        self.views.clear();
+        self.slots.clear();
+    }
+}
+
+/// What [`readable_as`] did, for [`State::ready`]: whether the same entry made readable again in the list would
+/// do nothing while the list's count stands, whether that count is the textures' (`HostList::moved`), and
+/// whether the view is of the depth target the draw tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Readied {
+    remember: bool,
+    texture: bool,
+    depth: bool,
+}
+
+/// Of [`ready_once`], since the line last took them ([`ready_line`]). 0: entries asked of the memo; 1: found
+/// made ready earlier in their list with nothing changed since; 2: not there (first in their list); 3: there
+/// from before a change of the list; 4: not remembered (written through, an alias source, no view, no host
+/// copy); 5: the title's own slots asked; 6: found mirrored and stamped; 7: times a memo was emptied. With
+/// `check`, remembered entries whose whole path 8: queued a step, 9: changed a count of the list, 10: noted
+/// something for the first time in the list, 11: left another tested-depth answer, 12: found no view or
+/// nothing to remember; 13: slots found mirrored whose mirror found no view.
+static READY: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// The differences the check found since the start (counts 8 to 13 of [`READY`]): must stay 0.
+static READY_DIFFERENCES: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's counts for [`READY`] not yet added to it, and its binds since they last were.
+    static READY_TALLY: std::cell::RefCell<([u64; 8], u32)> = const { std::cell::RefCell::new(([0; 8], 0)) };
+}
+
+/// One more of count `at` (0 to 7) of [`READY`], kept by the thread until [`ready_counted`].
+fn ready_count(at: usize) {
+    READY_TALLY.with(|t| t.borrow_mut().0[at] += 1);
+}
+
+/// A call of [`State::tables`] with [`ready_once`] begins: every 64th of a thread adds its counts to [`READY`].
+/// (Not in tests, which read their own thread's counts: [`ready_tallied`].)
+fn ready_counted() {
+    if cfg!(test) {
+        return;
+    }
+    READY_TALLY.with(|t| {
+        let t = &mut *t.borrow_mut();
+        t.1 += 1;
+        if t.1 < 64 {
+            return;
+        }
+        t.1 = 0;
+        for (total, sum) in READY.iter().zip(t.0.iter_mut()) {
+            if *sum != 0 {
+                total.fetch_add(std::mem::take(sum), Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// The check found a difference of kind `at` (8 to 13 of [`READY`]): counted at once, the first few said.
+fn ready_differs(at: usize, record: u64, kind: u16) {
+    #[cfg(test)]
+    READY_DIFFERED.with(|d| {
+        let mut counts = d.get();
+        counts[at - 8] += 1;
+        d.set(counts);
+    });
+    READY[at].fetch_add(1, Ordering::Relaxed);
+    if READY_DIFFERENCES.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(
+            difference = at,
+            record = format_args!("{record:#x}"),
+            kind,
+            "VICTORY_READY_ONCE=check: an entry remembered as made ready was not (8 a step queued, 9 a count of the list changed, 10 a first note, 11 the tested depth, 12 no view or nothing to remember, 13 a slot's mirror)"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The differences the check found on this thread, by kind (8 to 13 of [`READY`]).
+    static READY_DIFFERED: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+}
+
+/// Tests: this thread's counts 0 to 7 of [`READY`] so far.
+#[cfg(test)]
+pub(crate) fn ready_tallied() -> [u64; 8] {
+    READY_TALLY.with(|t| t.borrow().0)
+}
+
+/// Tests: the differences the check found on this thread so far, by kind (8 to 13 of [`READY`]).
+#[cfg(test)]
+pub(crate) fn ready_differed() -> [u64; 6] {
+    READY_DIFFERED.get()
+}
+
+/// Tests: what a memo of entries made ready stands on beside its list, now ([`Ready::world`]).
+#[cfg(test)]
+pub(crate) fn ready_world() -> [u64; 4] {
+    [
+        crate::shadow::tables_count(),
+        crate::descriptor::views_forgotten(),
+        crate::resource::targets_changed(),
+        crate::frame::current(),
+    ]
+}
+
+/// With the frame-rate lines, while [`ready_once`] is set: what the memo of entries made ready found, per frame
+/// over `frames` frames, and the check's differences since the start.
+pub(crate) fn ready_line(frames: f64) {
+    let mode = ready_once();
+    if mode == 0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let c: Vec<u64> = READY.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "table entries made ready once a list (VICTORY_READY_ONCE={}), per frame (a thread's counts join after 64 of its binds): {:.0} entries \
+         asked, {:.0} of them made ready earlier in their list with nothing changed since ({:.1} %; {}), {:.0} first in their list, {:.0} from \
+         before a change of the list, {:.0} not remembered (written through, an alias source, no view, no host copy); the title's own slots: \
+         {:.0} asked, {:.0} mirrored and stamped already; memos emptied {:.1} times (the buffer tables, a view forgotten, the targets, the \
+         frame, their size); differences the check found since the start: {} (must be 0), of them in this line's time: a step queued {}, a \
+         count of the list changed {}, a first note {}, another tested-depth answer {}, no view or nothing to remember {}, a slot's mirror {}",
+        if mode == 2 { "check" } else { "1" },
+        per(c[0]),
+        per(c[1]),
+        100.0 * c[1] as f64 / c[0].max(1) as f64,
+        if mode == 2 { "made ready again all the same and held against it" } else { "not made ready again" },
+        per(c[2]),
+        per(c[3]),
+        per(c[4]),
+        per(c[5]),
+        per(c[6]),
+        per(c[7]),
+        READY_DIFFERENCES.load(Ordering::Relaxed),
+        c[8],
+        c[9],
+        c[10],
+        c[11],
+        c[12],
+        c[13],
+    );
 }
 
 /// Diagnostics, since the last line ([`tables_line`]): the descriptor tables
@@ -3249,6 +3522,9 @@ impl State {
                 }
             }
             let mut partly = None;
+            // The memory of a placed view every block of which this look
+            // found mapped (`texture::staged_after`).
+            let mut looked = None;
             if let Some((View::Placed(false, resource, desc), _)) = &record {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 // Of the mips the view shows: what lies behind them is
@@ -3285,6 +3561,8 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                } else {
+                    looked = Some((address, len));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3390,7 +3668,7 @@ impl State {
                 crate::host::log_removal_context();
                 return;
             }
-            let (bytes, whole) = crate::texture::staged(resource).unwrap_or((0, true));
+            let (bytes, whole) = crate::texture::staged_after(resource, looked).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -4042,8 +4320,130 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
-        let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+    /// With [`ready_once`], at the start of [`State::tables`]: the memo is emptied if what it stands on beside
+    /// the list is not what it was ([`Ready::world`]).
+    fn ready_begin(&mut self) {
+        let world = [
+            crate::shadow::tables_count(),
+            crate::descriptor::views_forgotten(),
+            crate::resource::targets_changed(),
+            crate::frame::current(),
+        ];
+        if self.ready.world != world {
+            if !(self.ready.views.is_empty() && self.ready.slots.is_empty()) {
+                ready_count(7);
+            }
+            self.ready.forget();
+            self.ready.world = world;
+        }
+        ready_counted();
+    }
+
+    /// Makes the table entry at `handle` readable as `kind` ([`readable`]; `None`: as its view says,
+    /// [`view_kind`]): its view is `known`, or looked up here. With [`ready_once`], not again if this recording
+    /// made the same entry readable and the list's count it stands on is what it was then. False if there is
+    /// nothing to make readable (no view, or one that is neither read nor written).
+    fn ready(&mut self, list: &HostList, kind: Option<ResourceType>, handle: u64, known: Option<&View>) -> bool {
+        let mode = ready_once();
+        // (An entry written through is made ready whole every time.)
+        let record = if mode == 0 || kind == Some(ResourceType::Uav) {
+            None
+        } else {
+            crate::descriptor::record_key(handle)
+        };
+        let looked;
+        let Some(record) = record else {
+            let view = match known {
+                Some(view) => view,
+                None => {
+                    looked = crate::descriptor::view(handle);
+                    match &looked {
+                        Some(view) => view,
+                        None => return false,
+                    }
+                }
+            };
+            let Some(kind) = kind.or_else(|| view_kind(view)) else {
+                return false;
+            };
+            readable(list, kind, view);
+            if mode != 0 {
+                ready_count(4);
+            }
+            return true;
+        };
+        let (tested, _) = TESTED_DEPTH.get();
+        let code = kind.map_or(BY_VIEW, kind_code);
+        let key = (record, code, tested);
+        ready_count(0);
+        let found = self.ready.views.get(&key).copied();
+        let hit = found.filter(|made| made.stamp == if made.texture { list.moved() } else { list.written() });
+        match (found, hit) {
+            (_, Some(_)) => ready_count(1),
+            (None, None) => ready_count(2),
+            (Some(_), None) => ready_count(3),
+        }
+        if let Some(made) = hit
+            && mode == 1
+        {
+            // What the whole path would leave: the draw's depth state goes by it (`State::prepare_for`).
+            if made.depth {
+                TESTED_DEPTH.set((tested, true));
+            }
+            return true;
+        }
+        let view = match known {
+            Some(view) => Some(view),
+            None => {
+                looked = crate::descriptor::view(handle);
+                looked.as_ref()
+            }
+        };
+        let kind = view.and_then(|view| kind.or_else(|| view_kind(view)));
+        let (Some(view), Some(kind)) = (view, kind) else {
+            if hit.is_some() {
+                ready_differs(12, record, code);
+            }
+            self.ready.views.remove(&key);
+            return false;
+        };
+        // With `check`: a remembered entry is made readable all the same and held against what that does.
+        let before = hit.map(|_| (list.steps(), list.written(), list.moved(), list.firsts()));
+        let did = readable_as(list, kind, view);
+        if let (Some(made), Some((steps, written, moved, firsts))) = (hit, before) {
+            if list.steps() != steps {
+                ready_differs(8, record, code);
+            }
+            if list.written() != written || list.moved() != moved {
+                ready_differs(9, record, code);
+            }
+            if list.firsts() != firsts {
+                ready_differs(10, record, code);
+            }
+            if did.depth != made.depth {
+                ready_differs(11, record, code);
+            }
+            if !did.remember {
+                ready_differs(12, record, code);
+            }
+        }
+        if did.remember {
+            if self.ready.views.len() >= READY_MOST {
+                self.ready.views.clear();
+                ready_count(7);
+            }
+            // (The count as it is now: what making this entry readable changed itself, it has done.)
+            let stamp = if did.texture { list.moved() } else { list.written() };
+            self.ready.views.insert(key, Made { stamp, texture: did.texture, depth: did.depth });
+        } else {
+            self.ready.views.remove(&key);
+            ready_count(4);
+        }
+        true
+    }
+
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
@@ -4055,13 +4455,52 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         tally(19, 1);
-        if let Some(view) = host.mirror(index, handle, true) {
-            readable(list, u.kind, &view);
-            // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
-                host.texture_slot_tabled(index, true);
+        let mode = ready_once();
+        let record = if mode == 0 { None } else { crate::descriptor::record_key(handle) };
+        let Some(record) = record else {
+            if let Some(view) = host.mirror(index, handle, true) {
+                readable(list, u.kind, &view);
+                // Up to date by this draw: not the texture pass's to make.
+                if crate::descriptor::host::is_texture_view(&view) {
+                    host.texture_slot_tabled(index, true);
+                }
+            }
+            return;
+        };
+        // The slot: mirrored from this record and stamped by this list in this frame ([`Ready::slots`]), and
+        // showing the record still (what the mirror looks at first), stamped still (a second stamp in the
+        // frame changes nothing).
+        ready_count(5);
+        let slot = (handle, record);
+        let done = self.ready.slots.get(&slot).is_some_and(|&texture| {
+            host.made_from(index, record) && (!texture || host.tabled_read_in(index, crate::frame::current()))
+        });
+        if done {
+            ready_count(6);
+            if mode == 1 {
+                // Only the entry's reading is left to ask about.
+                self.ready(list, Some(u.kind), handle, None);
+                return;
             }
         }
+        let Some(view) = host.mirror(index, handle, true) else {
+            if done {
+                ready_differs(13, record, kind_code(u.kind));
+            }
+            self.ready.slots.remove(&slot);
+            return;
+        };
+        self.ready(list, Some(u.kind), handle, Some(&view));
+        // Up to date by this draw: not the texture pass's to make.
+        let texture = crate::descriptor::host::is_texture_view(&view);
+        if texture {
+            host.texture_slot_tabled(index, true);
+        }
+        if self.ready.slots.len() >= READY_MOST {
+            self.ready.slots.clear();
+            ready_count(7);
+        }
+        self.ready.slots.insert(slot, texture);
     }
 
     /// The descriptors a shader reads through tables. Tables holding a
@@ -4094,6 +4533,9 @@ impl State {
         staged: &mut Vec<(u64, u32)>,
     ) -> Vec<(u8, u32)> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        if ready_once() != 0 {
+            self.ready_begin();
+        }
         if crate::descriptor::host::table_slots() != 0 {
             self.table_slots_now(used.iter().filter(tables).map(|u| (u.slot, u.table_offset_dwords)), compute, false);
         }
@@ -4262,6 +4704,15 @@ impl State {
                     .flatten();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    // (With [`ready_once`] an entry made readable earlier in the list is not looked up again;
+                    // not where a stage's table is an earlier stage's and the title's own slots go with it.)
+                    if staged_title.is_none() {
+                        if self.ready(list, Some(u.kind), handle, None) {
+                            #[cfg(feature = "diagnostics")]
+                            tally(18, 1);
+                        }
+                        continue;
+                    }
                     if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
                         if let Some(title) = staged_title
@@ -4280,10 +4731,7 @@ impl State {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
+                    if self.ready(list, None, handle, None) {
                         #[cfg(feature = "diagnostics")]
                         tally(18, 1);
                     }
@@ -4349,7 +4797,7 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            self.ready(list, Some(kind), table + u64::from(k) * 32, Some(&view));
                             #[cfg(feature = "diagnostics")]
                             {
                                 tally(17, 1);
@@ -5117,12 +5565,21 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 }
 
 fn readable(list: &HostList, kind: ResourceType, view: &View) {
+    readable_as(list, kind, view);
+}
+
+/// [`readable`], and what it did ([`Readied`]).
+fn readable_as(list: &HostList, kind: ResourceType, view: &View) -> Readied {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    // (An entry written through is made ready whole every time: [`ready_once`].)
+    let mut did = Readied { remember: kind != ResourceType::Uav, texture: false, depth: false };
+    let copy = crate::descriptor::host::buffer_copy(view);
+    let copied = copy.is_some();
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
-    if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
+    if let Some((shadow, address, len)) = copy {
         shadow.refresh(list, address, len);
         if kind == ResourceType::Uav {
             // A shader that cannot store to buffers leaves the range as
@@ -5143,10 +5600,25 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
-            if !aliased
-                && let Some(t) = crate::resource::host_resource(*resource as This)
+            let (source, aliased) = {
+                let source = crate::resource::alias_of(*resource as This);
+                let aliased = source
+                    .as_ref()
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+                (source.is_some(), aliased)
+            };
+            let host = if aliased { None } else { crate::resource::host_resource(*resource as This) };
+            // A texture with its host copy, which the list holds from its first state here on: remembered
+            // unless it has an alias source (its texels follow the source's writes). Without a host copy (a
+            // texture the card had no room for, an aliased one) it is asked for again; a buffer of an object
+            // was brought up to date above.
+            if host.is_some() {
+                did.texture = true;
+                did.remember &= !source;
+            } else if !copied {
+                did.remember = false;
+            }
+            if let Some(t) = host
                 && crate::texture::title_written(t)
             {
                 // Of a texture the title placed, the mips the view shows.
@@ -5155,6 +5627,11 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     _ => 0,
                 };
                 crate::texture::upload_from(list, *resource as This, t, first);
+                // (Remembered only once its upload is settled for the list: a texture whose staging buffer
+                // could not be made yet is asked for again by the next draw.)
+                if did.remember && ready_once() != 0 && !crate::texture::upload_settled(*resource as This, first) {
+                    did.remember = false;
+                }
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);
@@ -5163,6 +5640,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             let (tested, _) = TESTED_DEPTH.get();
             let state = if tested != 0 && tested == *resource {
                 TESTED_DEPTH.set((tested, true));
+                did.depth = true;
                 DEPTH_READ | SHADER_RESOURCE
             } else {
                 SHADER_RESOURCE
@@ -5193,6 +5671,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
         }
         _ => {}
     }
+    did
 }
 
 /// The pixel shaders whose draws get their slots listed
