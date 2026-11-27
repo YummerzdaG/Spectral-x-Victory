@@ -12926,6 +12926,12 @@ mod card_constants {
                 *b = (i * 13 + usize::from(mode)) as u8;
             }
             let (runs0, joined0) = (BARRIER_RUNS.load(Ordering::Relaxed), BARRIER_JOINED.load(Ordering::Relaxed));
+            // With the debug layer (VICTORY_D3D12_DEBUG=1, diagnostics): its queue emptied, to read
+            // what this list makes it say (exact with one test thread: the queue is the device's).
+            if let Some(queue) = &host.messages {
+                // SAFETY: a plain call.
+                unsafe { queue.ClearStoredMessages() };
+            }
             // SAFETY: an open list and live buffers, each in the state its barrier says.
             unsafe {
                 list.barrier(&[transition(&card, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
@@ -12945,6 +12951,27 @@ mod card_constants {
             // SAFETY: the copies are done; the mapped read-back buffer.
             let back = unsafe { std::slice::from_raw_parts(out_ptr.cast_const(), 4096) };
             assert_eq!(back, &bytes[..], "mode {mode}: the bytes came through the card's buffer");
+            if let Some(queue) = &host.messages {
+                let mut errors = Vec::new();
+                // SAFETY: each message is read into a buffer of the size the queue reports.
+                unsafe {
+                    for i in 0..queue.GetNumStoredMessages() {
+                        let mut size = 0;
+                        if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                            continue;
+                        }
+                        let mut buffer = vec![0u64; size.div_ceil(8)];
+                        let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                        if queue.GetMessage(i, Some(message), &mut size).is_ok()
+                            && (*message).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+                        {
+                            let m = &*message;
+                            errors.push(String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength)).into_owned());
+                        }
+                    }
+                }
+                assert!(errors.is_empty(), "mode {mode}: the debug layer said {errors:?}");
+            }
             if counted {
                 let runs = BARRIER_RUNS.load(Ordering::Relaxed) - runs0;
                 let joined = BARRIER_JOINED.load(Ordering::Relaxed) - joined0;
