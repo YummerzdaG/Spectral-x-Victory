@@ -2490,6 +2490,29 @@ impl HostHeap {
         !slots.is_empty() && (slots.start / block..=(slots.end - 1) / block).all(|b| self.ring_block(b as usize, frame))
     }
 
+    /// Whether this heap leaves title slot `index` to its draws in frame `frame` ([`HostHeap::left_to_draws`]):
+    /// the question of the pass over records copied in as bytes, for the pass over the heap's buffer views
+    /// (`crate::draw`, `VICTORY_HEAP_PASS_RING`).
+    pub(crate) fn left_to_its_draws(&self, index: u32, frame: u64) -> bool {
+        self.left_to_draws(index, frame)
+    }
+
+    /// For the pass over the heap's buffer views with `VICTORY_HEAP_PASS_RING=1`: takes out of `slots` (the title
+    /// slots that pass is about to look at) and of `kept` (what it keeps by slot from earlier runs) every slot
+    /// this heap leaves to its draws in frame `frame`. How many went of each.
+    pub(crate) fn leave_to_draws<T>(&self, slots: &mut Vec<u32>, kept: &mut std::collections::HashMap<u32, T>, frame: u64) -> (u64, u64) {
+        let before = (slots.len(), kept.len());
+        slots.retain(|&index| !self.left_to_draws(index, frame));
+        kept.retain(|&index, _| !self.left_to_draws(index, frame));
+        ((before.0 - slots.len()) as u64, (before.1 - kept.len()) as u64)
+    }
+
+    /// [`HostHeap::leave_to_draws`] with nothing taken out (`check`): how many of each would go.
+    pub(crate) fn left_to_draws_among<T>(&self, slots: &[u32], kept: &std::collections::HashMap<u32, T>, frame: u64) -> (u64, u64) {
+        let left = |index: &u32| self.left_to_draws(*index, frame);
+        (slots.iter().filter(|index| left(index)).count() as u64, kept.keys().filter(|index| left(index)).count() as u64)
+    }
+
     fn tabled_lately(&self, index: u32, frame: u64) -> bool {
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
         let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
@@ -6630,5 +6653,50 @@ pub(crate) mod sync_ring_tests {
         assert_eq!(walk(0, 1), ((all, 4), [0; 4]));
         TEST_TABLE_SLOTS.set(None);
         TEST_SYNC_RING.set(None);
+    }
+
+    /// With `VICTORY_HEAP_PASS_RING`: the pass over the heap's buffer views takes out of what it is about to look
+    /// at, and of what it kept, exactly the slots the pass over copied records leaves to their draws: every slot
+    /// of a block of the ring, a table's slot of late elsewhere, and none once the tables are no longer of late;
+    /// `check` counts the same and takes nothing.
+    #[test]
+    fn the_buffer_pass_leaves_the_slots_the_copied_records_pass_leaves() {
+        let Some(heap) = HostHeap::new(false, 8 * TABLED_BLOCK) else {
+            return; // no host GPU
+        };
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_SYNC_RING.set(Some(1));
+        let frame = 1000u64;
+        // Block 1 is the ring's; in block 3 one slot alone was a table's.
+        tables(&heap, 1, TABLED_BLOCK * 3 / 4, frame);
+        let tabled = 3 * TABLED_BLOCK + 7;
+        heap.tabled_in(tabled, false, frame);
+        // A table's slot of the ring, and one of its block that never was a table's: the block's rule.
+        let ring = [TABLED_BLOCK + 3, 2 * TABLED_BLOCK - 1];
+        // Never a table's, in blocks that are not the ring's: what shaders may pick by index.
+        let picked = [5, 3 * TABLED_BLOCK + 8, 7 * TABLED_BLOCK];
+        let slots = vec![ring[0], picked[0], tabled, ring[1], picked[1]];
+        let kept: std::collections::HashMap<u32, u8> =
+            [ring[1], picked[1], tabled, picked[2]].into_iter().map(|index| (index, 0)).collect();
+        // `check`: counted, nothing taken.
+        assert_eq!(heap.left_to_draws_among(&slots, &kept, frame), (3, 2));
+        // The switch: what is left to look at, and what stays kept, is what shaders may pick by index.
+        let (mut looked, mut held) = (slots.clone(), kept.clone());
+        assert_eq!(heap.leave_to_draws(&mut looked, &mut held, frame), (3, 2));
+        assert_eq!(looked, [picked[0], picked[1]]);
+        let mut held: Vec<u32> = held.into_keys().collect();
+        held.sort_unstable();
+        assert_eq!(held, [picked[1], picked[2]]);
+        for index in slots.iter().chain(kept.keys()) {
+            assert_eq!(heap.left_to_its_draws(*index, frame), !picked.contains(index), "slot {index}");
+        }
+        // Once the tables are no longer of late no slot is the draws': all are the pass's again.
+        let later = frame + TABLED_FRAMES + 1;
+        let (mut looked, mut held) = (slots.clone(), kept.clone());
+        assert_eq!(heap.leave_to_draws(&mut looked, &mut held, later), (0, 0));
+        assert_eq!((looked.len(), held.len()), (slots.len(), kept.len()));
+        // Without HEAP_SYNC_BLOCKS the block's rule is not asked: only the slots that were tables' themselves.
+        TEST_SYNC_RING.set(None);
+        assert_eq!(heap.left_to_draws_among(&slots, &kept, frame), (2, 1));
     }
 }
