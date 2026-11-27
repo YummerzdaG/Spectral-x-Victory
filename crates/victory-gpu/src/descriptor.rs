@@ -513,6 +513,21 @@ pub(crate) fn sync_line(frames: f64) {
             if ring == 1 { "1" } else { "check" }
         );
     }
+    let noting = host::table_slots();
+    if noting != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [ran, dropped, ran_other, ran_view, dropped_other, dropped_view, unknown] =
+            [0, 1, 2, 3, 4, 5, 6].map(|i| host::TABLE_SLOTS[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "tables' slots (VICTORY_TABLE_SLOTS={}), per frame: {ran:.0} slots noted as entries of tables of draws that ran and {dropped:.0} of draws that were dropped ({unknown:.1} dropped draws whose programs' entries were not known yet); of the {:.0} records the view-heap pass {}, {} {:.0} in a slot noted for a draw that ran ({ran_view:.0} of them views) and {:.0} in one noted for a dropped draw ({dropped_view:.0} views)",
+            if noting == 1 { "1" } else { "check" },
+            mirrored as f64 / frames + if noting == 1 { ran_other + ran_view + dropped_other + dropped_view } else { 0.0 },
+            if noting == 1 { "would have mirrored without the switch" } else { "mirrored" },
+            if noting == 1 { "it left to their draws" } else { "the switch would leave to their draws" },
+            ran_other + ran_view,
+            dropped_other + dropped_view
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         use std::sync::atomic::Ordering::Relaxed;
