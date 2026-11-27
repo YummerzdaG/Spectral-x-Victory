@@ -122,6 +122,12 @@ pub fn warm(container: &[u8]) -> Result<bool, String> {
     cached(cache, &build(), container, translate).map(|_| ran.load(Ordering::Relaxed))
 }
 
+/// What tells one set of translations from another ([`build`]; the
+/// pipeline book, `pipeline::known`).
+pub(crate) fn translation() -> [u8; 32] {
+    build()
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
