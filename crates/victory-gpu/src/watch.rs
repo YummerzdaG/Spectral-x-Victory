@@ -1872,7 +1872,7 @@ pub(crate) fn unchanged_known(start: usize, end: usize, base: usize, copied: &[u
 }
 
 /// `VICTORY_ABSENT_ONCE`: 0 off, 1 on, 2 in turn ([`absent_once`]).
-fn absent_mode() -> u8 {
+pub(crate) fn absent_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_ABSENT_ONCE").as_deref() {
         Ok("1") => 1,
@@ -2365,6 +2365,9 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // Pieces whose commit waits for a touch: committed first, as the
+    // kernel's write does not fault (`VICTORY_XMEM_LAZY_COMMIT`).
+    crate::lazy::kernel_will_write(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     open(&mut guards(), at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.
