@@ -103,6 +103,12 @@ impl Heap {
             .as_ref()
     }
 
+    /// The host heap if it was made already ([`Heap::host`] makes it).
+    #[cfg(windows)]
+    pub(crate) fn host_made(&self) -> Option<&host::HostHeap> {
+        self.host.get().and_then(Option::as_ref)
+    }
+
     /// The handle of descriptor `index` of this heap.
     #[cfg(windows)]
     pub(crate) fn handle(&self, index: u32) -> Option<u64> {
@@ -584,6 +590,20 @@ pub(crate) fn release_dynamic(heap: usize, id: u64, first: u32, n: u32) {
     {
         host.release(id, first, n);
     }
+}
+
+/// `f` with the title's shader-visible heap at `heap`, if that heap is still
+/// there; it stays there while `f` runs (its drop waits for the list of
+/// heaps, read-locked here as [`sync_heaps`] holds it for its pass). For work
+/// of ours that goes on after the title's call into the heap has returned
+/// (`crate::heap_aside`): the title may release the heap meanwhile, and make
+/// another at the same address, which the caller tells by what it knows of
+/// the first. `f` must not make or drop a heap.
+#[cfg(windows)]
+pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T> {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: registered heaps are live (removed when dropped).
+    heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
 #[cfg(windows)]

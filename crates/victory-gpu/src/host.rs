@@ -1752,6 +1752,9 @@ pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// What a pass beside the recording is finding for this list (`crate::heap_aside`), until the list's close
+    /// takes it ([`HostList::take_coming`]).
+    coming: Mutex<Option<std::sync::Arc<crate::heap_aside::Coming>>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3282,6 +3285,51 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// With a pass beside the recording still to be taken ([`HostList::refreshes_coming`]): the index among
+    /// `copies` at which it was begun, where its refreshes belong.
+    coming_at: Option<usize>,
+}
+
+/// Puts the refreshes a pass found beside the recording (`crate::heap_aside`) among a list's steps at `at`, where
+/// the pass was begun, as [`HostList::defer_refresh`] would have pushed them there one by one: a range the list
+/// held already since the last step after which ranges are refreshed again (a title copy, a write of ours at a
+/// place: what empties `Deferred::refreshed`) is left out, a range found twice goes in once, and a later refresh
+/// of a range put in goes, up to the next such step.
+fn splice_refreshes(steps: &mut Vec<Step>, at: usize, found: Vec<crate::heap_aside::Refresh>) {
+    let at = at.min(steps.len());
+    let again = |step: &Step| matches!(step, Step::Copy(..) | Step::Run(..));
+    let key = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
+        (std::sync::Arc::as_ptr(shadow) as usize, address, len)
+    };
+    let mut held: std::collections::HashSet<(usize, usize, usize)> = steps[..at]
+        .iter()
+        .rev()
+        .take_while(|step| !again(step))
+        .filter_map(|step| match step {
+            Step::Refresh(shadow, address, len) => Some(key(shadow, *address, *len)),
+            _ => None,
+        })
+        .collect();
+    let mut put = std::collections::HashSet::new();
+    let new: Vec<Step> = found
+        .into_iter()
+        .filter_map(|(shadow, address, bytes)| {
+            let k = key(&shadow, address as usize, bytes as usize);
+            held.insert(k).then(|| {
+                put.insert(k);
+                Step::Refresh(shadow, address as usize, bytes as usize)
+            })
+        })
+        .collect();
+    let tail: Vec<Step> = steps.drain(at..).collect();
+    let until = tail.iter().position(again).unwrap_or(tail.len());
+    steps.extend(new);
+    for (i, step) in tail.into_iter().enumerate() {
+        if i < until && matches!(&step, Step::Refresh(shadow, address, len) if put.contains(&key(shadow, *address, *len))) {
+            continue;
+        }
+        steps.push(step);
+    }
 }
 
 /// A list's buffers for constants copied on the card
@@ -5586,6 +5634,7 @@ impl Host {
                 allocator,
                 list,
                 deferred: Mutex::default(),
+                coming: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -7330,6 +7379,16 @@ impl Host {
         // The parts of the preparing, for the line that splits it
         // ([`PREP_PARTS`]).
         let mut part = std::time::Instant::now();
+        // (`crate::heap_aside`) A list's close has taken what its pass beside the recording found: counted
+        // if ever not (must be 0), and taken here then, so that the list is whole all the same.
+        if crate::heap_aside::on() {
+            for list in runs {
+                if list.pass_pending() {
+                    crate::heap_aside::SENT_WITHOUT.fetch_add(1, Ordering::Relaxed);
+                    list.take_coming();
+                }
+            }
+        }
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -8099,6 +8158,9 @@ impl HostList {
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
         }
+        // What a pass beside the recording found for this list is among its steps from here on
+        // (`crate::heap_aside`: the descriptors it made are there too).
+        self.take_coming();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -8113,6 +8175,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8892,6 +8955,10 @@ impl HostList {
     pub(crate) fn untouched(&self) -> bool {
         {
             let deferred = self.deferred();
+            // (A pass beside the recording has refreshes still to come: `crate::heap_aside`.)
+            if deferred.coming_at.is_some() {
+                return false;
+            }
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
@@ -8960,11 +9027,14 @@ impl HostList {
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
         // step.
+        // (Not with a copy recorded before a pass beside the recording was begun, whose refreshes go in
+        // between the two: `HostList::refreshes_coming`.)
+        let behind_pass = deferred.coming_at == Some(deferred.copies.len());
         if let Some(Step::Copy(d, s, n)) = deferred.copies.last_mut()
             && continues((*d, *s, *n), (dst as usize, src as usize, len))
         {
             COPIES_JOINED[1].fetch_add(1, Ordering::Relaxed);
-            if join_copies() {
+            if join_copies() && !behind_pass {
                 *n += len;
                 return;
             }
@@ -9004,6 +9074,36 @@ impl HostList {
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
         }
+    }
+
+    /// `work` finds, on a thread of ours (`crate::heap_aside`), refreshes that belong at this place among the
+    /// list's steps; they are there when the list is closed. One earlier and not yet taken is taken first.
+    pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<crate::heap_aside::Refresh> + Send + 'static) {
+        self.take_coming();
+        let coming = crate::heap_aside::begin(work);
+        let mut deferred = self.deferred();
+        deferred.coming_at = Some(deferred.copies.len());
+        drop(deferred);
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some(coming);
+    }
+
+    /// The refreshes that were still to come ([`HostList::refreshes_coming`]) are waited for and put among the
+    /// steps where their pass was begun ([`splice_refreshes`]). Nothing to do if none are.
+    pub(crate) fn take_coming(&self) {
+        let Some(coming) = self.coming.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        // (Not under the steps' lock: the pass may take a while.)
+        let found = coming.wait();
+        let mut deferred = self.deferred();
+        if let Some(at) = deferred.coming_at.take() {
+            splice_refreshes(&mut deferred.copies, at, found);
+        }
+    }
+
+    /// Whether a pass beside the recording has refreshes still to come for this list.
+    pub(crate) fn pass_pending(&self) -> bool {
+        self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -10812,6 +10912,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         crate::draw::ready_line(frames);
+        crate::heap_aside::line(frames);
         late_line(frames);
         let busy = card_clock_line(frames, ms);
         crate::queue2::line(frames);
@@ -12727,5 +12828,164 @@ mod card_constants {
         list.close();
         host.execute(&[&list]);
         list.reset();
+    }
+}
+
+#[cfg(test)]
+mod heap_aside_steps {
+    use super::*;
+
+    /// A list's steps by kind, a refresh with where it starts in its copy.
+    fn kinds(list: &HostList, start: usize) -> Vec<String> {
+        list.deferred()
+            .copies
+            .iter()
+            .map(|step| match step {
+                Step::Copy(..) => "copy".to_string(),
+                Step::Fill(..) => "fill".to_string(),
+                Step::Refresh(_, address, len) => format!("refresh {:#x}+{len:#x}", address - start),
+                Step::Run(..) => "run".to_string(),
+                Step::Host(..) => "host".to_string(),
+                Step::GpuWrite(..) => "write".to_string(),
+                Step::Texture(..) => "texture".to_string(),
+            })
+            .collect()
+    }
+
+    /// A host copy over 64 KiB of memory of the test's, and that memory's address.
+    fn copy_of(host: &Host, title: &[u8]) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64)> {
+        let (buffer, data) = host.shared_buffer(title.len() as u64)?;
+        let start = title.as_ptr() as u64;
+        Some((crate::shadow::Shadow::for_tests(buffer, data, start, title.len() as u64), start))
+    }
+
+    /// What a pass beside the recording finds stands among the list's steps where the pass was begun, as if
+    /// the pass had pushed it there itself: a range the list held already is left out, a range found twice goes
+    /// in once, a later refresh of a range put in goes, and after a title copy ranges are refreshed again. While
+    /// the pass is pending the list is not untouched; its close takes it.
+    #[test]
+    fn warp_a_pass_beside_the_recording_puts_its_refreshes_where_it_was_begun() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let title = vec![0u8; 64 << 10];
+        let Some((shadow, start)) = copy_of(host, &title) else {
+            return;
+        };
+        let at = start as usize;
+        let scratch = [0u8; 64];
+        let (src, dst) = (scratch.as_ptr(), scratch.as_ptr().cast_mut());
+        assert!(list.untouched());
+        list.defer_refresh(&shadow, at, 0x100);
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let found = shadow.clone();
+        list.refreshes_coming(move || {
+            // (Still looking while the list records on.)
+            let _ = wait.recv();
+            vec![
+                (found.clone(), start, 0x100),
+                (found.clone(), start + 0x1000, 0x200),
+                (found.clone(), start + 0x1000, 0x200),
+                (found, start + 0x3000, 0x80),
+            ]
+        });
+        assert!(list.pass_pending());
+        assert!(!list.untouched(), "refreshes are still to come");
+        list.defer_fill(dst, src, 16);
+        list.defer_refresh(&shadow, at + 0x3000, 0x80);
+        list.defer_refresh(&shadow, at + 0x5000, 0x40);
+        list.defer_copy(dst, src, 16);
+        list.defer_refresh(&shadow, at + 0x3000, 0x80);
+        assert_eq!(kinds(&list, at).len(), 6, "nothing of the pass before the close");
+        go.send(()).unwrap();
+        list.close();
+        assert!(!list.pass_pending());
+        assert_eq!(
+            kinds(&list, at),
+            [
+                "refresh 0x0+0x100",
+                "refresh 0x1000+0x200",
+                "refresh 0x3000+0x80",
+                "fill",
+                "refresh 0x5000+0x40",
+                "copy",
+                "refresh 0x3000+0x80"
+            ]
+        );
+        list.reset();
+        assert!(list.untouched());
+    }
+
+    /// A second pass begun in a list takes the first one's refreshes first, each at its own place; a pass
+    /// that finds nothing leaves the steps as they are.
+    #[test]
+    fn warp_two_passes_in_a_list_each_stand_at_their_place() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let title = vec![0u8; 64 << 10];
+        let Some((shadow, start)) = copy_of(host, &title) else {
+            return;
+        };
+        let at = start as usize;
+        let scratch = [0u8; 64];
+        let (src, dst) = (scratch.as_ptr(), scratch.as_ptr().cast_mut());
+        let found = shadow.clone();
+        list.refreshes_coming(move || vec![(found, start + 0x2000, 0x10)]);
+        list.defer_fill(dst, src, 8);
+        let found = shadow.clone();
+        list.refreshes_coming(move || vec![(found, start + 0x4000, 0x20)]);
+        assert_eq!(kinds(&list, at), ["refresh 0x2000+0x10", "fill"], "the first pass's, taken as the second was begun");
+        list.defer_fill(dst, src, 8);
+        list.refreshes_coming(Vec::new);
+        list.close();
+        assert_eq!(kinds(&list, at), ["refresh 0x2000+0x10", "fill", "refresh 0x4000+0x20", "fill"]);
+        list.reset();
+    }
+
+    /// The leave-outs of `splice_refreshes` go by what the list's set of refreshed ranges held where the pass
+    /// was begun: a range refreshed before a title copy, or before a write of ours at a place, is not held any
+    /// more and is put in; one refreshed since is.
+    #[test]
+    fn warp_a_range_refreshed_before_a_title_copy_is_put_in_again() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let title = vec![0u8; 64 << 10];
+        let Some((shadow, start)) = copy_of(host, &title) else {
+            return;
+        };
+        let at = start as usize;
+        let refresh = |offset: usize, len: usize| Step::Refresh(shadow.clone(), at + offset, len);
+        let found = |offset: u64, len: u64| (shadow.clone(), start + offset, len);
+        let is = |steps: &[Step]| -> Vec<String> {
+            steps
+                .iter()
+                .map(|step| match step {
+                    Step::Refresh(_, address, len) => format!("{:#x}+{len:#x}", address - at),
+                    Step::Copy(..) => "copy".to_string(),
+                    Step::Run(..) => "run".to_string(),
+                    _ => "other".to_string(),
+                })
+                .collect()
+        };
+        // Held since the copy: left out. Refreshed before the copy only: put in.
+        let mut steps = vec![refresh(0, 8), Step::Copy(1, 2, 3), refresh(0x100, 8)];
+        splice_refreshes(&mut steps, 3, vec![found(0, 8), found(0x100, 8)]);
+        assert_eq!(is(&steps), ["0x0+0x8", "copy", "0x100+0x8", "0x0+0x8"]);
+        // A write of ours at a place counts as a title copy does, in front of the pass and behind it.
+        let mut steps = vec![refresh(0, 8), Step::Run(Box::new(|| {}), Some((0, 0))), Step::Fill(1, 2, 3), refresh(0x40, 8), Step::Run(Box::new(|| {}), Some((0, 0))), refresh(0x40, 8)];
+        splice_refreshes(&mut steps, 3, vec![found(0, 8), found(0x40, 8)]);
+        assert_eq!(is(&steps), ["0x0+0x8", "run", "other", "0x0+0x8", "0x40+0x8", "run", "0x40+0x8"]);
+        // A place past the end (the list was reset meanwhile) is the end.
+        let mut steps = vec![refresh(0, 8)];
+        splice_refreshes(&mut steps, 9, vec![found(0x80, 8)]);
+        assert_eq!(is(&steps), ["0x0+0x8", "0x80+0x8"]);
     }
 }

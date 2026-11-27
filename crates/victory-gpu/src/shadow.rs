@@ -2934,6 +2934,13 @@ impl Shadow {
         list.defer_refresh(self, address as usize, len as usize);
     }
 
+    /// A copy of `len` bytes of title memory at `start`, for tests outside this file (`buffer` and `data` as
+    /// [`Shadow::new`] takes them; no address on the card).
+    #[cfg(test)]
+    pub(crate) fn for_tests(buffer: ID3D12Resource, data: *mut u8, start: u64, len: u64) -> Arc<Shadow> {
+        Arc::new(Shadow::new(buffer, data, 0, start, len))
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
