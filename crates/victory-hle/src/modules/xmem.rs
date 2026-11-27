@@ -1501,13 +1501,14 @@ mod soft {
             count(NOT_KEPT, 1);
             return false;
         }
-        // Known as such on the GPU side from the moment it is in the books (under the guards' lock there).
+        // The GPU side's word for it, in the place of `title_memory_remapped`: known there as a view in the books
+        // from the moment it is in them (under the guards' lock), and only then are its tables told of new
+        // contents.
         victory_gpu::soft_view_noted(base, PAGE, &|| {
             books_mut().soft.insert(base, slice.clone());
         });
         NOW.fetch_add(1, Relaxed);
         // From here on as `map`, after its calls to the host.
-        victory_gpu::title_memory_remapped(base, PAGE);
         victory_gpu::title_memory_view(base, PAGE, slice.section.0 as usize, (slice.index * PAGE) as u64);
         {
             let mut apart = SHOWN.lock().unwrap_or_else(|e| e.into_inner());

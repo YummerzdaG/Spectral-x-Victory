@@ -1865,7 +1865,9 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         }
         if info.State == MEM_COMMIT {
             there += (next - p) as u64;
-        } else if let Some(soft) = crate::watch::soft_next(p / SOFT_BLOCK, next.div_ceil(SOFT_BLOCK)) {
+        } else if let Some(soft) = crate::watch::soft_next(p / SOFT_BLOCK, next.div_ceil(SOFT_BLOCK))
+            && soft * SOFT_BLOCK > p
+        {
             // (What the host calls one reserved stretch may hold such views further on.)
             next = next.min(soft * SOFT_BLOCK);
         }

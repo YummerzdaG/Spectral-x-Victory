@@ -2745,6 +2745,17 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     let whole = std::time::Instant::now();
+    remapped_notes(at, len);
+    let mut g = remap_timed(8, guards);
+    let working = std::time::Instant::now();
+    forget_remapped(&mut g, at, len);
+    drop(g);
+    remap_part(9, working.elapsed().as_nanos() as u64);
+    remap_part(4, whole.elapsed().as_nanos() as u64);
+}
+
+/// [`title_memory_remapped`]'s notes that are not the guards'.
+fn remapped_notes(at: usize, len: usize) {
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);
@@ -2756,12 +2767,6 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     remap_timed(6, || crate::inplace::views_gone(at, len));
     // And nothing stays in place over it.
     remap_timed(7, || crate::inplace::title_memory_freeing(at, len));
-    let mut g = remap_timed(8, guards);
-    let working = std::time::Instant::now();
-    forget_remapped(&mut g, at, len);
-    drop(g);
-    remap_part(9, working.elapsed().as_nanos() as u64);
-    remap_part(4, whole.elapsed().as_nanos() as u64);
 }
 
 /// [`title_memory_remapped`]'s part under the guards' lock: what the guards noted of the blocks of `[at, at +
@@ -2887,17 +2892,30 @@ fn blocks_of(at: usize, len: usize) -> std::ops::Range<usize> {
     at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)
 }
 
-/// The runtime keeps `[at, at + len)` in its books alone from now on; `record` puts it there. Under the guards'
-/// lock: the bit is set, `record` is called, and what the guards noted of the blocks (uncommitted, a hole,
-/// guarded) is forgotten, as [`title_memory_remapped`] forgets it (the runtime calls that next, for the notes
-/// that are not the guards'). Whoever holds the guards' lock so sees a block either as it was or as a view in
-/// the books of which nothing is noted: never one that is both in the books and noted absent.
+/// The runtime keeps `[at, at + len)` in its books alone from now on; `record` puts it there. This is the word
+/// [`title_memory_remapped`] is for a view mapped for real, and the runtime gives it in that one's place (then
+/// `crate::inplace::title_memory_view`, as ever).
+///
+/// First, under the guards' lock: the bit is set, `record` is called, and what the guards noted of the blocks
+/// (uncommitted, a hole, guarded) is forgotten. Whoever holds the guards' lock so sees a block either as it was
+/// or as a view in the books of which nothing is noted, never one that is both in the books and noted absent:
+/// the count of views met and not served ([`soft_missed`]) rests on that. Then the notes that are not the
+/// guards': only now, with the view in the books, is anything told to look at the memory again (a placed
+/// texture made due before that would be found not there).
 pub fn soft_view_noted(at: usize, len: usize, record: &dyn Fn()) {
+    let whole = std::time::Instant::now();
     SOFT_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
-    let mut g = guards();
-    blocks_of(at, len).for_each(|b| SOFT.set(b));
-    record();
-    forget_remapped(&mut g, at, len);
+    {
+        let mut g = remap_timed(8, guards);
+        let working = std::time::Instant::now();
+        blocks_of(at, len).for_each(|b| SOFT.set(b));
+        record();
+        forget_remapped(&mut g, at, len);
+        drop(g);
+        remap_part(9, working.elapsed().as_nanos() as u64);
+    }
+    remapped_notes(at, len);
+    remap_part(4, whole.elapsed().as_nanos() as u64);
 }
 
 /// The runtime mapped `[at, at + len)` for real (it stays its view).
@@ -4682,7 +4700,6 @@ mod soft_tests {
     /// it: no call to the host.
     fn keep(at: usize, section: usize, offset: usize, ours: usize) {
         soft_view_noted(at, BLOCK, &|| in_books().push((at, section, offset as u64, ours + offset)));
-        title_memory_remapped(at, BLOCK);
         crate::inplace::title_memory_view(at, BLOCK, section, offset as u64);
     }
 
