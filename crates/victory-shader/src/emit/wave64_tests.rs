@@ -1887,3 +1887,11 @@ fn the_paired_form_takes_the_titles_vfx_heap_defrag() {
 fn the_paired_form_takes_the_titles_underwater_volumetrics() {
     the_paired_form_takes("water_shading:CS_TransmissionVolumetricsSubmerged", "926c46bab3b86bd6", 64);
 }
+
+/// The water's transmission volumetrics seen through volume portals: a group of 64, LDS, `v_readlane`. Never bound
+/// in a test scene; refused in the owner's first open-world session (11-27), its dispatches dropped.
+#[test]
+#[ignore = "the title's container a10179ab7eda0dc3 (VICTORY_TITLE_CONTAINERS); without VICTORY_WARP=1 only through gpu_slot.sh"]
+fn the_paired_form_takes_the_titles_volume_portal_volumetrics() {
+    the_paired_form_takes("water_shading:CS_TransmissionVolumetrics_VolumePortalsOnly", "a10179ab7eda0dc3", 64);
+}
