@@ -410,7 +410,31 @@ pub(crate) enum Rule {
     /// Never; a view that would be stale under [`Rule::Overlap`] is left
     /// out of the spans instead. `VICTORY_STALE_TEXTURES=0`, as before.
     Never,
+    /// As [`Rule::Start`], but only for what the newer view's own head
+    /// really meets: an older view that starts inside the first [`HEAD`]
+    /// bytes of the newer one, or fewer if the newer texture is smaller, or
+    /// one that starts up to [`HEAD`] before it and reaches past its start.
+    /// `VICTORY_STALE_TEXTURES=head`.
+    ///
+    /// `Start` takes every older view that starts within [`HEAD`] of the
+    /// newer one's start, before or after, met or not: textures smaller than
+    /// 4 KiB packed side by side (512-byte palettes) take each other out of
+    /// the spans each time a view of one is written, their slots go null at
+    /// once ([`stale_keep_ms`] is 0 unless set), and a view a draw makes of
+    /// one is left out while its neighbour is in. `Start` rests on "no two
+    /// textures start closer than 0x2000", which the 129 pairs of runs 188
+    /// and 189 kept and small textures do not. (After fxceless/victory-fork
+    /// pull request #1391 by Nikita Romanovich, GPL-3.0-or-later, for their
+    /// black and blocky faces, issues #923 and #1284: the same two
+    /// conditions, here as a rule of its own so that the old one stays the
+    /// default and both are counted, [`STALE_NEAR`].)
+    Head,
 }
+
+/// Slots made stale under [`Rule::Start`] though the newer view does not
+/// meet theirs (what [`Rule::Head`] keeps), and slots [`Rule::Head`] kept
+/// for that reason, since the start.
+pub(crate) static STALE_NEAR: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The first bytes of a placed texture that are its own under
 /// [`Rule::Start`]: the 4 KiB block its smallest levels share. (Of 129
@@ -461,13 +485,36 @@ impl Spans {
             return Vec::new();
         }
         let rule = self.rule;
+        // Whether an older span near the view's start really meets the
+        // view's own head: it starts inside it, or starts before it and
+        // reaches past its start. All that [`Rule::Head`] takes.
+        let head_end = end.min(start.saturating_add(HEAD));
+        let meets = |at: u64, old_end: u64| at < head_end && (at >= start || old_end > start);
         // The spans the view cannot be there with.
         let clashing: Vec<u64> = match rule {
-            Rule::Start => self
-                .by_start
-                .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-                .map(|(at, _)| *at)
-                .collect(),
+            Rule::Start | Rule::Head => {
+                let near = self.by_start.range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD));
+                if rule == Rule::Head {
+                    // Neighbours that only start near stay.
+                    let mut kept = 0u64;
+                    let met: Vec<u64> = near
+                        .filter(|&(&at, (old_end, slots))| {
+                            let met = meets(at, *old_end);
+                            if !met {
+                                kept += slots.len() as u64;
+                            }
+                            met
+                        })
+                        .map(|(at, _)| *at)
+                        .collect();
+                    if newer && kept > 0 {
+                        STALE_NEAR[1].fetch_add(kept, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    met
+                } else {
+                    near.map(|(at, _)| *at).collect()
+                }
+            }
             Rule::Overlap | Rule::Never => self.overlapping(start, end),
         };
         let mut stale = Vec::new();
@@ -479,6 +526,12 @@ impl Spans {
                 return stale;
             }
             if let Some((old_end, slots)) = self.by_start.remove(&at) {
+                // Under `Rule::Start`: a neighbour made stale that the view
+                // does not meet (what `Rule::Head` would have kept).
+                let near_only = rule == Rule::Start && !meets(at, old_end);
+                if near_only {
+                    STALE_NEAR[0].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 // The first of them are said with both spans, to tell a
                 // replacement from a neighbour in one launch's log.
                 static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -491,6 +544,7 @@ impl Spans {
                         stale_end = format_args!("{old_end:#x}"),
                         stale_slots = slots.len(),
                         rule = ?rule,
+                        near_only,
                         "a placed texture view makes older views of other memory stale"
                     );
                 }
@@ -694,12 +748,15 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 /// ([`Rule`]): where it starts in the block of their smallest levels, by
 /// default; `VICTORY_STALE_TEXTURES=0`: never, as before;
 /// `VICTORY_STALE_TEXTURES=overlap`: wherever their spans overlap, the rule
-/// until run 188.
+/// until run 188; `VICTORY_STALE_TEXTURES=head`: as the default, but only
+/// where the newer view's head really meets the older view ([`Rule::Head`]:
+/// small textures packed side by side no longer take each other out).
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
     *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
+        Ok("head") => Rule::Head,
         _ => Rule::Start,
     })
 }
@@ -5876,6 +5933,62 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// The fault of the default rule ([`Rule::Start`]) with textures smaller
+    /// than its 4 KiB head packed side by side: each view written takes its
+    /// neighbours out though none overlaps it, and a draw's view of one is
+    /// left out while a neighbour is in. Counted ([`STALE_NEAR`]).
+    #[test]
+    fn under_the_start_rule_small_packed_neighbours_take_each_other_out() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut spans = Spans::default();
+        let at = 0x8_0000_0000u64;
+        let before = STALE_NEAR[0].load(Relaxed);
+        assert!(spans.note(1, at, at + 0x200, true).is_empty());
+        assert_eq!(spans.note(2, at + 0x200, at + 0x400, true), [1], "the neighbour before it, which ends where it starts");
+        assert_eq!(spans.note(3, at, at + 0x200, true), [2], "and the one after it");
+        assert!(STALE_NEAR[0].load(Relaxed) >= before + 2, "both counted as neighbours the view does not meet");
+        // A draw's view of the neighbour is left out of the spans.
+        assert!(spans.note(4, at + 0x200, at + 0x400, false).is_empty());
+        assert_eq!(spans.by_slot.get(&4), None);
+    }
+
+    /// [`Rule::Head`] (`VICTORY_STALE_TEXTURES=head`; after fx pull request
+    /// #1391, Nikita Romanovich): small textures packed inside 4 KiB stay
+    /// beside each other, a draw's view of one is noted, and a view that
+    /// really overlaps still replaces what it overlaps.
+    #[test]
+    fn under_the_head_rule_small_packed_neighbours_stay() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut spans = Spans { rule: Rule::Head, ..Default::default() };
+        let at = 0x8_0000_0000u64;
+        let kept = STALE_NEAR[1].load(Relaxed);
+        assert!(spans.note(1, at, at + 0x200, true).is_empty());
+        assert!(spans.note(2, at + 0x200, at + 0x400, true).is_empty());
+        assert!(spans.note(3, at + 0x400, at + 0x800, true).is_empty());
+        assert!(spans.note(4, at + 0x800, at + 0x1000, true).is_empty());
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2, 3, 4]);
+        assert!(STALE_NEAR[1].load(Relaxed) >= kept + 3, "the neighbours kept are counted");
+        // A draw's view of a neighbour is noted, not left out.
+        assert!(spans.note(6, at + 0x200, at + 0x400, false).is_empty());
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x200)));
+        // A view that overlaps replaces what it overlaps, and nothing else:
+        // slot 1 ends before it, slot 4 starts past its end.
+        assert_eq!(spans.note(5, at + 0x300, at + 0x600, true), [2, 6, 3]);
+        let mut left = spans.slots_in(0, u64::MAX);
+        left.sort_unstable();
+        assert_eq!(left, [1, 4, 5]);
+        // The cases the start rule was made for still hold: the same start
+        // with another length, and a start inside a larger texture's head.
+        let big = 0x9_0000_0000u64;
+        assert!(spans.note(10, big, big + 0x2c000, true).is_empty());
+        assert!(spans.note(11, big + 0x2000, big + 0x2e000, true).is_empty());
+        assert_eq!(spans.note(12, big, big + 0xb000, true), [10]);
+        assert_eq!(spans.note(13, big + 0x800, big + 0x1800, true), [12]);
+        assert_eq!(spans.note(14, big + 0x1800, big + 0x4800, true), [11]);
     }
 
     /// A slot written with another texture leaves its old span; the same

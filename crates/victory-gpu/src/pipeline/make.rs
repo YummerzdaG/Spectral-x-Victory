@@ -335,7 +335,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        wait(p, crate::frame::current());
+        if p.graphics.is_none() && compute_waits() {
+            // Made here, or waited for while a worker makes it.
+            let waiting = Instant::now();
+            p.make();
+            let us = waiting.elapsed().as_micros() as u64;
+            COMPUTE_WAITED[0].fetch_add(1, Ordering::Relaxed);
+            COMPUTE_WAITED[1].fetch_add(us, Ordering::Relaxed);
+            COMPUTE_WAITED[2].fetch_max(us, Ordering::Relaxed);
+        } else {
+            wait(p, crate::frame::current());
+        }
     }
     let made = p.made.get()?.as_ref();
     // The first time the made pipeline goes to a draw or dispatch: noted
@@ -348,6 +358,48 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     made
 }
+
+/// Whether a dispatch waits for its compute pipeline until it is made,
+/// whatever the frame's budget ([`wait_budget`])
+/// (`VICTORY_PIPELINE_COMPUTE_WAIT=1`; off by default). A draw still waits
+/// within the budget and is dropped while its pipeline is not there.
+///
+/// A dropped draw is drawn again in the next frame. A dropped dispatch may
+/// not be: the title runs some compute passes once, when a scene changes (a
+/// buffer reset or cleared), and what they leave is read for as long as the
+/// scene lasts. (After fxceless/victory-fork a42b627e, pull request #1312
+/// by Exopus, GPL-3.0-or-later: in their run 195 a compute program met for
+/// the first time took 4.4 s to make on a 16 GB machine, its one dispatch
+/// was dropped after the half second of budget, and the windows of the room
+/// before stayed blended over the whole picture for minutes. On by default
+/// there; here it is a switch, because the wait is on a recording thread
+/// and can be seconds on a cold cache, and it is counted:
+/// [`COMPUTE_WAITED`].)
+///
+/// With it the dispatch's thread makes the pipeline itself, or waits for
+/// the worker that is making it. A program the host refuses comes back at
+/// once, as before. `VICTORY_PIPELINE_WAIT_TOGETHER=compute` only says
+/// which waits share a budget; it still drops a dispatch when the budget is
+/// spent.
+fn compute_waits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COMPUTE_WAITS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`compute_waits`] says on this thread.
+    static TEST_COMPUTE_WAITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`compute_waits`], since the start: dispatches that waited for
+/// their compute pipeline until it was made, the microseconds they waited
+/// in all, and the longest wait.
+pub(crate) static COMPUTE_WAITED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Pipelines made again for the formats bound at a draw, since the start.
 static VARIANTS: AtomicU64 = AtomicU64::new(0);
@@ -982,6 +1034,31 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// With `VICTORY_PIPELINE_COMPUTE_WAIT=1` a dispatch does not come back
+    /// while its compute pipeline is still to be made: it is made there (it
+    /// has no shaders here, so nothing comes of it), counted, and noted for
+    /// the next launch as before. A graphics pipeline still waits within the
+    /// budget. (After fx pull request #1312, Exopus.)
+    #[test]
+    fn with_the_switch_a_dispatch_waits_until_its_compute_pipeline_is_made() {
+        TEST_COMPUTE_WAITS.set(Some(true));
+        let waited = COMPUTE_WAITED[0].load(Ordering::Relaxed);
+        let mut p = Pending::new(Vec::new(), None);
+        p.key = "compute-wait-test".to_owned();
+        // As in the test above: taken by a worker that has not begun it.
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = Arc::new(p);
+        assert!(ready(&p).is_none());
+        assert!(p.made.get().is_some(), "made before the dispatch goes on, not left to a later frame");
+        assert!(COMPUTE_WAITED[0].load(Ordering::Relaxed) > waited);
+        assert!(super::super::library::wanted_early(&p.key));
+        // Made once: the next dispatch finds it and waits for nothing.
+        let again = COMPUTE_WAITED[0].load(Ordering::Relaxed);
+        assert!(ready(&p).is_none());
+        assert_eq!(COMPUTE_WAITED[0].load(Ordering::Relaxed), again);
+        TEST_COMPUTE_WAITS.set(None);
     }
 
     #[test]

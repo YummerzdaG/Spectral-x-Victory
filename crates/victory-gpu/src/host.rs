@@ -1158,6 +1158,107 @@ fn stood(since: std::time::Instant) {
     card_clock_us(2, since.elapsed().as_micros() as u64);
 }
 
+thread_local! {
+    /// Whether this thread is preparing a submission ([`Host::submit`]), and
+    /// the microseconds it stood for the card inside the lists' steps since
+    /// that was last taken ([`wait_for_card`]).
+    static PREPARING_HERE: std::cell::Cell<(bool, u64)> = const { std::cell::Cell::new((false, 0)) };
+}
+
+/// While it lives, this thread is preparing a submission ([`PREPARING_HERE`]).
+struct PreparingHere;
+
+impl PreparingHere {
+    fn enter() -> Self {
+        PREPARING_HERE.with(|p| p.set((true, 0)));
+        Self
+    }
+
+    /// The microseconds stood for the card since the last asking.
+    fn stood() -> u64 {
+        PREPARING_HERE.with(|p| p.replace((true, 0)).1)
+    }
+}
+
+impl Drop for PreparingHere {
+    fn drop(&mut self) {
+        PREPARING_HERE.with(|p| p.set((false, 0)));
+    }
+}
+
+/// For tests of what waits for the card ([`card_ran`], [`wait_for_card`]):
+/// the fence value the card is taken to have reached, the values waited
+/// for, and what is called at a wait before it ends.
+#[cfg(test)]
+pub(crate) struct TestCard {
+    pub(crate) reached: u64,
+    pub(crate) waits: Vec<u64>,
+    pub(crate) at_wait: Option<fn(u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_CARD: std::cell::RefCell<Option<TestCard>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the card has run everything sent ahead up to fence value `sent`
+/// (the value signalled behind a submission, [`Host::submit`]). A removed
+/// device says yes (its fence reads all ones): nothing waits for it.
+pub(crate) fn card_ran(sent: u64) -> bool {
+    #[cfg(test)]
+    if let Some(reached) = TEST_CARD.with(|c| c.borrow().as_ref().map(|t| t.reached)) {
+        return reached >= sent;
+    }
+    // SAFETY: the host's fence; fences are free-threaded.
+    host().is_none_or(|host| unsafe { host.fence.GetCompletedValue() } >= sent)
+}
+
+/// Waits until [`card_ran`] says so of `sent`, on the calling thread, with
+/// no lock of ours and no event (a wait on a fence with a null event
+/// returns when the value is reached); the microseconds it took. On a
+/// thread that is preparing a submission the time counts as standing for
+/// the card, not as its work ([`PreparingHere::stood`]).
+pub(crate) fn wait_for_card(sent: u64) -> u64 {
+    #[cfg(test)]
+    {
+        let faked = TEST_CARD.with(|c| {
+            let at_wait = c.borrow().as_ref().map(|t| t.at_wait);
+            let Some(at_wait) = at_wait else {
+                return false;
+            };
+            if let Some(at_wait) = at_wait {
+                at_wait(sent);
+            }
+            if let Some(t) = c.borrow_mut().as_mut() {
+                t.waits.push(sent);
+                t.reached = t.reached.max(sent);
+            }
+            true
+        });
+        if faked {
+            return 0;
+        }
+    }
+    let Some(host) = host() else {
+        return 0;
+    };
+    let preparing = PREPARING_HERE.with(std::cell::Cell::get).0;
+    let was_working = preparing && working(false);
+    let waiting = std::time::Instant::now();
+    // SAFETY: as in `card_ran`; with no event the call returns once the
+    // fence has reached the value (or the device is removed).
+    if let Err(e) = unsafe { host.fence.SetEventOnCompletion(sent, HANDLE::default()) } {
+        tracing::warn!(error = %e, sent, "the card was not waited for");
+    }
+    let us = waiting.elapsed().as_micros() as u64;
+    if preparing {
+        stood(waiting);
+        working(was_working);
+        PREPARING_HERE.with(|p| p.set((true, p.get().1 + us)));
+    }
+    us
+}
+
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
     fence: ID3D12Fence,
@@ -3412,6 +3513,10 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// The texture staging buffers a copy recorded in this list reads
+    /// (`crate::texture::staging_wait`; empty without it): when the list is
+    /// sent ahead they are told the fence value behind its submission.
+    staged: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -7410,6 +7515,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let _preparing_here = PreparingHere::enter();
         let was_working = working(true);
         submitting(1, runs.len());
         self.video_memory_look();
@@ -7529,6 +7635,14 @@ impl Host {
         part = prep_part(1, part);
         batch.flush();
         crate::watch::ask_once_end();
+        // What this thread stood for the card inside the lists' steps (a
+        // texture's staging buffer a flight still read,
+        // `crate::texture::staging_wait`) is waiting, not preparing.
+        let stood_us = PreparingHere::stood();
+        if stood_us > 0 {
+            settled += std::time::Duration::from_micros(stood_us);
+            submission_us(1, stood_us);
+        }
         part = prep_part(2, part);
         // The pass over the view heap, if it ran beside: done before any
         // list of this submission goes to the card.
@@ -7572,6 +7686,17 @@ impl Host {
             prep_part(5, prepared);
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            // The staging buffers these lists' copies read are the card's
+            // until the fence reaches this value: a refresh that would
+            // detile into one before that looks there first
+            // (`crate::texture::staging_wait`; nothing is noted without it).
+            if crate::texture::staging_wait() != 0 {
+                for list in runs {
+                    for staging in &list.deferred().staged {
+                        staging.sent(*submitted);
+                    }
+                }
             }
             let back = declared_writes(runs);
             let mut texture_back_ranges = Vec::new();
@@ -8691,11 +8816,41 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
-        if !deferred.back_wanted.iter().any(|target| target.owner() == resource as usize)
-            && let Some(target) = crate::texback::Target::new(resource)
-        {
-            deferred.back_wanted.push(target);
+        let existing = deferred.back_wanted.iter_mut().find(|target| target.owner() == resource as usize);
+        match existing {
+            None => deferred.back_wanted.extend(crate::texback::Target::new(resource)),
+            // The list has a target for it, but that one's ticket went
+            // stale since (the title reused or remapped the memory the
+            // texture tiles into): it is dropped when the list closes, and
+            // this write would leave no read-back behind. Counted once a
+            // target; with `VICTORY_TEXTURE_BACK_RENEW=1` registered again
+            // for the memory the texture has now (`crate::texback::renew`).
+            Some(entry) if !entry.fresh() => {
+                if entry.first_found_stale() {
+                    crate::texback::STALE[0].fetch_add(1, Ordering::Relaxed);
+                }
+                if crate::texback::renew()
+                    && let Some(target) = crate::texback::Target::new(resource)
+                {
+                    *entry = target;
+                    crate::texback::STALE[1].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Some(_) => {}
         }
+    }
+
+    /// For tests: whether the list holds a copy-back target for `resource`
+    /// whose ticket has not gone stale.
+    #[cfg(test)]
+    pub(crate) fn back_wanted_fresh(&self, resource: crate::object::This) -> bool {
+        self.deferred().back_wanted.iter().any(|t| t.owner() == resource as usize && t.fresh())
+    }
+
+    /// For tests: how many texture read-backs the list recorded at its close.
+    #[cfg(test)]
+    pub(crate) fn texture_back_count(&self) -> usize {
+        self.deferred().texture_backs.len()
     }
 
     /// Before the list closes: the textures its shaders wrote that are copied
@@ -9687,6 +9842,18 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// A copy recorded in the list reads `staging`'s buffer when the card
+    /// runs it (`crate::texture::staging_wait`).
+    pub(crate) fn staged(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().staged.push(staging);
+    }
+
+    /// For tests: how many staging buffers the list's recorded copies read.
+    #[cfg(test)]
+    pub(crate) fn staged_count(&self) -> usize {
+        self.deferred().staged.len()
     }
 
     /// Detiles the textures the list uploads now, ahead of its submission
@@ -11147,6 +11314,37 @@ impl Meter {
                      {through:.1} read through the kernel, {left:.1} left for the next refresh (a page was not there)"
                 );
             }
+            let mode = crate::texture::staging_wait();
+            if mode != 0 {
+                let [found, waited, us, left] =
+                    [0, 1, 2, 3].map(|i| crate::texture::UNDER_FLIGHT[i].swap(0, Ordering::Relaxed));
+                tracing::info!(
+                    "texture staging buffers detiled into while a submission sent ahead still copied from them, per frame \
+                     (VICTORY_STAGING_WAIT={}): {:.2} found, {:.2} waited for first ({:.2} ms a frame); still being read after \
+                     the wait, since the last line: {left} (must be 0)",
+                    if mode == 1 { "1" } else { "check, nothing waited for" },
+                    found as f64 / frames,
+                    waited as f64 / frames,
+                    us as f64 / 1000.0 / frames
+                );
+            }
+            let [stale, renewed] = [0, 1].map(|i| crate::texback::STALE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if stale > 0.0 {
+                tracing::info!(
+                    "texture copy-backs (VICTORY_TEXTURE_BACK) whose ticket went stale before their list wrote the texture \
+                     again, per frame: {stale:.2}, of them {renewed:.2} registered again (VICTORY_TEXTURE_BACK_RENEW=1); the \
+                     rest are dropped at their list's close: no read-back of that write"
+                );
+            }
+            let [n, us, longest] = [0, 1, 2].map(|i| crate::pipeline::COMPUTE_WAITED[i].load(Ordering::Relaxed));
+            if n > 0 {
+                tracing::info!(
+                    "dispatches that waited for their compute pipeline until it was made (VICTORY_PIPELINE_COMPUTE_WAIT=1), \
+                     since the start: {n}, {:.0} ms in all, the longest {:.0} ms",
+                    us as f64 / 1000.0,
+                    longest as f64 / 1000.0
+                );
+            }
         }
         {
             let [copies, joined] = [0, 1].map(|i| COPIES_JOINED[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -11236,6 +11434,14 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                let [near, kept] = [0, 1].map(|i| crate::descriptor::host::STALE_NEAR[i].load(Ordering::Relaxed));
+                if near + kept > 0 {
+                    tracing::info!(
+                        "placed texture views that start within 4 KiB of a newer view without meeting it, since the start: \
+                         {near} slots made stale all the same (the default rule; VICTORY_STALE_TEXTURES=head keeps them), {kept} \
+                         kept (VICTORY_STALE_TEXTURES=head)"
+                    );
+                }
                 let [views, shown, waiting, tables, gone, own, free, start, other, shows, back] =
                     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|i: usize| crate::descriptor::host::SWEPT[i].load(Ordering::Relaxed));
                 tracing::info!(
@@ -12893,6 +13099,121 @@ void main() {
             }
         }
         drop((a, b, trial));
+    }
+}
+
+#[cfg(test)]
+mod staging_flights {
+    use super::*;
+
+    /// A submission sent ahead copies a texture from its staging buffer when
+    /// the card gets to it, some time after it was sent. A refresh that
+    /// detiles new bytes into that buffer meanwhile hands the flight's copy
+    /// the new bytes (unset: the fault of fx pull request #141, shown here on
+    /// a real queue). With `VICTORY_STAGING_WAIT=1` the refresh waits on the
+    /// fence for the flight, and its copy has what the buffer held when it
+    /// was sent.
+    #[test]
+    fn warp_a_flight_copies_what_its_staging_buffer_held_when_it_was_sent() {
+        let Some(host) = host() else {
+            return;
+        };
+        // SAFETY: a plain query.
+        let completed = || unsafe { host.fence.GetCompletedValue() };
+        // What keeps the card busy ahead of the texture's copy: copies
+        // between two buffers of ours, some gigabytes in all.
+        const BUSY: u64 = 64 << 20;
+        const COPIES: usize = 192;
+        const COPY_SOURCE: u32 = 0x800;
+        let (from, _) = host.upload_buffer(BUSY).expect("an upload buffer");
+        let to = host.uav_buffer(BUSY).expect("a buffer");
+        let mut texels = [0u32; 2];
+        let mut in_the_air = [false; 2];
+        for mode in [0u8, 1] {
+            crate::texture::TEST_STAGING_WAIT.set(Some(mode));
+            let tex = crate::resource::test_texture(16, 4);
+            let (memory, _) = crate::resource::texture_memory(tex).expect("the texture's memory");
+            // SAFETY: four rows of sixteen four-byte texels, the texture's own memory.
+            unsafe { std::ptr::write_bytes(memory.cast_mut(), 0x11, 256) };
+            let sampled = crate::resource::host_resource(tex).expect("a host texture");
+            let a = host.new_list().expect("a host list");
+            // SAFETY: an open list; both buffers are ours and outlive its run.
+            unsafe {
+                for _ in 0..COPIES {
+                    a.list.CopyBufferRegion(&to, 0, &from, 0, BUSY);
+                }
+            }
+            crate::texture::upload(&a, tex, sampled);
+            a.close();
+            let (submitted, mut sent) = host.submit(&[&a], true).expect("the flight sent ahead");
+            let fence = *submitted;
+            drop(submitted);
+            in_the_air[usize::from(mode)] = completed() < fence;
+            // The title writes the texture again, and the next submission's
+            // check finds it.
+            // SAFETY: as above.
+            unsafe { std::ptr::write_bytes(memory.cast_mut(), 0x22, 256) };
+            let staging = crate::texture::staging_of(tex).expect("a staging buffer");
+            staging.refresh();
+            assert_eq!(staging.first_bytes(4), [0x22; 4], "the staging buffer holds the new bytes after the refresh");
+            if mode == 1 {
+                assert!(completed() >= fence, "with the switch the refresh came back before the card had run the flight");
+            }
+            while completed() < fence {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            if let Some(plan) = sent.card.take() {
+                host.card_done(plan);
+            }
+            // What the flight's copy left in the texture.
+            let read = host.new_list().expect("a host list");
+            crate::list::ensure_state(&read, tex, COPY_SOURCE);
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0u64;
+            // SAFETY: a live texture; outputs for its one subresource.
+            unsafe {
+                let desc = sampled.GetDesc();
+                host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+            }
+            let readback = host.read_back_buffer(total).expect("a read-back buffer");
+            let into = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&readback) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            let out_of = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(sampled) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            // SAFETY: an open list; the texture is in the copy-source state.
+            unsafe { read.list.CopyTextureRegion(&into, 0, 0, 0, &out_of, None) };
+            read.close();
+            host.execute(&[&read]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the completed copy holds at least one 32-bit texel.
+            texels[usize::from(mode)] = unsafe {
+                readback.Map(0, None, Some(&mut mapped)).expect("the read-back mapped");
+                let texel = mapped.cast::<u8>().add(footprint.Offset as usize).cast::<u32>().read_unaligned();
+                readback.Unmap(0, None);
+                texel
+            };
+            drop((a, read, staging));
+            crate::resource::test_release(tex);
+        }
+        crate::texture::TEST_STAGING_WAIT.set(None);
+        eprintln!(
+            "staging_flights: the flight's texel unset {:#x} (in the air at the refresh: {}), with the switch {:#x} ({})",
+            texels[0], in_the_air[0], texels[1], in_the_air[1]
+        );
+        assert!(
+            in_the_air[0] && in_the_air[1],
+            "the card had run the flight before the refresh ({COPIES} copies of {BUSY} bytes): this machine cannot show the fault"
+        );
+        assert_eq!(texels[0], 0x2222_2222, "unset, the flight's copy took the bytes written after it was sent");
+        assert_eq!(texels[1], 0x1111_1111, "with the switch, the flight's copy has what the buffer held when it was sent");
     }
 }
 
