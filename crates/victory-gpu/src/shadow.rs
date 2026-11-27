@@ -959,6 +959,100 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     differs != 0
 }
 
+/// `VICTORY_RELAY_MERGE`: 0 the byte loop ([`merge_piece`]; the default), 1
+/// the wide merge ([`merge_piece_wide`]), 2 (`=check`) the byte loop's
+/// result kept and the wide one made beside it on copies and compared
+/// ([`RELAY_MERGE_CHECK`]).
+fn relay_merge_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_RELAY_MERGE").as_deref() {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+/// Whether `VICTORY_RELAY_MERGE=check` is set (for the frame line).
+pub(crate) fn relay_merge_check() -> bool {
+    relay_merge_mode() == 2
+}
+
+/// Since the start, with `VICTORY_RELAY_MERGE=check`: stretches merged,
+/// their bytes, and stretches where the wide merge's title bytes, CPU-side
+/// bytes or answer differed from the byte loop's (must be 0).
+pub(crate) static RELAY_MERGE_CHECK: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The relay's merge as `VICTORY_RELAY_MERGE` picks it (see
+/// [`relay_merge_mode`]); every mode leaves `held` and `title` as
+/// [`merge_piece`] does.
+fn merge_relay(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    match relay_merge_mode() {
+        1 => merge_piece_wide(now, held, title),
+        2 => {
+            let (mut held2, mut title2) = (held.to_vec(), title.to_vec());
+            let wide = merge_piece_wide(now, &mut held2, &mut title2);
+            let old = merge_piece(now, held, title);
+            RELAY_MERGE_CHECK[0].fetch_add(1, Ordering::Relaxed);
+            RELAY_MERGE_CHECK[1].fetch_add(now.len() as u64, Ordering::Relaxed);
+            if wide != old || held2[..] != held[..] || title2[..] != title[..] {
+                RELAY_MERGE_CHECK[2].fetch_add(1, Ordering::Relaxed);
+            }
+            old
+        }
+        _ => merge_piece(now, held, title),
+    }
+}
+
+/// [`merge_piece`] 64 bytes at a time. Where `now` and `held` agree on all
+/// 64 bytes nothing is stored (the byte loop stores the same values back);
+/// elsewhere each 16 bytes are merged with one compare and a select, and
+/// `held` takes `now` whole: where they agreed it held `now`'s bytes
+/// already, where they differ the byte loop puts `now`'s in. So `held` and
+/// `title` end byte for byte as the byte loop leaves them.
+#[cfg(target_arch = "x86_64")]
+fn merge_piece_wide(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128,
+        _mm_setzero_si128, _mm_xor_si128,
+        _mm_storeu_si128,
+    };
+    let n = now.len().min(held.len()).min(title.len());
+    let (np, hp, tp) = (now.as_ptr(), held.as_mut_ptr(), title.as_mut_ptr());
+    let mut base = 0;
+    // SAFETY: every load and store is of 16 bytes at `base + 16 * p` with
+    // `base + 64 <= n`, inside all three slices; unaligned forms. `now`,
+    // `held` and `title` are separate slices (one shared, two unique
+    // borrows). SSE2 is part of x86-64.
+    let differs = unsafe {
+        // Any bit set: a title byte the merge changed.
+        let mut acc = _mm_setzero_si128();
+        while base + 64 <= n {
+            let a: [__m128i; 4] = core::array::from_fn(|p| _mm_loadu_si128(np.add(base + 16 * p).cast()));
+            let h: [__m128i; 4] = core::array::from_fn(|p| _mm_loadu_si128(hp.add(base + 16 * p).cast::<__m128i>()));
+            let eq: [__m128i; 4] = core::array::from_fn(|p| _mm_cmpeq_epi8(a[p], h[p]));
+            let all = _mm_and_si128(_mm_and_si128(eq[0], eq[1]), _mm_and_si128(eq[2], eq[3]));
+            if _mm_movemask_epi8(all) != 0xffff {
+                for p in 0..4 {
+                    let at = base + 16 * p;
+                    let t = _mm_loadu_si128(tp.add(at).cast::<__m128i>());
+                    let merged = _mm_or_si128(_mm_and_si128(eq[p], t), _mm_andnot_si128(eq[p], a[p]));
+                    acc = _mm_or_si128(acc, _mm_xor_si128(merged, t));
+                    _mm_storeu_si128(tp.add(at).cast::<__m128i>(), merged);
+                    _mm_storeu_si128(hp.add(at).cast::<__m128i>(), a[p]);
+                }
+            }
+            base += 64;
+        }
+        _mm_movemask_epi8(_mm_cmpeq_epi8(acc, _mm_setzero_si128())) != 0xffff
+    };
+    merge_piece(&now[base..n], &mut held[base..n], &mut title[base..n]) || differs
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn merge_piece_wide(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
+    merge_piece(now, held, title)
+}
+
 /// `[from, to)` without the ranges of `skip`, in order.
 pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -1133,7 +1227,100 @@ fn merge_race(read: Option<&[u8]>, copy: (u64, u64), address: usize, merged: &[u
 
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, merge_piece, outside};
+    use super::{Flights, changed_runs, merge_piece, merge_piece_wide, outside};
+
+    /// The wide merge leaves `held` and `title` byte for byte as the byte
+    /// loop does, and gives the same answer, for every length near the
+    /// 16- and 64-byte steps, every start offset (unaligned slices), and
+    /// card writes from none to all, with title writes on top.
+    #[test]
+    fn wide_merge_is_the_byte_loop() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for len in [0usize, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 200, 4096 + 37] {
+            for off in [0usize, 1, 7] {
+                for card_rate in [0u64, 1, 8, 64, 256] {
+                    for title_rate in [0u64, 4, 64] {
+                        let held0: Vec<u8> = (0..len + off).map(|_| next() as u8).collect();
+                        let now: Vec<u8> = held0
+                            .iter()
+                            .map(|&b| if next() % 256 < card_rate { b ^ (1 + next() as u8 % 255) } else { b })
+                            .collect();
+                        let title0: Vec<u8> =
+                            held0.iter().map(|&b| if next() % 256 < title_rate { next() as u8 } else { b }).collect();
+                        let (mut h1, mut t1) = (held0.clone(), title0.clone());
+                        let (mut h2, mut t2) = (held0.clone(), title0.clone());
+                        let a = merge_piece(&now[off..], &mut h1[off..], &mut t1[off..]);
+                        let b = merge_piece_wide(&now[off..], &mut h2[off..], &mut t2[off..]);
+                        assert_eq!(a, b, "answer {len} {off} {card_rate} {title_rate}");
+                        assert_eq!(h1, h2, "held {len} {off} {card_rate} {title_rate}");
+                        assert_eq!(t1, t2, "title {len} {off} {card_rate} {title_rate}");
+                    }
+                }
+            }
+        }
+        // A card write that puts back the byte the title already holds is
+        // no change to the title, as in the byte loop.
+        let held = vec![1u8; 128];
+        let mut now = held.clone();
+        now[70] = 9;
+        let mut title = held.clone();
+        title[70] = 9;
+        let (mut h, mut t) = (held.clone(), title.clone());
+        assert!(!merge_piece_wide(&now, &mut h, &mut t));
+        assert_eq!((h, t), (now.clone(), title));
+    }
+
+    /// Timing only (`--ignored --nocapture`): 48 MB merged by each, for card
+    /// writes from none to every byte.
+    #[test]
+    #[ignore]
+    fn wide_merge_timing() {
+        // 48 MB at once (past the caches), and 48 MB as 768 merges of one
+        // 64 KiB piece (in cache, as the relay's pieces are).
+        for (len, reps) in [(48usize << 20, 1usize), (64 << 10, 768)] {
+            let held0: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            for (name, every) in [("none", 0usize), ("1 in 4096", 4096), ("1 in 64", 64), ("1 in 4", 4), ("all", 1)] {
+                let mut now = held0.clone();
+                if every > 0 {
+                    for i in (0..len).step_by(every) {
+                        now[i] ^= 0x5a;
+                    }
+                }
+                let mut best = [f64::MAX; 2];
+                for _ in 0..5 {
+                    for (k, slot) in best.iter_mut().enumerate() {
+                        let (mut h, mut t) = (held0.clone(), held0.clone());
+                        let mut took = 0.0;
+                        for _ in 0..reps {
+                            h.copy_from_slice(&held0);
+                            t.copy_from_slice(&held0);
+                            let at = std::time::Instant::now();
+                            let r = if k == 0 {
+                                merge_piece(&now, &mut h, &mut t)
+                            } else {
+                                merge_piece_wide(&now, &mut h, &mut t)
+                            };
+                            took += at.elapsed().as_secs_f64() * 1e3;
+                            std::hint::black_box((r, &h, &t));
+                        }
+                        *slot = slot.min(took);
+                    }
+                }
+                println!(
+                    "48 MB as {reps} x {} KiB, card wrote {name}: byte loop {:.2} ms, wide {:.2} ms",
+                    len >> 10,
+                    best[0],
+                    best[1]
+                );
+            }
+        }
+    }
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -3253,7 +3440,7 @@ impl Shadow {
         // The stretch as read: what the card did not change is the
         // title's, and may have been written again since.
         let as_read = merge_race_on().then(|| title.clone());
-        if !merge_piece(now, held, title) {
+        if !merge_relay(now, held, title) {
             return 0;
         }
         crate::host::shaders_write(start + at, &title[..]);
@@ -4460,7 +4647,7 @@ impl Shadow {
             let (a, b) = (a - at, b - at);
             // Title memory that is not mapped: the CPU's side keeps what
             // the card wrote, as before; `title` is scratch then.
-            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            changed |= merge_relay(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
         }
         if !mapped || !changed {
             return 0;
