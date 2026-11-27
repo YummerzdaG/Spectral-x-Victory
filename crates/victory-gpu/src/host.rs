@@ -11522,6 +11522,14 @@ impl Meter {
                 crate::draw::EARLY_CATCH_UPS[0].load(Ordering::Relaxed),
                 crate::draw::EARLY_CATCH_UPS[1].load(Ordering::Relaxed) as f64 / 1e3
             );
+            let [rects, left, unknown] = [0, 1, 2].map(|i| crate::primitive::RECTS_ON_CPU[i].load(Ordering::Relaxed));
+            if left > 0 || unknown > 0 {
+                tracing::info!(
+                    "rectangles completed on the CPU (pipelines without the geometry stage), since the start: {rects}; vertex \
+                     elements of theirs left at the first corner's value for their format: {left} that \
+                     VICTORY_RECT_NORMALIZED=1 completes (8- and 16-bit normalised), {unknown} of formats it does not know either"
+                );
+            }
             let [cuts, rewritten] = [0, 1].map(|i| crate::draw::TARGETS_REPLAYED[i].load(Ordering::Relaxed));
             if rewritten > 0 {
                 tracing::info!(
