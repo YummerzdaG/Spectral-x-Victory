@@ -1448,6 +1448,16 @@ fn an_lds_add_of_a_negated_value_subtracts_and_returns_the_old_value() {
         after.extend(ds(DS_READ_B32, 0, 5, 0));
         for (body, returns_old) in [(old, true), (after, false)] {
             let shader = with_negated_add(mode, || build_cs(&body, 1, 512));
+            // Without the switch NVIDIA's compiler refuses this program as "out of memory" (the fault the switch is
+            // for: card test 5, 11-27); a host that makes it must give the same values.
+            if mode == NegAdd::Off
+                && let Ok(host) = Host::new(false)
+                && let Err(e) = host.compute_pipeline(&shader)
+                && e.contains("memory")
+            {
+                eprintln!("hardware refuses the plain form, as NVIDIA's compiler does: {e}");
+                continue;
+            }
             // One thread with LDS declares WaveSize(32), which WARP refuses: hardware only.
             run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
                 let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
