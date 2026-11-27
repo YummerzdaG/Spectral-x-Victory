@@ -26,7 +26,7 @@ pub(crate) struct GraphicsState {
     /// state for other target formats starts from it
     /// ([`GraphicsState::with_formats`]). Not part of
     /// [`GraphicsState::describe`].
-    blend_as_given: Option<D3D12_BLEND_DESC>,
+    pub(super) blend_as_given: Option<D3D12_BLEND_DESC>,
     pub(super) sample_mask: u32,
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
