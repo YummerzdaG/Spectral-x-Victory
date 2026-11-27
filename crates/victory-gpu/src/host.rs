@@ -4600,6 +4600,11 @@ fn given_to_shaders<'a>(
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
+/// Since the last frame-rate line, of [`stale_under_flights`] where the title's bytes are put in beside the
+/// flights' writes: looks; copies with writes pending under what the submission refreshes; of them, copies
+/// that had pages to look at; those pages; and the pages of each look's copy with the most.
+static UNDER_BY_COPY: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 fn stale_under_flights(runs: &[&HostList]) -> bool {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
@@ -4671,7 +4676,25 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
         if let Some(wider) = merge_runs_alt() {
             runs_left = wider;
         }
-        return spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        // Copy after copy until one asks for a settle, as ever; counted by copy ([`UNDER_BY_COPY`]): a pool
+        // with a job a copy could spread only what is not the look's largest copy.
+        let (mut settle, mut copies, mut pages, mut most) = (false, 0u64, 0u64, 0u64);
+        for (shadow, from, to) in &spans {
+            let before = crate::shadow::merged_pages_now();
+            settle = shadow.merge_under_writes(*from, *to - *from, &mut runs_left);
+            // (The frame line may have taken the count meanwhile: such a copy counts for nothing.)
+            let looked = crate::shadow::merged_pages_now().saturating_sub(before);
+            copies += u64::from(looked != 0);
+            pages += looked;
+            most = most.max(looked);
+            if settle {
+                break;
+            }
+        }
+        for (count, by) in [(0, 1), (1, spans.len() as u64), (2, copies), (3, pages), (4, most)] {
+            UNDER_BY_COPY[count].fetch_add(by, Ordering::Relaxed);
+        }
+        return settle;
     }
     spans.iter().any(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from))
 }
@@ -5207,6 +5230,20 @@ fn late_line(frames: f64) {
         }
     }
     if late_exact() {
+        let by_copy: [u64; 5] = std::array::from_fn(|i| UNDER_BY_COPY[i].swap(0, Ordering::Relaxed));
+        if by_copy[0] > 0 {
+            tracing::info!(
+                "the look for title bytes under flights by copy, per frame: {:.1} looks, {:.1} copies with shader writes pending \
+                 under what was refreshed, {:.1} of them with pages to look at, {:.0} pages; each look's copy with the most pages \
+                 held {:.0} of them ({:.0} %): the part a pool with a job a copy could not spread",
+                by_copy[0] as f64 / frames,
+                by_copy[1] as f64 / frames,
+                by_copy[2] as f64 / frames,
+                by_copy[3] as f64 / frames,
+                by_copy[4] as f64 / frames,
+                100.0 * by_copy[4] as f64 / (by_copy[3].max(1)) as f64,
+            );
+        }
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
         let gave_up = crate::shadow::merge_gave_up();
         tracing::info!(

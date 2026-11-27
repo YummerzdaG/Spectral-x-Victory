@@ -1995,6 +1995,12 @@ pub(crate) fn merge_gave_up() -> [u64; 4] {
 }
 
 /// [`MERGED`], taken.
+/// The pages [`Shadow::merge_under_writes`] has compared since the last frame-rate line, as the count stands
+/// now: for the look's count of pages by copy (`crate::host::stale_under_flights`).
+pub(crate) fn merged_pages_now() -> u64 {
+    MERGED[0].load(Ordering::Relaxed)
+}
+
 pub(crate) fn merged_stats() -> [u64; 3] {
     [0, 1, 2].map(|i| MERGED[i].swap(0, Ordering::Relaxed))
 }
