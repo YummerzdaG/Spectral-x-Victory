@@ -3753,6 +3753,165 @@ mod tests {
         assert_eq!(actual, packed_light, "the sampled texture kept the CPU upload instead of the GPU atlas");
     }
 
+    /// `VICTORY_ALIAS_GROUP`: the alias copies of one draw's views that name no resource in common
+    /// wait together with `1` (the barriers on a waiting view's texture and source wait with them,
+    /// after the copies) and land before the list's next command: each view then holds its own
+    /// source's texels, and the debug layer (`VICTORY_D3D12_DEBUG=1`) says nothing. A third view,
+    /// of a source the group already names, sends the group first. `check` records as unset and
+    /// counts what `1` makes; unset counts nothing.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn warp_alias_copies_of_a_draw_wait_together_and_land_alike() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        // Two textures the card writes (4x4, R32_UINT) and three views placed in their memory in
+        // formats of the same width (R9G9B9E5, R8G8B8A8): two on the first, one on the second.
+        let make_source = || {
+            let mut source = null;
+            let desc = ResourceDesc {
+                flags: 4,
+                ..texture(4, 4, 42, 1)
+            };
+            assert_eq!(
+                create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut source),
+                S_OK
+            );
+            source
+        };
+        let place = |source: This, format: u32| {
+            let mut view = null;
+            assert_eq!(
+                create_at_address(
+                    null,
+                    resource(source).data() as u64,
+                    &texture(4, 4, format, 1),
+                    0,
+                    null.cast(),
+                    &RESOURCE_IIDS[0],
+                    &mut view,
+                ),
+                S_OK
+            );
+            resource(view).host.placed.store(true, Relaxed);
+            assert_eq!(alias_of(view).expect("an alias source").get(), source);
+            view
+        };
+        let (first, second) = (make_source(), make_source());
+        let views = [place(first, 67), place(second, 67), place(first, 28)];
+        let sources = [first, second, first];
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        // (the group counts are shared: only exact while no other test sets the switch)
+        let counted = std::env::var_os("VICTORY_ALIAS_GROUP").is_none();
+        for mode in [0u8, 2, 1] {
+            crate::host::TEST_ALIAS_GROUP.with(|m| m.set(Some(mode)));
+            // Each source's texels, new in each mode.
+            let texels = [0x8c02_0100_u32 + u32::from(mode), 0x1234_5600 + u32::from(mode)];
+            let seed = host.new_list().unwrap();
+            for (source, texel) in [first, second].into_iter().zip(texels) {
+                let (upload, data) = host.upload_buffer(1024).unwrap();
+                let written = host_resource(source).unwrap();
+                // SAFETY: four rows of four texels in the upload's 1024 mapped bytes; an open list
+                // and live resources.
+                unsafe {
+                    for row in 0..4 {
+                        for x in 0..4 {
+                            data.add(row * 256 + x * 4).cast::<u32>().write_unaligned(texel);
+                        }
+                    }
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(written),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: 0,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: written.GetDesc().Format,
+                                    Width: 4,
+                                    Height: 4,
+                                    Depth: 1,
+                                    RowPitch: 256,
+                                },
+                            },
+                        },
+                    };
+                    crate::list::ensure_state(&seed, source, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
+                    seed.list().CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                seed.keep(&upload);
+            }
+            seed.close();
+            host.execute(&[&seed]);
+
+            let counts = || crate::host::ALIAS_GROUPS.each_ref().map(|c| c.load(Relaxed));
+            let before = counts();
+            host.clear_messages();
+            let list = host.new_list().unwrap();
+            // The first source as a pass that wrote it with shaders left it.
+            crate::list::ensure_state(&list, first, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32);
+            for (n, (&view, &source)) in views.iter().zip(&sources).enumerate() {
+                assert!(crate::texture::alias(&list, view, source), "mode {mode}: view {n}");
+                // What a draw's preparation does next (`draw::readable_as`).
+                crate::list::ensure_state(&list, view, SHADER_READ);
+                if mode == 1 {
+                    let (waiting, after) = list.aliases_waiting();
+                    // the third names the first source: the two before went first
+                    assert_eq!(waiting, [1, 2, 1][n], "mode 1: copies waiting after view {n}");
+                    assert!(after >= 2 * waiting as usize, "mode 1: each waits with its buffer's and its view's barriers");
+                }
+            }
+            let mut backs = Vec::new();
+            for view in views {
+                crate::list::ensure_state(&list, view, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+                let sampled = host_resource(view).unwrap();
+                backs.push(crate::capture::read_back(&host.device, &list.list(), sampled).unwrap());
+            }
+            assert_eq!(list.aliases_waiting().0, 0, "mode {mode}: the next command took them");
+            list.close();
+            host.execute(&[&list]);
+            for (n, ((readback, rows), want)) in backs.iter().zip([texels[0], texels[1], texels[0]]).enumerate() {
+                let mut mapped = std::ptr::null_mut();
+                // SAFETY: the completed copy holds at least one 32-bit texel.
+                let got = unsafe {
+                    readback.Map(0, None, Some(&mut mapped)).unwrap();
+                    let texel = mapped.cast::<u8>().add(rows.Offset as usize).cast::<u32>().read_unaligned();
+                    readback.Unmap(0, None);
+                    texel
+                };
+                assert_eq!(got, want, "mode {mode}: view {n} holds its source's texels");
+            }
+            let errors = host.error_messages();
+            assert!(errors.is_empty(), "mode {mode}: the debug layer said {errors:?}");
+            if counted {
+                // (the groups of two or more exactly; all copies at least: a test on another
+                // thread may end a group of one)
+                let after = counts();
+                let got: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+                if mode == 0 {
+                    assert_eq!(got[..2], [0, 0], "mode 0");
+                } else {
+                    assert_eq!(got[..2], [1, 2], "mode {mode}: one group of two");
+                    assert!(got[2] >= 3, "mode {mode}: three copies ({got:?})");
+                }
+            }
+        }
+        crate::host::TEST_ALIAS_GROUP.with(|m| m.set(None));
+        for view in views {
+            resource_release(view);
+        }
+        resource_release(first);
+        resource_release(second);
+    }
+
     /// A refresh that must detile into a staging buffer which a submission
     /// sent ahead still copies from waits for the card first
     /// (`crate::texture::staging_wait`; the fault of fx pull request #141):

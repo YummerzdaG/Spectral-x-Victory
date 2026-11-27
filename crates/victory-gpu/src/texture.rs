@@ -777,6 +777,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    // (`VICTORY_ALIAS_GROUP` set) Alias copies waiting that name the source,
+    // the texture or the buffer go first: this one's barriers come after
+    // their copies.
+    let group = crate::host::alias_group();
+    if group != 0 {
+        list.alias_starts([from, to, &through.buffer]);
+    }
     // An upload from title memory can have already used this view. Only
     // a copy from the same GPU source can satisfy this read.
     list.first_use(placed as usize);
@@ -823,26 +830,44 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+    let copies_in: Vec<_> =
+        through.parts.iter().enumerate().map(|(index, (of_written, _))| (rows(of_written), part(from, index))).collect();
+    let copies_out: Vec<_> =
+        through.parts.iter().enumerate().map(|(index, (_, of_read))| (part(to, index), rows(of_read))).collect();
+    let (between, after) = (
+        crate::host::transition(&through.buffer, written, read),
+        crate::host::transition(&through.buffer, read, common),
+    );
     // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    // the footprints and rests in the common state between copies. The
+    // copies and barriers borrow their pointers and release nothing.
     unsafe {
         list.barrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list()
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+        if group == 1 {
+            // They wait with the ones before for the list's next command
+            // (`VICTORY_ALIAS_GROUP=1`); a barrier on one of the three
+            // waits with them.
+            list.alias_wait(copies_in, between, copies_out, after, [from, to, &through.buffer]);
+        } else {
+            for (dst, src) in &copies_in {
+                list.alias_copy_now(dst, src);
+            }
+            list.barrier(&[between]);
+            for (dst, src) in &copies_out {
+                list.alias_copy_now(dst, src);
+            }
+            list.barrier(&[after]);
+            if group == 2 {
+                list.alias_counted([from, to, &through.buffer]);
+            }
         }
-        list.barrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list()
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
-        list.barrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
     list.alias_recorded();
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
-    // then copies once more, as it must after a write.
+    // then copies once more, as it must after a write. (With
+    // `VICTORY_ALIAS_GROUP=1` the barrier waits with the copy, after it.)
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {

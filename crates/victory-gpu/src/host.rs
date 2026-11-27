@@ -1862,6 +1862,12 @@ pub(crate) struct HostList {
     /// Alias copies through a buffer (`texture::alias`) recorded since the list's last draw began its
     /// preparation (counted with `VICTORY_BARRIER_BATCH` set: [`HostList::draw_prepared`]).
     aliases: AtomicU32,
+    /// Alias copies waiting for the list's next command (`VICTORY_ALIAS_GROUP=1`) with the resources
+    /// they name; with `check` only the names a group of them would hold ([`AliasGroup`]).
+    alias_group: Mutex<AliasGroup>,
+    /// How many alias copies `alias_group` stands for, read without its lock before every command
+    /// and barrier.
+    alias_waiting: AtomicU32,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// What a pass beside the recording is finding for this list (`crate::heap_aside`), until the list's close
@@ -1981,6 +1987,75 @@ pub(crate) fn barrier_batch() -> u8 {
 thread_local! {
     /// A test's choice for [`barrier_batch`], for its own thread.
     static TEST_BARRIER_BATCH: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`alias_group`], for its own thread.
+    pub(crate) static TEST_ALIAS_GROUP: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// How a host list records alias copies through a buffer (`VICTORY_ALIAS_GROUP`; `texture::alias`).
+/// Unset or `0`: each at once, as before: its buffer's barrier, its copies in, a barrier, its copies
+/// out, a barrier, one alias copy after the other. `check`: the same, and the groups `1` would make
+/// are counted (the host's frame line). `1`: an alias copy waits in the list with the ones after it
+/// that name none of its resources (its source, its texture, its buffer), until the list's next other
+/// command; then the copies in of all of them, one barrier call for their buffers, the copies out of
+/// all, and the barriers after. Their first barriers went before, at once or with the held ones; a
+/// barrier on a resource of a waiting copy waits with the copies, after them. ck39e's cell: 61 draws
+/// a frame read two or more aliased views, with 91% of the 393 alias copies.
+pub(crate) fn alias_group() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_ALIAS_GROUP.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_ALIAS_GROUP").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("check") => 2,
+        _ => 0,
+    })
+}
+
+/// Alias copies since the last frame line (`VICTORY_ALIAS_GROUP` set): the groups of two or more,
+/// the copies in them, and all the copies (with `1` as recorded; with `check` what `1` would make).
+pub(crate) static ALIAS_GROUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(test)]
+impl Host {
+    /// (tests) Empties the debug layer's queue (`VICTORY_D3D12_DEBUG=1`, diagnostics): exact with
+    /// one test thread, the queue being the device's.
+    pub(crate) fn clear_messages(&self) {
+        if let Some(queue) = &self.messages {
+            // SAFETY: a plain call.
+            unsafe { queue.ClearStoredMessages() };
+        }
+    }
+
+    /// (tests) The errors and corruptions the debug layer stored since [`Host::clear_messages`].
+    pub(crate) fn error_messages(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let Some(queue) = &self.messages else {
+            return errors;
+        };
+        // SAFETY: each message is read into a buffer of the size the queue reports.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut size = 0;
+                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                    continue;
+                }
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(message), &mut size).is_ok()
+                    && (*message).Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0
+                {
+                    let m = &*message;
+                    errors.push(
+                        String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength))
+                            .into_owned(),
+                    );
+                }
+            }
+        }
+        errors
+    }
 }
 
 /// Barrier calls in all host lists since the last frame line (`VICTORY_BARRIER_BATCH` set), the runs
@@ -2006,16 +2081,57 @@ pub(crate) struct HeldBarriers {
 // SAFETY: the barriers only name resources `keep` holds references to, and are read under the lock.
 unsafe impl Send for HeldBarriers {}
 
-/// A host list's command list, to record anything but a barrier with: every use first sends the
-/// barriers the list holds ([`HostList::barrier`]), so they keep their place in front of it.
-/// Kept only for the statement or block that records; a plain reference taken from it would not
-/// send what later barrier calls hold.
+/// The alias copies a host list keeps waiting (`VICTORY_ALIAS_GROUP=1`, [`alias_group`]): what is
+/// left to record of each, in recorded order, and every resource they name, with a reference to
+/// each (the copies and barriers borrow theirs). With `check` only `names` and `members` are kept.
+#[derive(Default)]
+pub(crate) struct AliasGroup {
+    /// Each copy's copies into its buffer, as (destination, source).
+    copies_in: Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)>,
+    /// Each copy's buffer from copy destination to copy source.
+    between: Vec<D3D12_RESOURCE_BARRIER>,
+    /// Each copy's copies out of its buffer, as (destination, source).
+    copies_out: Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)>,
+    /// Each copy's buffer back to common, and the barriers recorded on a waiting copy's resources
+    /// while it waited, in recorded order.
+    after: Vec<D3D12_RESOURCE_BARRIER>,
+    /// The resources the copies name (source, texture and buffer of each), by address.
+    names: Vec<usize>,
+    keep: Vec<ID3D12Resource>,
+    /// How many alias copies the group holds.
+    members: u32,
+}
+
+// SAFETY: the copies and barriers only name resources `keep` holds references to, and are read
+// under the lock.
+unsafe impl Send for AliasGroup {}
+
+/// Whether barrier `b` names one of `names` (a transition's resource, a UAV barrier's).
+fn names_one_of(b: &D3D12_RESOURCE_BARRIER, names: &[usize]) -> bool {
+    // SAFETY: the union member that `Type` names.
+    let named = unsafe {
+        match b.Type {
+            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => b.Anonymous.Transition.pResource.as_ref().map(Interface::as_raw),
+            D3D12_RESOURCE_BARRIER_TYPE_UAV => b.Anonymous.UAV.pResource.as_ref().map(Interface::as_raw),
+            _ => None,
+        }
+    };
+    named.is_some_and(|r| names.contains(&(r as usize)))
+}
+
+/// A host list's command list, to record anything but a barrier with: every use first records the
+/// alias copies waiting ([`HostList::alias_wait`]) and sends the barriers the list holds
+/// ([`HostList::barrier`]), so they keep their place in front of it. Kept only for the statement or
+/// block that records; a plain reference taken from it would not record what later calls hold.
 pub(crate) struct ListRef<'a>(&'a HostList);
 
 impl std::ops::Deref for ListRef<'_> {
     type Target = ID3D12GraphicsCommandList;
 
     fn deref(&self) -> &ID3D12GraphicsCommandList {
+        if self.0.alias_waiting.load(Ordering::Relaxed) != 0 {
+            self.0.send_aliases();
+        }
         if self.0.held_calls.load(Ordering::Relaxed) != 0 {
             self.0.send_held();
         }
@@ -6031,6 +6147,8 @@ impl Host {
                 held: Mutex::default(),
                 held_calls: AtomicU32::new(0),
                 aliases: AtomicU32::new(0),
+                alias_group: Mutex::default(),
+                alias_waiting: AtomicU32::new(0),
                 deferred: Mutex::default(),
                 coming: Mutex::default(),
                 scratch: Mutex::default(),
@@ -8458,6 +8576,20 @@ impl HostList {
         if barriers.is_empty() {
             return;
         }
+        let rest;
+        let barriers = if self.alias_waiting.load(Ordering::Relaxed) == 0 {
+            barriers
+        } else {
+            // SAFETY: the caller's.
+            match unsafe { self.alias_barriers(barriers) } {
+                Some(left) if left.is_empty() => return,
+                Some(left) => {
+                    rest = left;
+                    &rest[..]
+                }
+                None => barriers,
+            }
+        };
         let mode = barrier_batch();
         if mode != 1 {
             // SAFETY: an open list; the caller's barriers name live resources.
@@ -8497,8 +8629,158 @@ impl HostList {
         drop(held);
     }
 
-    /// Sends the barriers the list holds now: for a command recorded through an interface cast
-    /// from the list ([`ListRef`] sends them only when it is used itself).
+    /// (`VICTORY_ALIAS_GROUP` set, alias copies waiting) Which of `barriers` go on now: with `1`, a
+    /// barrier on a resource a waiting copy names waits with the copies, after them (none of the
+    /// copies after it names that resource: [`HostList::alias_starts`]). A UAV barrier for every
+    /// resource, or an aliasing barrier, first ends the group (with `check` too, counted). None: all
+    /// of them go on.
+    ///
+    /// # Safety
+    ///
+    /// As for [`HostList::barrier`].
+    unsafe fn alias_barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) -> Option<Vec<D3D12_RESOURCE_BARRIER>> {
+        let ends = barriers.iter().any(|b| {
+            b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING
+                // SAFETY: the union member that `Type` names.
+                || b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && unsafe { b.Anonymous.UAV.pResource.is_none() }
+        });
+        if ends {
+            self.send_aliases();
+            return None;
+        }
+        if alias_group() != 1 {
+            return None;
+        }
+        let mut group = self.alias_group.lock().unwrap_or_else(|e| e.into_inner());
+        let waits: Vec<bool> = barriers.iter().map(|b| names_one_of(b, &group.names)).collect();
+        if !waits.contains(&true) {
+            return None;
+        }
+        let mut left = Vec::with_capacity(barriers.len());
+        for (b, &waits) in barriers.iter().zip(&waits) {
+            // SAFETY: a bitwise copy; a barrier releases nothing it names, and the caller's resources
+            // are alive now: `keep` holds the waiting ones from here on.
+            let copy = unsafe { std::ptr::read(b) };
+            if waits {
+                barrier_resources(b, &mut group.keep);
+                group.after.push(copy);
+            } else {
+                left.push(copy);
+            }
+        }
+        Some(left)
+    }
+
+    /// Records the alias copies waiting (`VICTORY_ALIAS_GROUP=1`): the barriers held before them
+    /// (their own first barriers among them), the copies in of all, one barrier call for their
+    /// buffers, the copies out of all, then the barriers after, through the queue. With `check`, ends
+    /// the group they would have made. Counted either way.
+    fn send_aliases(&self) {
+        let group = std::mem::take(&mut *self.alias_group.lock().unwrap_or_else(|e| e.into_inner()));
+        self.alias_waiting.store(0, Ordering::Relaxed);
+        let n = u64::from(group.members);
+        ALIAS_GROUPS[2].fetch_add(n, Ordering::Relaxed);
+        if n >= 2 {
+            ALIAS_GROUPS[0].fetch_add(1, Ordering::Relaxed);
+            ALIAS_GROUPS[1].fetch_add(n, Ordering::Relaxed);
+        }
+        if group.between.is_empty() {
+            return;
+        }
+        if self.held_calls.load(Ordering::Relaxed) != 0 {
+            self.send_held();
+        }
+        // SAFETY: an open list; `group.keep` holds every resource the copies and barriers name, and
+        // each is in the state the next barrier names (the copies' first barriers went before).
+        unsafe {
+            for (to, from) in &group.copies_in {
+                self.raw.CopyTextureRegion(to, 0, 0, 0, from, None);
+            }
+            self.raw.ResourceBarrier(&group.between);
+            for (to, from) in &group.copies_out {
+                self.raw.CopyTextureRegion(to, 0, 0, 0, from, None);
+            }
+            self.barrier(&group.after);
+        }
+        drop(group);
+    }
+
+    /// (`VICTORY_ALIAS_GROUP` set) An alias copy is about to name `names` (its source, its texture
+    /// and its buffer; `texture::alias`): if a waiting one names any of them, the waiting ones go
+    /// first (with `check`, the group they would have made ends). Called before anything of the
+    /// copy is recorded.
+    pub(crate) fn alias_starts(&self, names: [&ID3D12Resource; 3]) {
+        if self.alias_waiting.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let shared = {
+            let group = self.alias_group.lock().unwrap_or_else(|e| e.into_inner());
+            names.iter().any(|r| group.names.contains(&(r.as_raw() as usize)))
+        };
+        if shared {
+            self.send_aliases();
+        }
+    }
+
+    /// (`VICTORY_ALIAS_GROUP=1`) An alias copy waits for the list's next command with the ones
+    /// before it: its copies into its buffer, its buffer's barrier between, its copies out and its
+    /// buffer's barrier after them. Its first barriers are recorded (or held) already.
+    ///
+    /// # Safety
+    ///
+    /// The list is open; the copies and barriers name `names` alone (borrowed pointers, never
+    /// released through them), which are alive now: the group holds a reference to each from here on.
+    pub(crate) unsafe fn alias_wait(
+        &self,
+        copies_in: Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)>,
+        between: D3D12_RESOURCE_BARRIER,
+        copies_out: Vec<(D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION)>,
+        after: D3D12_RESOURCE_BARRIER,
+        names: [&ID3D12Resource; 3],
+    ) {
+        let mut group = self.alias_group.lock().unwrap_or_else(|e| e.into_inner());
+        group.copies_in.extend(copies_in);
+        group.between.push(between);
+        group.copies_out.extend(copies_out);
+        group.after.push(after);
+        for r in names {
+            group.names.push(r.as_raw() as usize);
+            group.keep.push(r.clone());
+        }
+        group.members += 1;
+        self.alias_waiting.store(group.members, Ordering::Relaxed);
+    }
+
+    /// (`VICTORY_ALIAS_GROUP=check`) An alias copy recorded at once that `1` would have kept
+    /// waiting: counted with the group it would have joined, which ends where `1`'s would.
+    pub(crate) fn alias_counted(&self, names: [&ID3D12Resource; 3]) {
+        let mut group = self.alias_group.lock().unwrap_or_else(|e| e.into_inner());
+        group.names.extend(names.map(|r| r.as_raw() as usize));
+        group.members += 1;
+        self.alias_waiting.store(group.members, Ordering::Relaxed);
+    }
+
+    /// One copy of an alias copy recorded at once (`texture::alias`; `VICTORY_ALIAS_GROUP` unset
+    /// or `check`): as through [`HostList::list`], but a group `check` counts goes on.
+    ///
+    /// # Safety
+    ///
+    /// As for `CopyTextureRegion`: an open list and live resources, in the copy's states.
+    pub(crate) unsafe fn alias_copy_now(&self, to: &D3D12_TEXTURE_COPY_LOCATION, from: &D3D12_TEXTURE_COPY_LOCATION) {
+        if self.held_calls.load(Ordering::Relaxed) != 0 {
+            self.send_held();
+        }
+        // SAFETY: the caller's.
+        unsafe { self.raw.CopyTextureRegion(to, 0, 0, 0, from, None) };
+    }
+
+    /// (tests) The alias copies waiting and the barriers waiting after them.
+    #[cfg(test)]
+    pub(crate) fn aliases_waiting(&self) -> (u32, usize) {
+        let group = self.alias_group.lock().unwrap_or_else(|e| e.into_inner());
+        (group.members, group.after.len())
+    }
+
     /// An alias copy through a buffer recorded in this list (`texture::alias`; counted with
     /// `VICTORY_BARRIER_BATCH` set).
     pub(crate) fn alias_recorded(&self) {
@@ -8524,7 +8806,13 @@ impl HostList {
         }
     }
 
+    /// Records the alias copies waiting and sends the barriers the list holds now: for a command
+    /// recorded through an interface cast from the list ([`ListRef`] does both only when it is used
+    /// itself).
     pub(crate) fn send_barriers(&self) {
+        if self.alias_waiting.load(Ordering::Relaxed) != 0 {
+            self.send_aliases();
+        }
         if self.held_calls.load(Ordering::Relaxed) != 0 {
             self.send_held();
         }
@@ -8730,6 +9018,17 @@ impl HostList {
             (chunks.used, chunks.at, chunks.waited) = (0, 0, false);
             for chunk in &mut chunks.all {
                 chunk.1 = D3D12_RESOURCE_STATE_COMMON;
+            }
+        }
+        // Alias copies still waiting went in after the list closed (`close` records them): none to
+        // record.
+        if self.alias_waiting.swap(0, Ordering::Relaxed) != 0 {
+            let group = std::mem::take(&mut *self.alias_group.lock().unwrap_or_else(|e| e.into_inner()));
+            if !group.between.is_empty() {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::error!("{} alias copies waiting past a host list's close were dropped (said once)", group.members);
+                });
             }
         }
         // Barriers still held went in after the list closed (`close` sends them): none to send.
@@ -11897,6 +12196,18 @@ impl Meter {
                     a[3]
                 );
             }
+            if alias_group() != 0 {
+                let g = ALIAS_GROUPS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "alias copies in groups per frame (VICTORY_ALIAS_GROUP={}): {:.1} of {:.1} in {:.1} groups of two or \
+                     more, {:.1} copy runs fewer (a group's copies in, one barrier call for its buffers, its copies out)",
+                    if alias_group() == 1 { "1" } else { "check" },
+                    g[1],
+                    g[2],
+                    g[0],
+                    2.0 * (g[1] - g[0])
+                );
+            }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
@@ -13817,6 +14128,51 @@ mod card_constants {
         TEST_BARRIER_BATCH.with(|m| m.set(None));
         list.close();
         list.reset();
+    }
+
+    /// (`VICTORY_ALIAS_GROUP`) A group of alias copies goes on past a barrier on a resource it does
+    /// not name; a UAV barrier for every resource ends it first (counted, with `check` as with `1`).
+    #[test]
+    fn warp_a_barrier_for_every_resource_ends_a_group_of_alias_copies() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let (Some(a), Some(b), Some(c), Some(d)) =
+            (host.uav_buffer(256), host.uav_buffer(256), host.uav_buffer(256), host.uav_buffer(256))
+        else {
+            return;
+        };
+        let all = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        };
+        TEST_ALIAS_GROUP.with(|m| m.set(Some(2)));
+        list.alias_counted([&a, &b, &c]);
+        // SAFETY: an open list and live buffers, each in the state its barrier says.
+        unsafe {
+            list.barrier(&[transition(&d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        }
+        assert_eq!(list.aliases_waiting().0, 1, "a barrier on another resource leaves the group as it is");
+        // SAFETY: as above.
+        unsafe {
+            list.barrier(&[all]);
+        }
+        assert_eq!(list.aliases_waiting().0, 0, "a UAV barrier for every resource ends it");
+        // SAFETY: as above.
+        unsafe {
+            list.barrier(&[transition(&d, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        TEST_ALIAS_GROUP.with(|m| m.set(None));
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+        drop((a, b, c, d));
     }
 }
 
