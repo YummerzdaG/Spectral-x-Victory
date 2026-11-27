@@ -354,6 +354,7 @@ pub(crate) fn sync_begin() {
             .name("victory-heap-sync".into())
             .spawn(|| {
                 crate::framelog::keep_on_fast_cores("victory-heap-sync");
+                crate::placement::ours("victory-heap-sync");
                 loop {
                     {
                         let mut state = BESIDE.0.lock().unwrap_or_else(|e| e.into_inner());

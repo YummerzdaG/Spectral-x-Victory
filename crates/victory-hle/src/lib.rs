@@ -124,4 +124,16 @@ mod tests {
             Some(Provenance::Hle)
         );
     }
+
+    /// The title's thread masks are ours to answer (`VICTORY_TITLE_MASKS`);
+    /// the rest of that API set stays the host's.
+    #[cfg(windows)]
+    #[test]
+    fn the_titles_thread_masks_are_ours_and_the_rest_of_the_set_the_hosts() {
+        let r = HleResolver::default();
+        let dll = "api-ms-win-core-processtopology-l1-1-0.dll";
+        assert_eq!(r.classify(dll, &name("SetThreadGroupAffinity")), Some(Provenance::Hle));
+        assert_eq!(r.classify(dll, &name("GetThreadGroupAffinity")), Some(Provenance::Hle));
+        assert_eq!(r.classify(dll, &name("GetProcessGroupAffinity")), Some(Provenance::Host));
+    }
 }

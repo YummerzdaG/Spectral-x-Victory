@@ -511,6 +511,7 @@ fn wake() {
 #[cfg(windows)]
 fn worker() {
     crate::framelog::keep_on_fast_cores("victory-submit");
+    crate::placement::ours("victory-submit");
     loop {
         {
             let mut work = lock(&WORK.0);
@@ -519,6 +520,8 @@ fn worker() {
             }
             *work = false;
         }
+        // Where it runs, each turn (`VICTORY_TITLE_MASKS`; nothing without it).
+        crate::placement::sample(1);
         let started = std::time::Instant::now();
         let (user, kernel) = crate::framelog::thread_times();
         if crate::framelog::on() {

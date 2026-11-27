@@ -4826,6 +4826,7 @@ fn late_helper() {
         return;
     };
     crate::framelog::keep_on_fast_cores("victory-late-wait");
+    crate::placement::ours("victory-late-wait");
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         tracing::warn!("no event for the thread that settles submissions sent ahead");
@@ -4949,6 +4950,7 @@ fn relay_worker() {
         return;
     };
     crate::framelog::keep_on_fast_cores("victory-relay");
+    crate::placement::ours("victory-relay");
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
         fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
@@ -10965,6 +10967,8 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            // Where the title's threads and ours run (`VICTORY_TITLE_MASKS`).
+            crate::placement::line();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made); \
                  {} writes of a view of another texture kept the old one (VICTORY_KEEP_OTHER_VIEWS); slots made stale that kept their \

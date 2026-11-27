@@ -257,6 +257,7 @@ pub(crate) fn make_way() -> bool {
 }
 
 fn worker() {
+    crate::placement::ours("victory-heap");
     let Some(job) = JOB.get() else {
         return;
     };

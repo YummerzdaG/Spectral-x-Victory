@@ -350,6 +350,21 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// The title pins its threads as on the console through
+/// `SetThreadGroupAffinity` (imported from
+/// `api-ms-win-core-processtopology-l1-1-0.dll`): its five recording
+/// workers to logical processors 8-12. `victory_gpu::placement` answers it
+/// (`VICTORY_TITLE_MASKS`; unset, the host's function as before).
+pub extern "system" fn SetThreadGroupAffinity(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32 {
+    host::set_thread_group_affinity(thread, affinity, previous)
+}
+
+/// See [`SetThreadGroupAffinity`]: the title's own mask for a thread whose
+/// mask a rule replaced, else the host's.
+pub extern "system" fn GetThreadGroupAffinity(thread: *mut c_void, affinity: *mut c_void) -> i32 {
+    host::get_thread_group_affinity(thread, affinity)
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -361,6 +376,9 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
+            // The title's thread masks (its two functions here are ours; the
+            // rest of the set stays the host's).
+            "api-ms-win-core-processtopology-*",
         ],
         exports: vec![
             hle_export!(GetModuleHandleW),
@@ -382,6 +400,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(GetThreadGroupAffinity),
         ],
     }
 }
@@ -413,6 +433,14 @@ mod host {
 
     // SAFETY (every function): forwarding the title's own arguments to the
     // host API of the same name.
+
+    pub(super) fn set_thread_group_affinity(thread: *mut c_void, affinity: *const c_void, previous: *mut c_void) -> i32 {
+        victory_gpu::placement::title_set(thread, affinity, previous, crate::runtime::main_image())
+    }
+
+    pub(super) fn get_thread_group_affinity(thread: *mut c_void, affinity: *mut c_void) -> i32 {
+        victory_gpu::placement::title_get(thread, affinity)
+    }
 
     pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
         // SAFETY: see above.
@@ -530,6 +558,14 @@ mod host {
 #[cfg(not(windows))]
 mod host {
     use std::ffi::c_void;
+
+    pub(super) fn set_thread_group_affinity(_: *mut c_void, _: *const c_void, _: *mut c_void) -> i32 {
+        0
+    }
+
+    pub(super) fn get_thread_group_affinity(_: *mut c_void, _: *mut c_void) -> i32 {
+        0
+    }
 
     pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
         std::ptr::null_mut()
