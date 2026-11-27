@@ -1604,6 +1604,7 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 adapter and the card hash pipeline; run alone"]
     fn two_dirty_card_buffers_reach_readback_in_the_same_submission() {
+        let _serial = crate::shadow::test_serial();
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
         };
@@ -12212,6 +12213,7 @@ void main() {
 
     #[test]
     fn warp_title_bytes_go_up_and_shader_writes_come_back_whatever_the_queues() {
+        let _serial = crate::shadow::test_serial();
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         let Some(host) = host() else {
@@ -12348,6 +12350,7 @@ void main() {
     /// once as it is and once with `VICTORY_CARD_SYNC_BATCH=0`.
     #[test]
     fn warp_several_copies_go_up_in_one_list_and_each_shader_write_comes_back() {
+        let _serial = crate::shadow::test_serial();
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         let Some(host) = host() else {
@@ -12512,6 +12515,7 @@ void main() {
     /// itself; `VICTORY_QUEUE2_REFETCH=0` shows the fault).
     #[test]
     fn warp_a_piece_fetched_while_a_later_flight_writes_it_is_fetched_again() {
+        let _serial = crate::shadow::test_serial();
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const MEM_WRITE_WATCH: u32 = 0x0020_0000;
         let Some(host) = host() else {

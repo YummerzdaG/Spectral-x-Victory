@@ -701,6 +701,7 @@ mod card_tests {
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
     fn piece_runs_join_without_losing_or_adding_pieces() {
+        let _serial = crate::shadow::test_serial();
         let run = |first: u32, pieces: u32| CardSpan {
             from: first * 65536,
             to: (first + pieces) * 65536,
@@ -734,6 +735,7 @@ mod card_tests {
     /// arithmetic names the same bytes as ours.
     #[test]
     fn the_shader_and_the_merge_cut_the_same_pieces() {
+        let _serial = crate::shadow::test_serial();
         for start in [0usize, 4096, PIECE - 16, PIECE, 3 * PIECE + 0x1f00, 0xd_b790_df00] {
             let len = 5 * PIECE + 4096;
             for (from, to) in [(0, len), (0, 1), (16, PIECE), (PIECE - 4, PIECE + 4), (2 * PIECE, len), (12345, 4 * PIECE + 7)] {
@@ -756,6 +758,7 @@ mod card_tests {
     /// in that slot.
     #[test]
     fn a_piece_fetched_in_flight_fits_its_slot() {
+        let _serial = crate::shadow::test_serial();
         let slot = crate::host::INFLIGHT_SLOT as usize;
         for start in [0usize, 4096, 7, PIECE - 16, PIECE - 3, 3 * PIECE + 0x1f09, 0xd_b790_df00] {
             let len = 5 * PIECE + 4096;
@@ -775,6 +778,7 @@ mod card_tests {
     /// shader's 32-bit offsets.
     #[test]
     fn inflight_slots_are_a_power_of_two() {
+        let _serial = crate::shadow::test_serial();
         use crate::host::{INFLIGHT_SLOT, inflight_slots};
         assert_eq!(inflight_slots(64 << 20), 1024);
         assert_eq!(inflight_slots(100 << 20), 1024);
@@ -791,6 +795,7 @@ mod card_tests {
     /// the mark follows the counter.
     #[test]
     fn inflight_tickets_never_share_a_slot_across_the_wrap() {
+        let _serial = crate::shadow::test_serial();
         use crate::host::{inflight_gets_slot, inflight_raise, inflight_slots};
         let slots = inflight_slots(64 << 20);
         let mut landed = u32::MAX - 3000;
@@ -841,6 +846,7 @@ mod card_tests {
     /// leaves out those above its "fetched after").
     #[test]
     fn a_fetch_the_old_way_keeps_the_notes_flights_in_the_air_need() {
+        let _serial = crate::shadow::test_serial();
         use crate::host::fallback_fetched_mark;
         let notes = [5u64, 6, 7];
         let mark = fallback_fetched_mark(true, 7, Some(5));
@@ -855,6 +861,7 @@ mod card_tests {
     /// Changed ranges are joined where they overlap or touch, and only there.
     #[test]
     fn ranges_join_where_they_touch() {
+        let _serial = crate::shadow::test_serial();
         assert_eq!(joined(vec![(8, 12), (0, 4), (4, 6), (10, 20), (30, 31)]), [(0, 6), (8, 20), (30, 31)]);
         assert!(joined(Vec::new()).is_empty());
     }
@@ -1159,6 +1166,7 @@ mod relay_tests {
     /// either order; a submission that declares it many times counts once.
     #[test]
     fn a_range_stays_closed_until_every_flight_that_declared_it_is_done() {
+        let _serial = crate::shadow::test_serial();
         let (a, b) = ((0x1000, 0x2000), (0x1800, 0x3000));
         let mut flights = Flights::default();
         for _ in 0..3 {
@@ -1186,6 +1194,7 @@ mod relay_tests {
     /// memory and into the reference, and stores nothing else.
     #[test]
     fn the_merge_stores_only_what_the_card_changed() {
+        let _serial = crate::shadow::test_serial();
         let held0: Vec<u8> = (0..200u32).map(|i| (i * 5 + 1) as u8).collect();
         let mut now = held0.clone();
         for at in [0usize, 3, 4, 5, 64, 199] {
@@ -1214,6 +1223,7 @@ mod relay_tests {
 
     #[test]
     fn ranges_are_cut_out() {
+        let _serial = crate::shadow::test_serial();
         assert_eq!(outside(10, 50, vec![]), vec![(10, 50)]);
         assert_eq!(outside(10, 50, vec![(0, 10), (50, 60)]), vec![(10, 50)]);
         assert_eq!(outside(10, 50, vec![(30, 35), (0, 12), (34, 40), (48, 99)]), vec![(12, 30), (40, 48)]);
@@ -1228,6 +1238,7 @@ mod relay_tests {
     /// the snapshot); A lands while B is still writing; then B lands.
     #[test]
     fn two_flights_overlapping_ranges_and_a_cpu_write_in_between() {
+        let _serial = crate::shadow::test_serial();
         const N: usize = 64;
         let base: Vec<u8> = (0..N as u32).map(|i| i as u8).collect();
         let (mut copy, mut title) = (base.clone(), base.clone());
@@ -1316,6 +1327,7 @@ mod relay_tests {
     /// take the card's older bytes there for something the card wrote.
     #[test]
     fn title_bytes_not_yet_on_the_card_are_not_taken_for_shader_writes() {
+        let _serial = crate::shadow::test_serial();
         const N: usize = 48;
         let base: Vec<u8> = (0..N as u32).map(|i| (i + 100) as u8).collect();
         let (mut card, mut cpu, mut title) = (base.clone(), base.clone(), base.clone());
@@ -1459,6 +1471,7 @@ mod difference_tests {
     /// The chunk searches agree with a byte-wise scan across chunk boundaries.
     #[test]
     fn differences_are_found_as_byte_by_byte() {
+        let _serial = crate::shadow::test_serial();
         let base: Vec<u8> = (0..98u32).map(|i| (i * 7 + 3) as u8).collect();
         for len in [0, 1, 31, 32, 33, 63, 64, 65, 97] {
             let a = &base[1..1 + len];
@@ -1481,6 +1494,7 @@ mod difference_tests {
 
     #[test]
     fn differences_ignore_bytes_past_the_shorter_slice() {
+        let _serial = crate::shadow::test_serial();
         let a = [0; 65];
         let mut b = [0; 67];
         b[65] = 1;
@@ -1831,6 +1845,7 @@ mod wide_tests {
     /// only when all have.
     #[test]
     fn all_jobs_run_before_wide_returns() {
+        let _serial = crate::shadow::test_serial();
         for n in [0usize, 1, 2, 7, 300] {
             let ran = Arc::new(AtomicUsize::new(0));
             let jobs: Vec<Job> = (0..n)
@@ -1850,6 +1865,7 @@ mod wide_tests {
     /// and empty ones.
     #[test]
     fn copies_cut_into_jobs_copy_the_same_bytes() {
+        let _serial = crate::shadow::test_serial();
         let len = 3 * WIDE_JOB + 12345;
         let src: Vec<u8> = (0..len).map(|i| (i * 31 + i / 977) as u8).collect();
         let mut dst = vec![0u8; len];
@@ -1868,6 +1884,7 @@ mod wide_tests {
     /// title memory and ranges that start and end anywhere.
     #[test]
     fn pieces_found_wide_are_those_found_one_by_one() {
+        let _serial = crate::shadow::test_serial();
         let len = 5 * WIDE_JOB / 2 + 777;
         let old: Vec<u8> = (0..len).map(|i| (i * 7 + i / 513) as u8).collect();
         let mut now = old.clone();
@@ -2351,6 +2368,7 @@ mod merge_tests {
 
     #[test]
     fn changed_chunks_hold_every_changed_byte() {
+        let _serial = crate::shadow::test_serial();
         let was: Vec<u8> = (0..2000u32).map(|i| (i * 31 + 7) as u8).collect();
         for changes in [vec![], vec![0usize], vec![1999], vec![255, 256], vec![5, 300, 301, 1024, 1990]] {
             let mut now = was.clone();
@@ -2378,6 +2396,7 @@ mod merge_tests {
 
     #[test]
     fn a_piece_put_back_reads_only_its_stretch() {
+        let _serial = crate::shadow::test_serial();
         let old: Vec<u8> = (0..PIECE).map(|i| (i * 7 + i / 251) as u8).collect();
         // The title wrote 7 and 40,000 since the snapshot; the GPU wrote 5,
         // 9 and 40,000 (the GPU's byte wins where both wrote).
@@ -2439,6 +2458,7 @@ mod merge_tests {
     /// the runs to write (PalmVIDev e0b70476, upstream #2009).
     #[test]
     fn a_byte_both_changed_keeps_the_titles_and_only_gpu_bytes_are_written() {
+        let _serial = crate::shadow::test_serial();
         let old = vec![1u8, 2, 3, 4, 5, 6];
         let mut host = old.clone();
         host[1] = 20; // the GPU alone
@@ -2463,6 +2483,7 @@ mod merge_tests {
     /// that differ one here and there, in stretches, and nearly everywhere.
     #[test]
     fn changed_runs_are_the_ones_a_walk_byte_by_byte_finds() {
+        let _serial = crate::shadow::test_serial();
         let by_bytes = |now: &[u8], was: &[u8]| {
             let mut runs: Vec<(usize, usize)> = Vec::new();
             for i in 0..now.len().min(was.len()) {
@@ -2533,6 +2554,7 @@ mod merge_tests {
     /// old bytes gives the new ones, and no run holds an equal byte.
     #[test]
     fn changed_runs_are_exactly_the_bytes_that_differ() {
+        let _serial = crate::shadow::test_serial();
         let was: Vec<u8> = (0..300u32).map(|i| (i * 13 + 5) as u8).collect();
         for changes in [vec![], vec![0], vec![299], vec![7, 8, 9], vec![7, 9], vec![15, 16, 17, 23, 24, 64, 65, 66, 67, 68, 69, 70, 71, 72, 298, 299]] {
             let mut now = was.clone();
@@ -2650,6 +2672,7 @@ mod piece_tests {
     /// cuts (at multiples of 64 KiB of title memory).
     #[test]
     fn pieces_cover_the_copy_as_the_compare_cuts_it() {
+        let _serial = crate::shadow::test_serial();
         for start in [0usize, 1, 4096, PIECE - 1, PIECE, PIECE + 77, 5 * PIECE + 12345] {
             for len in [1usize, 100, PIECE - 1, PIECE, PIECE + 1, 3 * PIECE + 500] {
                 let count = pieces_of(start, 0, len).end;
@@ -2703,6 +2726,7 @@ mod stale_tests {
 
     #[test]
     fn pages_never_taken_are_stale_written_or_not() {
+        let _serial = crate::shadow::test_serial();
         let base = 0x100;
         let copied = [5, 0, 5, 5];
         let at = |page: usize| page * PAGE;
@@ -5259,6 +5283,15 @@ struct Entry {
 /// mutex it was.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Tests that register title buffers, ask for their copies or read how the merge counters moved take this first:
+/// the tables and the counters are the process's, so with tests on parallel threads a test reading a counter's
+/// change would count other tests' merges too.
+#[cfg(test)]
+pub(crate) fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     BUFFERS.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -5444,6 +5477,7 @@ mod registration_tests {
     /// request #1245's test).
     #[test]
     fn a_pending_registration_invalidates_readers_of_the_old_table() {
+        let _serial = crate::shadow::test_serial();
         // No card: the address of a stack slot is the key.
         let slot = 0u64;
         let start = (&raw const slot) as u64;
@@ -5798,6 +5832,7 @@ mod census_tests {
     /// counted for that copy, with how the title made its buffer, and the counts are taken by the line.
     #[test]
     fn a_copys_traffic_is_counted_for_it() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -5882,6 +5917,7 @@ mod merge_pieces_tests {
     /// 4 KiB pages next to one another make one stretch; every written one is in exactly one stretch.
     #[test]
     fn neighbouring_4k_pages_are_one_stretch() {
+        let _serial = crate::shadow::test_serial();
         let runs = |mask: u16| {
             let (runs, count) = piece_runs(mask);
             runs[..count].to_vec()
@@ -5910,6 +5946,7 @@ mod merge_pieces_tests {
     /// in between is read whole.
     #[test]
     fn the_merge_under_writes_reads_a_pages_written_4k_pages_alone() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -5984,6 +6021,7 @@ mod merge_pieces_tests {
     /// the copy, as without it; `=check` finds the tables' answers to be the tree's.
     #[test]
     fn a_refresh_by_the_journals_tables_copies_what_the_title_wrote() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -6046,13 +6084,28 @@ mod shared_lookup_tests {
     /// [`TABLES_CHANGED`] needs: a reader of the old tables reads them under the old count).
     #[test]
     fn asks_share_the_tables_and_a_registration_waits_for_them() {
+        let _serial = crate::shadow::test_serial();
         let slot = 0u64;
         let start = (&raw const slot) as u64;
         let resource = start as usize;
-        let reading = buffers_read();
-        // A second ask meanwhile, on another thread: shared.
-        let shared = std::thread::scope(|scope| scope.spawn(|| buffers_read().len()).join().unwrap());
-        assert_eq!(shared, reading.len());
+        // A second ask meanwhile, on another thread: shared. It only tries: a registration already waiting for the
+        // tables (another test's, on another thread) holds new readers back, and a second read waited for while
+        // this one is held would wait for good. Then this read is let go and both are taken again.
+        let mut tries = 0;
+        let reading = loop {
+            let reading = buffers_read();
+            let shared = std::thread::scope(|scope| {
+                scope.spawn(|| super::BUFFERS.try_read().ok().map(|map| map.len())).join().unwrap()
+            });
+            if let Some(shared) = shared {
+                assert_eq!(shared, reading.len());
+                break reading;
+            }
+            drop(reading);
+            tries += 1;
+            assert!(tries < 100_000, "a second ask never shared the tables");
+            std::thread::yield_now();
+        };
         let initial = TABLES_CHANGED.load(Ordering::Acquire);
         let ready = Barrier::new(2);
         let observed = std::thread::scope(|scope| {
@@ -6476,6 +6529,7 @@ mod window_tests {
     /// it, and none that holds only a part.
     #[test]
     fn an_ask_takes_the_longest_window_that_holds_it() {
+        let _serial = crate::shadow::test_serial();
         let cell = 0xd_1200_0000u64;
         let (ask, end) = (cell + 0x9_0000, cell + 0xb_0000);
         assert_eq!(holder([].into_iter(), ask, end), None);
@@ -6495,6 +6549,7 @@ mod window_tests {
     /// What windows lie over counts each byte once.
     #[test]
     fn overlapping_windows_cover_their_memory_once() {
+        let _serial = crate::shadow::test_serial();
         assert_eq!(cover([].into_iter()), 0);
         let apart = [(0x10_0000u64, 0x4_0000u64), (0x20_0000, 0x4_0000)];
         assert_eq!(cover(apart.into_iter()), 0x8_0000);
@@ -6512,6 +6567,7 @@ mod window_tests {
     /// ask takes the longest tail there is that holds it.
     #[test]
     fn tails_run_to_the_cells_end_and_the_longest_is_taken() {
+        let _serial = crate::shadow::test_serial();
         let cell = 0xd_1200_0000u64;
         let ask = cell + 0x12_3456;
         assert_eq!(tail_of(ask, ask + 1), (cell + 0x10_0000, WINDOW - 0x10_0000));
@@ -6545,6 +6601,7 @@ mod window_tests {
     /// leaves the grid as it was.
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
+        let _serial = crate::shadow::test_serial();
         assert_eq!(grid(None), WINDOW);
         assert_eq!(grid(Some(4096)), WINDOW);
         assert_eq!(grid(Some(1024)), 1 << 20);
@@ -6559,6 +6616,7 @@ mod window_tests {
     /// it is the window there always was.
     #[test]
     fn windows_hold_their_ask_on_the_grid() {
+        let _serial = crate::shadow::test_serial();
         let (address, end) = (0xd_1234_5678u64, 0xd_1234_5678u64 + 0x9000);
         assert_eq!(window_of(address, end, WINDOW), (0xd_1200_0000, 4 << 20));
         assert_eq!(window_of(address, end, 1 << 20), (0xd_1230_0000, 1 << 20));
@@ -6628,6 +6686,7 @@ mod card_merge_tests {
     /// title's byte is put back to the card's older one.
     #[test]
     fn a_title_byte_sent_after_a_flight_survives_its_slot() {
+        let _serial = crate::shadow::test_serial();
         let (Some(buffer), Some(staging)) = (warp_buffer(), warp_buffer()) else {
             return;
         };
@@ -6749,6 +6808,7 @@ mod card_merge_tests {
     /// memory (fx #1385, SalmanBarkat).
     #[test]
     fn relay_merge_updates_current_sibling_across_view_offsets_and_leaves_stale_sibling_stale() {
+        let _serial = crate::shadow::test_serial();
         let Some(buffer) = warp_buffer() else {
             return;
         };
@@ -6789,6 +6849,7 @@ mod card_merge_tests {
     /// (fx #1385, SalmanBarkat).
     #[test]
     fn relay_merge_handles_boundary_crossing_and_concurrent_title_write() {
+        let _serial = crate::shadow::test_serial();
         let Some(buffer) = warp_buffer() else {
             return;
         };
@@ -6830,6 +6891,7 @@ mod card_merge_tests {
     /// is found now, in the first slice too, and no unchanged piece.
     #[test]
     fn a_big_compare_finds_changes_in_its_first_slice() {
+        let _serial = crate::shadow::test_serial();
         let Some(buffer) = warp_buffer() else {
             return;
         };
@@ -6934,6 +6996,7 @@ mod parts_tests {
     /// note it taken. The same by the journal's tree, by its tables, and with the tables held against the tree.
     #[test]
     fn a_part_taken_of_a_stale_page_is_not_taken_again() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -6998,6 +7061,7 @@ mod parts_tests {
     /// such a page too, for the part's note to be held against its last write).
     #[test]
     fn a_part_of_a_page_never_taken_whole_is_taken_once() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -7029,6 +7093,7 @@ mod parts_tests {
     /// against title memory: a copy that is not what title memory holds, with no write to explain it, is counted.
     #[test]
     fn check_copies_as_ever_and_counts_a_part_that_is_not_title_memory() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -7061,6 +7126,7 @@ mod parts_tests {
     /// held in part by a note that is current is known to have nothing new, the pages after it by their own notes.
     #[test]
     fn nothing_new_is_known_by_a_parts_note() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -7105,6 +7171,7 @@ mod merge_parts_tests {
     /// What is missing of a range beside stretches held, and a range joined to them.
     #[test]
     fn stretches_held_missing_and_joined() {
+        let _serial = crate::shadow::test_serial();
         let missing = |held: &[(usize, usize)], a: usize, b: usize| {
             let mut out = [(0, 0); 8];
             let (n, kept) = parts_missing(held, a, b, &mut out);
@@ -7169,6 +7236,7 @@ mod merge_parts_tests {
     /// again only after the title wrote it; a second range beside the first is looked at for what is new of it.
     #[test]
     fn a_part_the_look_took_is_not_looked_at_again() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }
@@ -7225,6 +7293,7 @@ mod merge_parts_tests {
     /// have looked; a reference made to differ there by hand, with no write to explain it, is counted.
     #[test]
     fn check_looks_as_ever_and_counts_a_change_in_a_noted_part() {
+        let _serial = crate::shadow::test_serial();
         if crate::host::host().is_none() {
             return; // no host GPU
         }

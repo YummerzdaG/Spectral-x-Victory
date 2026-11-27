@@ -4115,6 +4115,7 @@ mod view_cache_tests {
     /// The device stays alive throughout.
     #[test]
     fn a_buffer_view_is_made_once_and_copied_after() {
+        let _serial = crate::shadow::test_serial();
         use std::sync::atomic::Ordering::Relaxed;
         let Some(host) = host() else {
             return; // no host GPU
