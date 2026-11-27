@@ -821,6 +821,8 @@ pub(crate) fn let_go_idle() {
         let keep = Arc::strong_count(s) > 1
             || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
         if !keep {
+            // (Counted before it leaves, under the lock: [`STAGING_GONE`].)
+            staging_goes();
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
             went += 1;
@@ -914,7 +916,10 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
+    if let Some(map) = map.as_mut()
+        && map.contains_key(&resource)
+    {
+        staging_goes();
         map.remove(&resource);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -939,11 +944,30 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
 }
 
 /// Whether another [`upload_from`] of `resource` from level `first`, in a list that made one, returns at once:
-/// the host wrote the texture, or it has a staging buffer from that level or a lower one (the list that made
-/// the first holds it, and its first level only falls). Not so for a texture whose staging buffer could not be
-/// made (its memory is not mapped yet): the next draw asks again (`crate::draw`, `VICTORY_READY_ONCE`).
+/// the host wrote the texture, or it has a staging buffer from that level or a lower one. That holds until a
+/// staging buffer leaves the table ([`staging_gone`]): one made anew for more levels takes the old one's place,
+/// so the first level only falls meanwhile. Not so for a texture that gets no staging buffer (no console layout,
+/// an XOR mode): the next draw asks again (`crate::draw`, `VICTORY_READY_ONCE`).
 pub(crate) fn upload_settled(resource: This, first: u32) -> bool {
     host_wrote(resource as usize) || staged_from(resource) <= first
+}
+
+/// How often a staging buffer left the table of them ([`unstage`], [`forget`], [`let_go_idle`]). While the count
+/// is the same, a texture whose upload was settled ([`upload_settled`]) has it settled still: what
+/// `crate::draw`'s memo of entries made ready stands on for a texture the title fills (`VICTORY_READY_ONCE`).
+/// Counted before the buffer leaves, with the table's lock held: who reads the same count as before reads it
+/// before any buffer counted later has left, and who then looks into the table finds it as the count says or
+/// newer, never older.
+static STAGING_GONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`STAGING_GONE`] now.
+pub(crate) fn staging_gone() -> u64 {
+    STAGING_GONE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A staging buffer is about to leave the table, whose lock the caller holds ([`STAGING_GONE`]).
+fn staging_goes() {
+    STAGING_GONE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Records, once per list, the copy of `resource`'s staging buffer into
@@ -1603,7 +1627,10 @@ impl Staging {
 /// anew.
 pub(crate) fn unstage(resource: This) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
+    if let Some(map) = map.as_mut()
+        && map.contains_key(&(resource as usize))
+    {
+        staging_goes();
         map.remove(&(resource as usize));
     }
 }

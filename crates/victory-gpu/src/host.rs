@@ -3236,9 +3236,6 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
-    /// Of those, the ones whose staging buffer this list holds since its own first upload of them found one
-    /// (`crate::draw` `readable_as`, `VICTORY_READY_ONCE`): such a buffer stays while the list does.
-    staging_held: std::collections::HashSet<usize>,
     /// Last GPU source copied into each aliased host texture in this list.
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
@@ -9305,22 +9302,6 @@ impl HostList {
             self.first_noted();
         }
         first
-    }
-
-    /// Whether the list has asked about `key` since its reset ([`HostList::first_use`]), with nothing noted.
-    pub(crate) fn used_before(&self, key: usize) -> bool {
-        self.deferred().textures.contains(&key)
-    }
-
-    /// The list's own first upload of title texture `resource` found (or made) its staging buffer: the list
-    /// holds that buffer until its reset.
-    pub(crate) fn hold_staging(&self, resource: usize) {
-        self.deferred().staging_held.insert(resource);
-    }
-
-    /// Whether [`HostList::hold_staging`] was said of `resource` since the reset.
-    pub(crate) fn staging_held(&self, resource: usize) -> bool {
-        self.deferred().staging_held.contains(&resource)
     }
 
     /// The list's number for "nothing recorded since may have written title memory" (see the field): while it

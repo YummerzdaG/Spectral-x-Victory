@@ -660,17 +660,22 @@ impl State {
 /// buffer tables change (`crate::shadow::tables_count`), a released resource takes views with it
 /// (`crate::descriptor::views_forgotten`), the table of targets changes (`crate::resource::targets_changed`: an
 /// alias may appear) or the frame count moves on, and every hit looks at those counts again (another thread
-/// changes them at any moment). Never remembered, always made ready whole: an entry written
-/// through (its declaration is a step and ends the open segment of gathered records every time), a texture view
-/// with an alias source, an entry without a view, a texture without a host copy, and a texture the title fills
-/// whose staging buffer this list does not hold (one another list made goes when that list is reset).
+/// changes them at any moment). A remembered texture the title fills stands on the table of staging buffers
+/// too, which has a count of its own ([`Staged`]): a hit under another count looks at the texture's again.
+/// What a copy or a host texture is, the list holds from the entry's first reading on. Never remembered, always
+/// made ready whole: an entry written through (its declaration is a step and ends the open segment of gathered
+/// records every time), a texture view with an alias source, an entry without a view, a texture without a host
+/// copy, and a texture the title fills that has no staging buffer once its upload was asked for.
 ///
 /// What a remembered entry's whole path would still do is note a use (`Shadow::used`, the texture's `used`):
 /// those notes are then from its first use in the list, which holds what it uses until its reset.
 ///
 /// `check`: remembers and counts, and makes every entry ready whole all the same; a remembered entry whose whole
 /// path queues a step, changes a count of the list, notes something for the first time in the list, leaves
-/// another tested-depth answer or finds no view is counted ([`READY`], [`ready_line`]): must read 0.
+/// another tested-depth answer or finds no view is counted ([`READY`], [`ready_line`]): must read 0. The hit's
+/// counts are looked at once more after the whole path: if one moved while it ran, a table changed between the
+/// hit's look and the whole path's own, which is no measure of the hit (with `1` the skip stands for the whole
+/// path a moment before the change); such a comparison is left out and counted apart.
 fn ready_once() -> u8 {
     #[cfg(test)]
     if let Some(mode) = TEST_READY_ONCE.get() {
@@ -740,14 +745,38 @@ const BY_VIEW: u16 = u16::MAX;
 const READY_MOST: usize = 1 << 12;
 
 /// An entry [`State::ready`] remembers: the list's count it stands on when it was made readable
-/// (`HostList::moved` for a texture, `HostList::written` otherwise), and whether making it readable found it
-/// to be of the depth target the draw tests.
+/// (`HostList::moved` for a texture, `HostList::written` otherwise), whether making it readable found it
+/// to be of the depth target the draw tests, and, of a texture the title fills, what says its upload is settled
+/// for the list still.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Made {
     stamp: u64,
     texture: bool,
     depth: bool,
+    staged: Option<Staged>,
 }
+
+/// Of a remembered view of a texture the title fills and the host has not written: the texture, the first level
+/// the view shows, and the count of staging buffers gone (`crate::texture::staging_gone`) read before its upload
+/// was last seen settled (`crate::texture::upload_settled`). Under the same count it is settled still, and the
+/// whole path's upload would return at once; under another, a hit looks again. (The table of staging buffers is
+/// the whole process's: the heap's texture pass takes a buffer out after its own upload, whoever holds it.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Staged {
+    resource: usize,
+    first: u32,
+    gone: u64,
+}
+
+/// Why an entry made readable is not remembered ([`Readied::why`]; the check's warning says it): written
+/// through, an alias source, no host copy and no buffer copy, its upload not settled; and from
+/// [`State::ready`]: no view, a view neither read nor written.
+const WHY_WRITTEN: u8 = 1;
+const WHY_ALIAS: u8 = 2;
+const WHY_NO_COPY: u8 = 3;
+const WHY_UNSETTLED: u8 = 4;
+const WHY_NO_VIEW: u8 = 5;
+const WHY_NO_KIND: u8 = 6;
 
 /// With [`ready_once`]: what a [`State`] remembers of the table entries it made ready in this recording.
 #[derive(Default)]
@@ -770,33 +799,40 @@ impl Ready {
 }
 
 /// What [`readable_as`] did, for [`State::ready`]: whether the same entry made readable again in the list would
-/// do nothing while the list's count stands, whether that count is the textures' (`HostList::moved`), and
-/// whether the view is of the depth target the draw tests.
+/// do nothing while the list's count stands, whether that count is the textures' (`HostList::moved`), whether
+/// the view is of the depth target the draw tests, what a texture the title fills stands on ([`Staged`]), and
+/// why the entry is not remembered if it is not (`WHY_WRITTEN` and the others; 0 if it is).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Readied {
     remember: bool,
     texture: bool,
     depth: bool,
+    staged: Option<Staged>,
+    why: u8,
 }
 
 /// Of [`ready_once`], since the line last took them ([`ready_line`]). 0: entries asked of the memo; 1: found
 /// made ready earlier in their list with nothing changed since; 2: not there (first in their list); 3: there
-/// from before a change of the list; 4: not remembered (written through, an alias source, no view, no host
-/// copy); 5: the title's own slots asked; 6: found mirrored and stamped; 7: times a memo was emptied. With
-/// `check`, remembered entries whose whole path 8: queued a step, 9: changed a count of the list, 10: noted
-/// something for the first time in the list, 11: left another tested-depth answer, 12: found no view or
-/// nothing to remember; 13: slots found mirrored whose mirror found no view.
-static READY: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// from before a change (of the list, of what the memo stands on beside it, of the texture's staging buffer);
+/// 4: not remembered (written through, an alias source, no view, no host copy, an upload not settled); 5: the
+/// title's own slots asked; 6: found mirrored and stamped; 7: times a memo was emptied. With `check`,
+/// remembered entries whose whole path 8: queued a step, 9: changed a count of the list, 10: noted something for
+/// the first time in the list, 11: left another tested-depth answer, 12: found no view or nothing to remember;
+/// 13: slots found mirrored whose mirror found no view. 14: remembered textures the title fills looked at again
+/// because a staging buffer had left the table since. 15 (with `check`): comparisons left out because a count
+/// the hit stands on moved while the whole path ran.
+static READY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 
 /// The differences the check found since the start (counts 8 to 13 of [`READY`]): must stay 0.
 static READY_DIFFERENCES: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    /// This thread's counts for [`READY`] not yet added to it, and its binds since they last were.
-    static READY_TALLY: std::cell::RefCell<([u64; 8], u32)> = const { std::cell::RefCell::new(([0; 8], 0)) };
+    /// This thread's counts for [`READY`] not yet added to it (8 to 13 are counted at once, not here), and its
+    /// binds since they last were.
+    static READY_TALLY: std::cell::RefCell<([u64; 16], u32)> = const { std::cell::RefCell::new(([0; 16], 0)) };
 }
 
-/// One more of count `at` (0 to 7) of [`READY`], kept by the thread until [`ready_counted`].
+/// One more of count `at` (0 to 7, 14, 15) of [`READY`], kept by the thread until [`ready_counted`].
 fn ready_count(at: usize) {
     READY_TALLY.with(|t| t.borrow_mut().0[at] += 1);
 }
@@ -822,8 +858,9 @@ fn ready_counted() {
     });
 }
 
-/// The check found a difference of kind `at` (8 to 13 of [`READY`]): counted at once, the first few said.
-fn ready_differs(at: usize, record: u64, kind: u16) {
+/// The check found a difference of kind `at` (8 to 13 of [`READY`]): counted at once, the first few said, with
+/// why the whole path would not remember the entry (`WHY_ALIAS` and the others; 0 where that is not the kind).
+fn ready_differs(at: usize, record: u64, kind: u16, why: u8) {
     #[cfg(test)]
     READY_DIFFERED.with(|d| {
         let mut counts = d.get();
@@ -836,7 +873,8 @@ fn ready_differs(at: usize, record: u64, kind: u16) {
             difference = at,
             record = format_args!("{record:#x}"),
             kind,
-            "VICTORY_READY_ONCE=check: an entry remembered as made ready was not (8 a step queued, 9 a count of the list changed, 10 a first note, 11 the tested depth, 12 no view or nothing to remember, 13 a slot's mirror)"
+            why,
+            "VICTORY_READY_ONCE=check: an entry remembered as made ready was not (8 a step queued, 9 a count of the list changed, 10 a first note, 11 the tested depth, 12 no view or nothing to remember, 13 a slot's mirror; why, of 12: 2 an alias source, 3 no host copy and no buffer copy, 4 its upload not settled, 5 no view, 6 a view neither read nor written)"
         );
     }
 }
@@ -850,7 +888,7 @@ thread_local! {
 /// Tests: this thread's counts 0 to 7 of [`READY`] so far.
 #[cfg(test)]
 pub(crate) fn ready_tallied() -> [u64; 8] {
-    READY_TALLY.with(|t| t.borrow().0)
+    READY_TALLY.with(|t| std::array::from_fn(|i| t.borrow().0[i]))
 }
 
 /// Tests: the differences the check found on this thread so far, by kind (8 to 13 of [`READY`]).
@@ -883,10 +921,13 @@ pub(crate) fn ready_line(frames: f64) {
     tracing::info!(
         "table entries made ready once a list (VICTORY_READY_ONCE={}), per frame (a thread's counts join after 64 of its binds): {:.0} entries \
          asked, {:.0} of them made ready earlier in their list with nothing changed since ({:.1} %; {}), {:.0} first in their list, {:.0} from \
-         before a change of the list, {:.0} not remembered (written through, an alias source, no view, no host copy); the title's own slots: \
+         before a change (of the list, of a table beside it, of a staging buffer), {:.0} not remembered (written through, an alias source, no \
+         view, no host copy, an upload not settled); the title's own slots: \
          {:.0} asked, {:.0} mirrored and stamped already; memos emptied {:.1} times (the buffer tables, a view forgotten, the targets, the \
          frame, their size); differences the check found since the start: {} (must be 0), of them in this line's time: a step queued {}, a \
-         count of the list changed {}, a first note {}, another tested-depth answer {}, no view or nothing to remember {}, a slot's mirror {}",
+         count of the list changed {}, a first note {}, another tested-depth answer {}, no view or nothing to remember {}, a slot's mirror {}; \
+         per frame again: {:.0} remembered textures looked at again after a staging buffer left; {:.1} comparisons a table change crossed, \
+         left out of the check",
         if mode == 2 { "check" } else { "1" },
         per(c[0]),
         per(c[1]),
@@ -905,6 +946,8 @@ pub(crate) fn ready_line(frames: f64) {
         c[11],
         c[12],
         c[13],
+        per(c[14]),
+        per(c[15]),
     );
 }
 
@@ -4394,6 +4437,15 @@ impl State {
         ready_counted();
     }
 
+    /// With `check`, after the whole path of a hit ran: whether everything the hit stood on beside the list is
+    /// what it was at the hit's look (`gone`: the count of staging buffers gone it read, for a texture the title
+    /// fills). If not, a table changed while the whole path ran, and what that did is no measure of the hit:
+    /// with `1` the skip stands for the whole path at the moment of the look. Every count is added to with its
+    /// table's lock held, so a whole path that found a table changed finds the count changed after it.
+    fn ready_stood(&self, gone: Option<u64>) -> bool {
+        ready_world() == self.ready.world && gone.is_none_or(|gone| crate::texture::staging_gone() == gone)
+    }
+
     /// Makes the table entry at `handle` readable as `kind` ([`readable`]; `None`: as its view says,
     /// [`view_kind`]): its view is `known`, or looked up here. With [`ready_once`], not again if this recording
     /// made the same entry readable and the list's count it stands on is what it was then. False if there is
@@ -4432,14 +4484,32 @@ impl State {
         let key = (record, code, tested);
         ready_count(0);
         let found = self.ready.views.get(&key).copied();
-        // The list's count as it was, and the world as it was when this call began: another thread makes a
-        // window of title memory at any moment, and the same ask then finds another host copy (the check found
-        // it in the game: a remembered buffer view whose whole path queued a refresh, five times in four
-        // minutes). The counts are looked at again at every hit, as a thread's remembered lookups are
-        // (`crate::shadow` `lookup`).
-        let hit = found
+        // A hit: the list's count is what it was, and so is everything the answer stands on beside the list,
+        // looked at again NOW, as a thread's remembered lookups are (`crate::shadow` `lookup`). Another thread
+        // changes the tables at any moment; looked at once, at the start of the call, a change after that look
+        // left a remembered buffer view whose whole path found another copy and queued its refresh (the check
+        // in the game: five times in four minutes).
+        let mut hit = found
             .filter(|made| made.stamp == if made.texture { list.moved() } else { list.written() })
             .filter(|_| ready_world() == self.ready.world);
+        // A texture the title fills ([`Staged`]): settled still under the same count of staging buffers gone;
+        // under another, the table is looked at again (the count is read first: a buffer that leaves after it
+        // is seen at the entry's next reading).
+        let mut gone = None;
+        if let Some(Made { staged: Some(staged), .. }) = hit {
+            let now = crate::texture::staging_gone();
+            gone = Some(now);
+            if now != staged.gone {
+                ready_count(14);
+                if crate::texture::upload_settled(staged.resource as This, staged.first) {
+                    if let Some(made) = self.ready.views.get_mut(&key) {
+                        made.staged = Some(Staged { gone: now, ..staged });
+                    }
+                } else {
+                    hit = None;
+                }
+            }
+        }
         match (found, hit) {
             (_, Some(_)) => ready_count(1),
             (None, None) => ready_count(2),
@@ -4464,7 +4534,11 @@ impl State {
         let kind = view.and_then(|view| kind.or_else(|| view_kind(view)));
         let (Some(view), Some(kind)) = (view, kind) else {
             if hit.is_some() {
-                ready_differs(12, record, code);
+                if self.ready_stood(gone) {
+                    ready_differs(12, record, code, if view.is_none() { WHY_NO_VIEW } else { WHY_NO_KIND });
+                } else {
+                    ready_count(15);
+                }
             }
             self.ready.views.remove(&key);
             return false;
@@ -4473,20 +4547,25 @@ impl State {
         let before = hit.map(|_| (list.steps(), list.written(), list.moved(), list.firsts()));
         let did = readable_as(list, kind, view);
         if let (Some(made), Some((steps, written, moved, firsts))) = (hit, before) {
-            if list.steps() != steps {
-                ready_differs(8, record, code);
-            }
-            if list.written() != written || list.moved() != moved {
-                ready_differs(9, record, code);
-            }
-            if list.firsts() != firsts {
-                ready_differs(10, record, code);
-            }
-            if did.depth != made.depth {
-                ready_differs(11, record, code);
-            }
-            if !did.remember {
-                ready_differs(12, record, code);
+            if !self.ready_stood(gone) {
+                // A table changed while the whole path ran: what it did is no measure of the hit.
+                ready_count(15);
+            } else {
+                if list.steps() != steps {
+                    ready_differs(8, record, code, 0);
+                }
+                if list.written() != written || list.moved() != moved {
+                    ready_differs(9, record, code, 0);
+                }
+                if list.firsts() != firsts {
+                    ready_differs(10, record, code, 0);
+                }
+                if did.depth != made.depth {
+                    ready_differs(11, record, code, 0);
+                }
+                if !did.remember {
+                    ready_differs(12, record, code, did.why);
+                }
             }
         }
         if did.remember {
@@ -4496,7 +4575,7 @@ impl State {
             }
             // (The count as it is now: what making this entry readable changed itself, it has done.)
             let stamp = if did.texture { list.moved() } else { list.written() };
-            self.ready.views.insert(key, Made { stamp, texture: did.texture, depth: did.depth });
+            self.ready.views.insert(key, Made { stamp, texture: did.texture, depth: did.depth, staged: did.staged });
         } else {
             self.ready.views.remove(&key);
             ready_count(4);
@@ -4547,7 +4626,11 @@ impl State {
         }
         let Some(view) = host.mirror(index, handle, true) else {
             if done {
-                ready_differs(13, record, kind_code(u.kind));
+                if self.ready_stood(None) {
+                    ready_differs(13, record, kind_code(u.kind), 0);
+                } else {
+                    ready_count(15);
+                }
             }
             self.ready.slots.remove(&slot);
             return;
@@ -5636,7 +5719,8 @@ fn readable_as(list: &HostList, kind: ResourceType, view: &View) -> Readied {
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
     // (An entry written through is made ready whole every time: [`ready_once`].)
-    let mut did = Readied { remember: kind != ResourceType::Uav, texture: false, depth: false };
+    let written = kind == ResourceType::Uav;
+    let mut did = Readied { remember: !written, why: if written { WHY_WRITTEN } else { 0 }, ..Readied::default() };
     let copy = crate::descriptor::host::buffer_copy(view);
     let copied = copy.is_some();
     // Buffer views read title memory: their range is copied at submission;
@@ -5676,9 +5760,13 @@ fn readable_as(list: &HostList, kind: ResourceType, view: &View) -> Readied {
             // was brought up to date above.
             if host.is_some() {
                 did.texture = true;
-                did.remember &= !source;
-            } else if !copied {
+                if source && did.remember {
+                    did.remember = false;
+                    did.why = WHY_ALIAS;
+                }
+            } else if !copied && did.remember {
                 did.remember = false;
+                did.why = WHY_NO_COPY;
             }
             if let Some(t) = host
                 && crate::texture::title_written(t)
@@ -5688,24 +5776,22 @@ fn readable_as(list: &HostList, kind: ResourceType, view: &View) -> Readied {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
-                // (With [`ready_once`]) Whether the upload below is the list's first of this texture: it then
-                // leaves the list holding the texture's staging buffer, which cannot go while the list does.
+                // (With [`ready_once`]) The count of staging buffers gone, read before the upload is asked
+                // about: a buffer that leaves the table after this is seen at the entry's next reading.
                 let asks = did.remember && ready_once() != 0;
-                let first_here = asks && !list.used_before(*resource);
+                let gone = if asks { crate::texture::staging_gone() } else { 0 };
                 crate::texture::upload_from(list, *resource as This, t, first);
-                // Remembered only once its upload is settled for THIS list: the host wrote the texture, or the
-                // list holds its staging buffer. A staging buffer another list made goes when that list is
-                // reset, and the next draw here must stage the texture again (the check found it in the game:
-                // a remembered texture whose whole path found no staging buffer and could make none); one that
-                // could not be made yet is asked for again by the next draw.
+                // Remembered only with its upload settled: the next reading's upload then returns at once,
+                // for as long as no staging buffer leaves the table ([`Staged`]; the host's own writing of a
+                // texture stays for its life). A texture that gets no staging buffer is asked for again by the
+                // next draw.
                 if asks {
-                    let held = crate::texture::host_wrote(*resource)
-                        || ((first_here || list.staging_held(*resource))
-                            && crate::texture::upload_settled(*resource as This, first));
-                    if held && first_here {
-                        list.hold_staging(*resource);
+                    if !crate::texture::upload_settled(*resource as This, first) {
+                        did.remember = false;
+                        did.why = WHY_UNSETTLED;
+                    } else if !crate::texture::host_wrote(*resource) {
+                        did.staged = Some(Staged { resource: *resource, first, gone });
                     }
-                    did.remember = held;
                 }
             }
             // A depth texture shaders also write: what they wrote, first.

@@ -2514,10 +2514,10 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            // Counted with the table's lock held, as where a target leaves: who finds the new target (under the
+            // lock, [`alias_of`]) reads the new count after it.
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            targets.insert(resource.data() as u64, at);
             TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         if !lazy() {
@@ -4588,6 +4588,102 @@ float4 lit() : SV_Target { return 1.0; }
         let forgotten = crate::descriptor::views_forgotten();
         assert_eq!(resource_release(image), 0);
         assert_ne!(crate::descriptor::views_forgotten(), forgotten, "a released resource took its view with it");
+        slot::<Release>(h, 0x10)(h);
+    }
+
+    /// With `VICTORY_READY_ONCE`: a remembered texture the title fills stands on its staging buffer, which is the
+    /// whole process's: the heap's texture pass takes it out of the table after its own upload, whoever holds
+    /// it (`crate::texture::unstage`). The entry's next reading is then made ready whole, and the texture is
+    /// staged and uploaded again, as without the switch. Before, the entry was found made ready and the texture
+    /// was left as it was. (The check in the game found that table changed during a reading, between its two
+    /// looks: "nothing to remember", three times in four minutes of ck39. One thread cannot stage a change
+    /// during a reading; this is the same change a moment earlier, which the memo answered as wrongly.)
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_whose_staging_buffer_left_is_made_ready_again() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let mut image = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &texture(4, 4, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        let h = crate::descriptor::test_view_heap(4);
+        let title = crate::descriptor::heap(h);
+        let (first, second) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        crate::descriptor::create_srv(null, image, null.cast(), second);
+        let entry = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let list = host.new_list().expect("a host list");
+        crate::draw::TEST_READY_ONCE.set(Some(1));
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(false, 1, first);
+        let bind = |state: &mut crate::draw::State| {
+            let world = crate::draw::ready_world();
+            let before = crate::draw::ready_tallied();
+            state.tables(&list, &[entry], &[], &[], false, &[], &mut Vec::new());
+            let after = crate::draw::ready_tallied();
+            let counts: [u64; 8] = std::array::from_fn(|i| after[i] - before[i]);
+            (counts, crate::draw::ready_world() == world)
+        };
+        // Made ready: its host copy made, staged for its upload.
+        let mut world = crate::draw::ready_world();
+        for _ in 0..8 {
+            bind(&mut state);
+            let now = crate::draw::ready_world();
+            if now == world {
+                break;
+            }
+            world = now;
+        }
+        assert!(crate::texture::is_staged(image), "the draw staged the texture for its upload");
+        // Found made ready: nothing more is recorded.
+        let (steps, moved) = (list.steps(), list.moved());
+        let (counts, stable) = bind(&mut state);
+        assert_eq!((list.steps(), list.moved()), (steps, moved));
+        if stable {
+            assert_eq!(counts[..2], [1, 1], "asked, found made ready");
+        }
+        // Its staging buffer leaves the table, as after the heap pass's own upload of the texture.
+        crate::texture::unstage(image);
+        assert!(!crate::texture::is_staged(image));
+        let (counts, stable) = bind(&mut state);
+        assert!(crate::texture::is_staged(image), "made ready whole: staged again for its upload");
+        assert_ne!(list.moved(), moved, "and uploaded again by this list (its state went to the copy's and back)");
+        if stable {
+            assert_eq!(counts[..4], [1, 0, 0, 1], "asked; remembered from before the buffer left, so not found");
+        }
+        // Remembered again from there.
+        let (steps, moved) = (list.steps(), list.moved());
+        let (counts, stable) = bind(&mut state);
+        assert_eq!((list.steps(), list.moved()), (steps, moved));
+        if stable {
+            assert_eq!(counts[..2], [1, 1]);
+        }
+        // With the check, the same: looked at again, made ready whole, and nothing counted as a difference.
+        crate::draw::TEST_READY_ONCE.set(Some(2));
+        let differed = crate::draw::ready_differed();
+        bind(&mut state);
+        crate::texture::unstage(image);
+        bind(&mut state);
+        assert!(crate::texture::is_staged(image));
+        bind(&mut state);
+        assert_eq!(crate::draw::ready_differed(), differed, "the check finds nothing: no hit was taken from memory");
+        crate::draw::TEST_READY_ONCE.set(None);
+        drop(state);
+        assert_eq!(resource_release(image), 0);
         slot::<Release>(h, 0x10)(h);
     }
 }

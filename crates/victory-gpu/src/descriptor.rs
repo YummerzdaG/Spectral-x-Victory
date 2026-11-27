@@ -2206,6 +2206,80 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }
 
+    /// With `VICTORY_READY_ONCE`: a remembered entry stands on the buffer tables as they are when it is READ,
+    /// not as they were when the call began. Here the first entry of a call is new, and making it makes a window
+    /// of title memory: the tables change inside the call. The second entry, remembered from the calls before,
+    /// is then made ready whole. Before, the count was looked at once a call and the second entry was found
+    /// made ready. (In the game another thread changes the tables inside a call and the same view then finds
+    /// another host copy: the check counted five such entries, "a step queued", in four minutes of ck39.)
+    #[cfg(windows)]
+    #[test]
+    fn a_table_change_inside_a_call_ends_what_was_remembered() {
+        use victory_shader::UsedResource;
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let memory = [0u64; 64];
+        let (h, first, entry) = table_of_a_buffer_view(&memory);
+        // A second view, in slot 2: 64 values at the start of a buffer of 9 MiB elsewhere. The window of such a
+        // buffer is three or four cells, which nothing else here asks for: it is made at the view's first use.
+        let far = vec![0u8; 16 << 20];
+        let address = far.as_ptr() as u64;
+        let resource = [1, 0, 0, 0, 9 << 20, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let mut words = [0u32; 16];
+        words[..10].copy_from_slice(&[41, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+        words[10] = address as u32;
+        words[11] = (address >> 32) as u32;
+        create_placed_srv(std::ptr::null(), &resource, &words, heap(h).handle(2).unwrap());
+        let other = UsedResource {
+            table_offset_dwords: 16,
+            ..entry
+        };
+        let list = device.new_list().expect("a host list");
+        crate::draw::TEST_READY_ONCE.set(Some(1));
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(true, 1, first);
+        let bind = |state: &mut crate::draw::State, entries: &[UsedResource]| {
+            let before = crate::draw::ready_tallied();
+            state.tables(&list, entries, &[], &[], true, &[], &mut Vec::new());
+            let after = crate::draw::ready_tallied();
+            std::array::from_fn::<u64, 8, _>(|i| after[i] - before[i])
+        };
+        // The first view alone, until it is found made ready.
+        settled(|| {
+            bind(&mut state, &[entry]);
+        });
+        let quiet = crate::draw::ready_world();
+        let counts = bind(&mut state, &[entry]);
+        // (Held only while nothing else in the process changed what the memo stands on meanwhile.)
+        let remembered = crate::draw::ready_world() == quiet && counts == [1, 1, 0, 0, 0, 1, 1, 0];
+        // Both: the new view first. Making it makes its window, inside the call.
+        let (steps, tables) = (list.steps(), crate::shadow::tables_count());
+        let counts = bind(&mut state, &[other, entry]);
+        assert_ne!(crate::shadow::tables_count(), tables, "the new view's window was made inside the call");
+        assert_eq!(counts[1], 0, "nothing is found made ready once the tables changed inside the call");
+        assert_eq!(list.steps(), steps + 1, "the new view's refresh; the list has the other's already");
+        if remembered {
+            assert_eq!(counts[..4], [2, 0, 1, 1], "the new entry is first in its list; the other is from before a change");
+            assert_eq!(counts[5..7], [2, 0], "both slots asked; neither taken as mirrored and stamped");
+        }
+        // From the next call on the memo stands on the tables as they now are.
+        let steps = list.steps();
+        settled(|| {
+            bind(&mut state, &[other, entry]);
+        });
+        let quiet = crate::draw::ready_world();
+        let counts = bind(&mut state, &[other, entry]);
+        assert_eq!(list.steps(), steps);
+        if crate::draw::ready_world() == quiet {
+            assert_eq!(counts, [2, 2, 0, 0, 0, 2, 2, 0], "both asked, both found; both slots");
+        }
+        crate::draw::TEST_READY_ONCE.set(None);
+        drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
     /// What `VICTORY_READY_ONCE` goes by: a list's two counts are numbers no other list has, a first use is a
     /// first note and changes neither, and a title copy changes the one a refreshed range stands on.
     #[cfg(windows)]
