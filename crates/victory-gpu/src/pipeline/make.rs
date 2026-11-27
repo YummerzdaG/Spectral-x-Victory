@@ -716,6 +716,8 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+    #[cfg(feature = "diagnostics")]
+    crate::chain::waited(crate::chain::PIPELINES, started.elapsed().as_nanos() as u64);
 }
 
 const NOT_QUEUED: u8 = 0;

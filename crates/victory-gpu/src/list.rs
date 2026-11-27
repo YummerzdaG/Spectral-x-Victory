@@ -127,6 +127,17 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// For `crate::chain`: the list's closes and resets so far. A thread that recorded into the list before one
+    /// of them begins a new segment after it, whichever thread closed or reset it.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    closes: std::sync::atomic::AtomicU32,
+}
+
+/// For `crate::chain`: a list's closes and resets so far.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn closes<'a>(this: This) -> &'a std::sync::atomic::AtomicU32 {
+    // SAFETY: the title passes one of our lists.
+    unsafe { &(*this.cast::<List>()).closes }
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -146,9 +157,13 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let chain = crate::chain::enter(this as usize, closes(this).load(std::sync::atomic::Ordering::Relaxed));
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(feature = "diagnostics")]
+    crate::chain::leave(this as usize, chain);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
     #[cfg(feature = "diagnostics")]
@@ -601,6 +616,8 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(all(windows, feature = "diagnostics"))]
+        closes: std::sync::atomic::AtomicU32::new(0),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -632,9 +649,30 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
+        #[cfg(feature = "diagnostics")]
+        let chain = crate::chain::enter(this as usize, closes(this).load(std::sync::atomic::Ordering::Relaxed));
         host.close();
+        // The recording's last call: its segment ends here (`crate::chain`).
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::chain::leave(this as usize, chain);
+            closes(this).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     S_OK
+}
+
+/// For `crate::chain`: the first pipeline, by name, that a list being submitted binds (over its parts), and how
+/// many parts it was cut into.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn chain_name(this: This) -> (Option<String>, u32) {
+    if this.is_null() {
+        return (None, 0);
+    }
+    // SAFETY: one of our lists, closed and being submitted: nothing records into it.
+    let list = unsafe { &*this.cast::<List>() };
+    let first = list.earlier.iter().map(|part| &part.host).chain(list.host.iter()).filter_map(|host| host.first_pipeline()).min();
+    (first, list.earlier.len() as u32 + 1)
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
@@ -664,6 +702,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         host.reset();
         state.reset(pipeline);
     });
+    // A reset is no part of a recording (`crate::chain`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::chain::reset_called(this as usize);
+        closes(this).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     #[cfg(not(windows))]
     let _ = (this, pipeline);
     S_OK
@@ -1768,6 +1812,8 @@ mod state {
 
 fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::chain::work();
 }
 
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
@@ -1847,6 +1893,8 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::chain::work();
 }
 #[cfg(not(windows))]
 extern "system" fn dispatch(_: This) {

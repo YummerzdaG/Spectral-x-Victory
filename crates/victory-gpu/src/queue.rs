@@ -893,9 +893,14 @@ fn release_held_now(all: bool) {
                     }
                     Held::Present(texture, state, frame) => {
                         let show = || {
+                            // Everything the title submitted for the frame is with the card (`crate::chain`).
+                            #[cfg(feature = "diagnostics")]
+                            crate::chain::shows(frame);
                             if let Some(host) = crate::host::host() {
                                 let _ = host.present(&texture, state, frame);
                             }
+                            #[cfg(feature = "diagnostics")]
+                            crate::chain::shown(frame);
                         };
                         if all {
                             show();
@@ -1050,6 +1055,9 @@ fn execute_now(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Which lists a frame is made of, before their host sides are taken (`crate::chain`).
+        #[cfg(feature = "diagnostics")]
+        crate::chain::submitted(if this.is_null() { 9 } else { queue(this).kind }, lists);
         if cuts() && !this.is_null() {
             submit_cut(this, lists);
             return;
@@ -1296,6 +1304,10 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    // The title's present call ends a frame of the recording (`crate::chain`): the frame's number is the one
+    // `present_now` gives it.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::chain::presented(FRAMES.load(Ordering::Relaxed) + 1);
     #[cfg(windows)]
     let presenting = std::time::Instant::now();
     let hr = present_now(this, planes, plane_parameters);
@@ -1409,7 +1421,11 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
         const COPY_SOURCE: u32 = 0x800;
         let state = crate::resource::host_transition(resource, COPY_SOURCE)
             .map_or(COPY_SOURCE, |(_, before)| before);
+        #[cfg(feature = "diagnostics")]
+        crate::chain::shows(frame);
         let shown = host.present(texture, state, frame);
+        #[cfg(feature = "diagnostics")]
+        crate::chain::shown(frame);
         crate::resource::host_transition(resource, state);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, state, shown);

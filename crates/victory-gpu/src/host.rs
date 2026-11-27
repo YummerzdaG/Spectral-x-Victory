@@ -8907,6 +8907,12 @@ impl HostList {
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// For `crate::chain`: the first pipeline the list binds, in the order of the names.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn first_pipeline(&self) -> Option<String> {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().next().cloned()
+    }
+
     /// Notes a pipeline the list binds; called where it is bound.
     pub(crate) fn used_pipeline(&self, name: &str) {
         {

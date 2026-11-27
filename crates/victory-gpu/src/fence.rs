@@ -239,6 +239,8 @@ pub(crate) mod pace {
                     N[8].fetch_add(1, Ordering::Relaxed);
                     N[9].fetch_add(at.elapsed().as_micros() as u64, Ordering::Relaxed);
                     N[10].fetch_add(frame.saturating_sub(called), Ordering::Relaxed);
+                    // (Signalled while the title submitted the frame after the `called` it had presented.)
+                    crate::chain::fence_set(called + 1, at.elapsed());
                     if detail_now() || SAID.fetch_add(1, Ordering::Relaxed) < 48 {
                         tracing::info!(
                             "pace: fence {fence:?} is set to {v}, {:.1} ms after the title's Signal for it (called in frame {called}, set in frame {frame})",

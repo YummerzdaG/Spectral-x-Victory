@@ -3013,6 +3013,7 @@ impl HostHeap {
                 let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
                 add(C::HeapLockWaits, 1);
                 add(C::HeapLockNs, started.elapsed().as_nanos() as u64);
+                crate::chain::waited(crate::chain::HEAP_LOCK, started.elapsed().as_nanos() as u64);
                 made
             }
         }
