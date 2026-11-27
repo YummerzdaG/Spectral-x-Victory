@@ -93,6 +93,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
 }
 
+/// Whether a run never makes a pipeline of `shaders`: it is left out
+/// ([`left_out`]) or its building is denied ([`denied`]). For the pipelines
+/// made ahead of a run (`super::known::make`), which are these or none.
+pub(super) fn never_made(shaders: &[Arc<Shader>]) -> bool {
+    left_out(shaders).is_some() || denied(shaders).is_some()
+}
+
 /// Whether some compute shader of `shaders` holds `name`.
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
@@ -386,7 +393,11 @@ fn variant<'a>(p: &'a Arc<Pending>, g: &GraphicsState, bound: &TargetFormats) ->
                 so_far,
                 "a pipeline is made again for the render target formats bound at its draw (eight render targets, then depth; VICTORY_TARGET_VARIANTS=0: the draw goes out with the title's pipeline)"
             );
-            Arc::new(Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound)))))
+            let made = Pending::new(p.shaders.clone(), Some(Box::new(g.with_formats(bound))));
+            // Written down like a pipeline the title created
+            // (VICTORY_PIPELINE_BOOK=1): only this draw knows its formats.
+            super::known::note(made.key(), &made.shaders, made.graphics.as_deref());
+            Arc::new(made)
         });
         // (A state made for `bound` declares exactly `bound`.)
         if next.formats == *bound {
@@ -812,9 +823,12 @@ static WORLD: AtomicBool = AtomicBool::new(false);
 /// draws is the world's (menus run about ten).
 pub(crate) fn frame_drew(drawn: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    if drawn.saturating_sub(LAST.swap(drawn, Ordering::Relaxed)) >= 60 {
+    let drew = drawn.saturating_sub(LAST.swap(drawn, Ordering::Relaxed));
+    if drew >= 60 {
         WORLD.store(true, Ordering::Relaxed);
     }
+    // What the driver builds from the world's first frame on is counted.
+    super::library::frame_drew(drew);
 }
 
 /// Starts the workers (half the logical processors, 2 to 8) on first use.
@@ -884,6 +898,21 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a run leaves out is not made ahead of it either
+    /// (`super::known::make` asks this before the driver is asked).
+    #[test]
+    fn what_a_run_leaves_out_is_never_made() {
+        // (Neither VICTORY_RT_RESOLVE nor VICTORY_BVH_BUILDER is set here.)
+        let resolve = super::super::shader("compute", b"a container that names CS_RaytracingResolve_Standard in it");
+        let plain = super::super::shader("compute", b"a container that names CS_Tonemap in it");
+        // The name counts in a compute shader only.
+        let pixel = super::super::shader("pixel", b"a pixel container with CS_RaytracingResolve in it");
+        assert!(never_made(&[resolve]));
+        assert!(!never_made(&[plain]));
+        assert!(!never_made(&[pixel]));
+        assert!(!never_made(&[]));
+    }
 
     #[test]
     fn a_panicking_pipeline_is_refused_and_the_worker_continues() {

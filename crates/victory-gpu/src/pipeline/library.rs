@@ -79,6 +79,167 @@ pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
+/// A process of `victory make-pipelines` (`super::known`): what it makes
+/// goes into a library of its own, begun empty, and from there into a file
+/// of the ones made ahead (`super::ahead`). It neither reads nor writes the
+/// runs' library and early list.
+static MAKES_AHEAD: AtomicBool = AtomicBool::new(false);
+/// The names such a process has stored.
+static STORED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// From now on this process makes pipelines ahead ([`MAKES_AHEAD`]). Before
+/// the first pipeline.
+pub(super) fn make_ahead() {
+    MAKES_AHEAD.store(true, Ordering::Relaxed);
+}
+
+pub(super) fn makes_ahead() -> bool {
+    MAKES_AHEAD.load(Ordering::Relaxed)
+}
+
+/// (A process that makes pipelines ahead.) Writes the pipelines made so far
+/// as file `number` of `dir` (`super::ahead::write`): how many, and the
+/// file's bytes. With none made no file is written.
+pub(super) fn keep_ahead(dir: &std::path::Path, number: u32) -> std::io::Result<(usize, usize)> {
+    let Some(library) = library() else {
+        return Err(std::io::Error::other("no host pipeline library"));
+    };
+    // No store while the library is written out.
+    let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
+    let names = STORED.lock().unwrap_or_else(|e| e.into_inner());
+    if names.is_empty() {
+        return Ok((0, 0));
+    }
+    let bytes = super::ahead::write(dir, number, &library.library, &names)?;
+    Ok((names.len(), bytes))
+}
+
+/// Host pipelines since the world's first frame (the first frame of 500
+/// draws or more, as `crate::capture` and `crate::shot` count it): on a
+/// primed cache the driver builds none of them.
+struct World {
+    began: AtomicBool,
+    /// Built by the driver since: graphics, compute.
+    built: [AtomicU64; 2],
+    /// What the last line said of `built` (both together), and when it was
+    /// said (`crate::host::now_ms`).
+    said: [AtomicU64; 2],
+}
+
+impl World {
+    const fn new() -> World {
+        World {
+            began: AtomicBool::new(false),
+            built: [const { AtomicU64::new(0) }; 2],
+            said: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+
+    /// The world's first frame, at `now_ms`; whether this call was the first.
+    fn begin(&self, now_ms: u64) -> bool {
+        if self.began.swap(true, Ordering::Relaxed) {
+            return false;
+        }
+        self.said[1].store(now_ms, Ordering::Relaxed);
+        true
+    }
+
+    /// The driver built a pipeline: how many it has built since the world's
+    /// first frame (`None` before it).
+    fn built(&self, compute: bool) -> Option<u64> {
+        if !self.began.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.built[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
+        Some(self.counts().iter().sum())
+    }
+
+    fn counts(&self) -> [u64; 2] {
+        [0, 1].map(|i| self.built[i].load(Ordering::Relaxed))
+    }
+
+    /// Whether a line is due at `now_ms`: the count has changed since the
+    /// last one and five seconds have passed, or `now` (the run's end). The
+    /// counts to say; the line counts as said.
+    fn due(&self, now_ms: u64, now: bool) -> Option<[u64; 2]> {
+        const EVERY_MS: u64 = 5000;
+        if !self.began.load(Ordering::Relaxed) {
+            return None;
+        }
+        let counts = self.counts();
+        let total: u64 = counts.iter().sum();
+        if !now
+            && (total == self.said[0].load(Ordering::Relaxed)
+                || now_ms < self.said[1].load(Ordering::Relaxed) + EVERY_MS)
+        {
+            return None;
+        }
+        self.said[0].store(total, Ordering::Relaxed);
+        self.said[1].store(now_ms, Ordering::Relaxed);
+        Some(counts)
+    }
+}
+
+static WORLD: World = World::new();
+/// At the world's first frame: pipelines built, loaded, and what
+/// `super::ahead::counts` said.
+static BEFORE: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// At every present, with the draws the frame ran (`super::make::frame_drew`):
+/// the world's first frame begins the count, and its line is said when due.
+pub(super) fn frame_drew(drew: u64) {
+    const WORLD_DRAWS: u64 = 500;
+    if !WORLD.began.load(Ordering::Relaxed) {
+        if drew < WORLD_DRAWS || !WORLD.begin(crate::host::now_ms()) {
+            return;
+        }
+        let ahead = super::ahead::counts();
+        let now = [MADE.load(Ordering::Relaxed), LOADED.load(Ordering::Relaxed), ahead[0], ahead[1], ahead[2], ahead[3]];
+        for (kept, now) in BEFORE.iter().zip(now) {
+            kept.store(now, Ordering::Relaxed);
+        }
+        tracing::info!(
+            built = now[0],
+            loaded = now[1],
+            loaded_ahead = now[2],
+            waiting = super::make::waiting(),
+            "host pipelines at the world's first frame (the first of 500 draws or more)"
+        );
+        return;
+    }
+    world_line(false);
+}
+
+/// The line of what the driver built since the world's first frame, if one
+/// is due ([`World::due`]; `now`: the run's end).
+pub(super) fn world_line(now: bool) {
+    let Some([graphics, compute]) = WORLD.due(crate::host::now_ms(), now) else { return };
+    let ahead = super::ahead::counts();
+    let since = |i: usize, now: u64| now.saturating_sub(BEFORE[i].load(Ordering::Relaxed));
+    tracing::info!(
+        built_graphics = graphics,
+        built_compute = compute,
+        loaded = since(1, LOADED.load(Ordering::Relaxed)),
+        loaded_ahead = since(2, ahead[0]),
+        ahead_refused = since(3, ahead[1]),
+        ahead_checked = since(4, ahead[2]),
+        ahead_absent = since(5, ahead[3]),
+        "host pipelines since the world's first frame (built: by the driver, 0 and 0 on a primed cache)"
+    );
+}
+
+/// The driver built the pipeline this thread is at ([`label`]), in `ms`:
+/// counted, and named in the log if the world has begun (the first 64, then
+/// every power of two).
+fn built(ms: f64) {
+    MADE.fetch_add(1, Ordering::Relaxed);
+    let Some(n) = WORLD.built(COMPUTE.with(std::cell::Cell::get)) else { return };
+    if n <= 64 || n.is_power_of_two() {
+        let pipeline = LABEL.with(|l| l.borrow().clone());
+        tracing::info!(n, ms = ms.round() as u64, %pipeline, "a host pipeline built by the driver after the world's first frame");
+    }
+}
+
 /// Whether the library's file is mapped ([`Blob`]) and saved through a
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
@@ -97,7 +258,7 @@ fn holds() -> bool {
 
 /// A whole file mapped into memory: read-only (the library's file) or
 /// writable (the file a save fills). Unmapped when dropped.
-struct Mapped {
+pub(super) struct Mapped {
     at: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
     /// The file, for a mapping made by [`Mapped::open`] ([`holds`]): open
@@ -141,7 +302,7 @@ impl Mapped {
 
     /// The file at `path`, mapped for reading; `None` if it is not there,
     /// is empty or cannot be mapped.
-    fn open(path: &std::path::Path) -> Option<Mapped> {
+    pub(super) fn open(path: &std::path::Path) -> Option<Mapped> {
         Mapped::open_holding(path, holds())
     }
 
@@ -174,7 +335,7 @@ impl Mapped {
         Mapped::map(&file, len, true)
     }
 
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> &[u8] {
         // SAFETY: the view holds `len` readable bytes until dropped.
         unsafe { std::slice::from_raw_parts(self.at.Value.cast(), self.len) }
     }
@@ -255,17 +416,21 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether it is a compute pipeline ([`World`]'s counts).
+    static COMPUTE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Names the pipeline this thread makes next.
-pub(crate) fn label(text: String) {
+/// Names the pipeline this thread makes next, and says whether it is a
+/// compute pipeline.
+pub(crate) fn label(text: String, compute: bool) {
     LABEL.with(|l| *l.borrow_mut() = text);
+    COMPUTE.with(|c| c.set(compute));
 }
 
 /// A library call of this thread, listed in [`CALLS`] until dropped.
-struct Call(u32, u64);
+pub(super) struct Call(u32, u64);
 
-fn call(what: &'static str, name: &str) -> Call {
+pub(super) fn call(what: &'static str, name: &str) -> Call {
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
     CALLS
@@ -422,7 +587,7 @@ unsafe impl Sync for Library {}
 /// wait for each other (the host's one exception to the library's thread
 /// safety: such a load may change that pipeline's entry). Names share 64
 /// locks, so two different names seldom wait.
-fn same_name(name: &str) -> MutexGuard<'static, ()> {
+pub(super) fn same_name(name: &str) -> MutexGuard<'static, ()> {
     static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
@@ -513,7 +678,8 @@ fn library() -> Option<&'static Library> {
             // were stored under, before the library is read.
             crate::sampler_order::start(&crate::host::host()?.device);
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
-            let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
+            // (A process that makes pipelines ahead begins an empty one.)
+            let blob = DIR.get().filter(|_| !makes_ahead()).map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
             if library.is_none() {
                 tracing::warn!("no host pipeline library: pipelines are not kept");
@@ -603,15 +769,16 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
     name: &str,
-    load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
+    load: impl Fn(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
-        MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
-    };
     let began = std::time::Instant::now();
+    let Some(library) = library() else {
+        let pso = create()?;
+        built(began.elapsed().as_secs_f64() * 1e3);
+        return Ok(pso);
+    };
     let loaded = {
         let _all = one_call();
         let _one = same_name(name);
@@ -632,12 +799,26 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
+    // One made ahead of the run (`super::ahead`, VICTORY_PIPELINES_AHEAD=1)
+    // is loaded from its file: the driver builds nothing. It stays out of
+    // this run's library, which has then nothing to save for it.
+    if let Some(pso) = super::ahead::load(name, &wide, &load) {
+        LOADED.fetch_add(1, Ordering::Relaxed);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            format!(
+                "pipeline library: loaded {label} from those made ahead in {:.1} ms",
+                began.elapsed().as_secs_f64() * 1e3
+            )
+        });
+        return Ok(pso);
+    }
     // Compiled outside any lock: compiles take up to seconds.
     let pso = {
         let _call = call("make", name);
         create()?
     };
-    MADE.fetch_add(1, Ordering::Relaxed);
+    built(began.elapsed().as_secs_f64() * 1e3);
     crate::host::trail(|| {
         let label = LABEL.with(|l| l.borrow().clone());
         format!(
@@ -671,6 +852,9 @@ pub(crate) fn pipeline(
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        if makes_ahead() {
+            STORED.lock().unwrap_or_else(|e| e.into_inner()).push(name.to_owned());
+        }
     }
     Ok(pso)
 }
@@ -680,6 +864,11 @@ pub(crate) fn pipeline(
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+    // (A process that makes pipelines ahead writes its own file,
+    // [`keep_ahead`]: the runs' library and early list are not its to touch.)
+    if makes_ahead() {
+        return;
+    }
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -766,7 +955,7 @@ pub(crate) fn save(now: bool) {
 /// 1.3 GB more of the process's own memory for the seconds a save takes;
 /// through a buffer where the file cannot be mapped (and with
 /// `VICTORY_LIBRARY_MAP=0`).
-fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
+pub(super) fn serialise(library: &ID3D12PipelineLibrary1, tmp: &std::path::Path, size: usize) -> std::io::Result<()> {
     let failed = |e: windows::core::Error| std::io::Error::other(e.to_string());
     if mapped()
         && let Some(mut file) = Mapped::create(tmp, size)
@@ -792,7 +981,7 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part.
-fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
@@ -844,6 +1033,29 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// What the driver builds counts from the world's first frame on, by
+    /// kind; a line is due when the count has changed and five seconds have
+    /// passed since the last, and at the run's end.
+    #[test]
+    fn builds_count_from_the_worlds_first_frame() {
+        let world = World::new();
+        assert_eq!(world.built(false), None, "loading: not counted");
+        assert_eq!(world.due(1_000, true), None, "no line before the world");
+        assert!(world.begin(10_000));
+        assert!(!world.begin(11_000), "the world begins once");
+        assert_eq!(world.due(20_000, false), None, "nothing built: nothing to say");
+        assert_eq!(world.built(false), Some(1));
+        assert_eq!(world.built(true), Some(2));
+        assert_eq!(world.built(false), Some(3));
+        assert_eq!(world.due(12_000, false), None, "said less than five seconds ago");
+        assert_eq!(world.due(15_000, false), Some([2, 1]));
+        assert_eq!(world.due(30_000, false), None, "unchanged since the last line");
+        assert_eq!(world.built(true), Some(4));
+        assert_eq!(world.due(19_999, false), None);
+        assert_eq!(world.due(20_000, false), Some([2, 2]));
+        assert_eq!(world.due(20_001, true), Some([2, 2]), "the run's end says it once more");
     }
 
     #[test]
