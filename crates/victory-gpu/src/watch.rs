@@ -1501,6 +1501,41 @@ impl Bits {
         }
         first < last
     }
+
+    /// Whether a bit of `[first, last)` is set.
+    fn any(&self, first: usize, last: usize) -> bool {
+        self.next_set(first, last).is_some()
+    }
+
+    /// The first block of `[first, last)` whose bit is set. A range of any length: a piece that was never made
+    /// is one look, a word of one that was is one look, and nothing past the address space is looked at.
+    fn next_set(&self, first: usize, last: usize) -> Option<usize> {
+        let last = last.min(BITS_PIECES * BITS_WORDS * 64);
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let Some(piece) = self.piece(word) else {
+                block = (word / BITS_WORDS + 1) * BITS_WORDS * 64;
+                continue;
+            };
+            let bits = piece[word % BITS_WORDS].load(std::sync::atomic::Ordering::SeqCst) >> (block % 64);
+            if bits == 0 {
+                block = (word + 1) * 64;
+                continue;
+            }
+            let at = block + bits.trailing_zeros() as usize;
+            return (at < last).then_some(at);
+        }
+        None
+    }
+
+    /// Clears `block`'s bit; whether it was set.
+    fn take(&self, block: usize) -> bool {
+        let word = block / 64;
+        let bit = 1u64 << (block % 64);
+        self.piece(word)
+            .is_some_and(|piece| piece[word % BITS_WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
+    }
 }
 
 /// The blocks an asking can answer for from the journal alone. A block has
@@ -1651,7 +1686,13 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    let is = status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0;
+    if is {
+        // (`VICTORY_SOFT_VIEWS`) Only a hole is asked this: a view in the runtime's books alone, which lies in
+        // such a reservation too, must never be (counted; must be 0).
+        soft_missed(block * BLOCK, BLOCK, "a hole asked of Windows whether it lies in a placeholder reservation");
+    }
+    is
 }
 
 /// The note that `block` is uncommitted is gone, or is true no longer: the
@@ -2121,6 +2162,10 @@ fn is_view(start: usize, end: usize) -> bool {
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     let mut at = start;
     loop {
+        // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is a view; to Windows it is a hole.
+        if soft_any(at, 1) {
+            return true;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -2139,6 +2184,11 @@ fn is_view(start: usize, end: usize) -> bool {
         // A hole (a placeholder, or free): on to what follows it.
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= at || next >= end {
+            return true;
+        }
+        // (A hole to Windows may hold views in the books further on: their placeholder is cut out of it only
+        // when they are made real.)
+        if soft_any(at, next - at) {
             return true;
         }
         at = next;
@@ -2209,6 +2259,17 @@ fn protect_alias(g: &mut Guards, block: usize) {
     if g.protected.contains(&block) {
         return;
     }
+    // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone: nothing writes through it before it is made
+    // real, and it is made real read-only because it is held here (under this lock, or read-only without it).
+    // Guarded in the books, with no call: the host has a placeholder there and would refuse.
+    if soft_any(block * BLOCK, BLOCK) {
+        g.protected.insert(block);
+        if view_known() {
+            g.viewed.insert(block);
+        }
+        soft_count(SN_GUARD_ALIAS, 1);
+        return;
+    }
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
     if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
@@ -2221,6 +2282,42 @@ fn protect_alias(g: &mut Guards, block: usize) {
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
+    // (`VICTORY_SOFT_VIEWS`) Views in the runtime's books alone are guarded there: noted read-only and clean
+    // with no protection call, which the host would refuse for the placeholder it has there (and the block would
+    // then be noted absent, and copied as zeros). Nothing writes one before it is made real, and it is made real
+    // read-only because it is held here ([`soft_make_real`]). The runs between them as before.
+    if soft_any(from * BLOCK, (to - from) * BLOCK) {
+        let mut at = from;
+        while at < to {
+            match soft_next(at, to) {
+                Some(soft) if soft == at => {
+                    protect_note(g, at, at + 1);
+                    soft_count(SN_GUARD_HERE, 1);
+                    at += 1;
+                }
+                next => {
+                    let end = next.unwrap_or(to);
+                    protect_plain(g, at, end);
+                    at = end;
+                }
+            }
+        }
+        return;
+    }
+    protect_plain(g, from, to);
+}
+
+/// Blocks `[from, to)` are read-only by our hand from now on, and clean.
+fn protect_note(g: &mut Guards, from: usize, to: usize) {
+    g.protected.extend(from..to);
+    g.clean.extend(from..to);
+    if view_known() {
+        g.viewed.extend(from..to);
+    }
+}
+
+/// [`protect_here`] of blocks none of which was a view in the runtime's books alone when it looked.
+fn protect_plain(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -2234,20 +2331,17 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             ) != 0
         }
     };
-    let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.extend(from..to);
-        g.clean.extend(from..to);
-        if view_known() {
-            g.viewed.extend(from..to);
-        }
-    };
     if set(from, to) {
-        note(g, from, to);
+        protect_note(g, from, to);
         return;
     }
     for block in from..to {
         if set(block, block + 1) {
-            note(g, block, block + 1);
+            protect_note(g, block, block + 1);
+        } else if soft_any(block * BLOCK, BLOCK) {
+            // (`VICTORY_SOFT_VIEWS`) Kept in the books since this asking looked: guarded there, not absent.
+            protect_note(g, block, block + 1);
+            soft_count(SN_GUARD_HERE, 1);
         } else {
             #[cfg(feature = "diagnostics")]
             let error = std::io::Error::last_os_error();
@@ -2279,6 +2373,9 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
+        // (`VICTORY_SOFT_VIEWS`) Every decision that a block is not there rests on this answer: a view in the
+        // runtime's books alone must never come to it (counted; must be 0).
+        soft_missed(block * BLOCK, BLOCK, "a block asked of Windows whether it is committed");
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
         block
@@ -2334,8 +2431,13 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         // where no bit was ever set).
         PUBLISHED.clear(block);
         let mut old = 0;
-        // SAFETY: a block we made read-only.
+        // SAFETY: a block we made read-only. (`VICTORY_SOFT_VIEWS`: or one guarded in the runtime's books
+        // alone, where the host has a placeholder and refuses; nothing is protected there to give back.)
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        // (Read-write now, whoever made it read-only: [`SOFT_RO`].)
+        if SOFT_RO_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+            SOFT_RO.clear(block);
+        }
     }
     !blocks.is_empty()
 }
@@ -2343,12 +2445,32 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
-/// reads into its own memory.
+/// reads into its own memory, and for the addresses that show pages it wrote
+/// through a view of its own (a note: nothing writes through those addresses,
+/// so a view in the runtime's books alone stays there; a write that does go
+/// through the address is [`writing_through`]'s).
 pub fn writing(at: usize, len: usize) {
-    // The length is the title's (`fread`'s size times count, saturated).
-    open(&mut guards(), at, at.saturating_add(len));
+    {
+        let mut g = guards();
+        let end = at.saturating_add(len);
+        // The length is the title's (`fread`'s size times count, saturated).
+        open(&mut g, at, end);
+        // (`VICTORY_SOFT_VIEWS`) Blocks made real read-only for want of this lock: read-write too.
+        soft_ro_open(&g, at, end);
+    }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// [`writing`] for a write that goes through the addresses `[at, at + len)` themselves and does not fault into
+/// our handler (the kernel's, for a file read into title memory) or need not (a copy of ours that follows at
+/// once). `VICTORY_SOFT_VIEWS`: views in the runtime's books alone there are made real first; the kernel's write
+/// into a placeholder fails, a read cut short, which the title takes for what the file holds. The runtime calls
+/// it as `kernel_will_write_through`.
+pub fn writing_through(at: usize, len: usize) {
+    soft_make_real(at, len, SOFT_BY_TITLE_CALL);
+    soft_would_write(at, len);
+    writing(at, len);
 }
 
 /// What `VICTORY_PAGE_WRITES` asks to be done with a write the guards do
@@ -2623,6 +2745,17 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     let whole = std::time::Instant::now();
+    remapped_notes(at, len);
+    let mut g = remap_timed(8, guards);
+    let working = std::time::Instant::now();
+    forget_remapped(&mut g, at, len);
+    drop(g);
+    remap_part(9, working.elapsed().as_nanos() as u64);
+    remap_part(4, whole.elapsed().as_nanos() as u64);
+}
+
+/// [`title_memory_remapped`]'s notes that are not the guards'.
+fn remapped_notes(at: usize, len: usize) {
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);
@@ -2634,14 +2767,17 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     remap_timed(6, || crate::inplace::views_gone(at, len));
     // And nothing stays in place over it.
     remap_timed(7, || crate::inplace::title_memory_freeing(at, len));
-    let mut g = remap_timed(8, guards);
-    let working = std::time::Instant::now();
+}
+
+/// [`title_memory_remapped`]'s part under the guards' lock: what the guards noted of the blocks of `[at, at +
+/// len)` (uncommitted, a hole, guarded, clean, guarded with other views) is forgotten.
+fn forget_remapped(g: &mut Guards, at: usize, len: usize) {
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
         g.verified.remove(&block);
-        forget_hole(&mut g, block);
+        forget_hole(g, block);
     }
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
@@ -2666,9 +2802,6 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         // (run 235: 266 to 565 failed askings a frame with the blocks
         // remembered from their guards alone, no fewer than without).
         g.viewed.extend(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK));
-        drop(g);
-        remap_part(9, working.elapsed().as_nanos() as u64);
-        remap_part(4, whole.elapsed().as_nanos() as u64);
         return;
     }
     // What the range shows is new: no longer known to be a view.
@@ -2676,9 +2809,421 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     for block in viewed {
         g.viewed.remove(&block);
     }
-    drop(g);
-    remap_part(9, working.elapsed().as_nanos() as u64);
+}
+
+// `VICTORY_SOFT_VIEWS=copies|verify` (off by default; the runtime's `xmem::soft`). After Op-lite /
+// scarlett-local, victory-scarlett `scarlett-fox` bc264a4 (GPL-3.0-or-later), ported by hand to this tree.
+//
+// The views the title's page-mapping copies make (`CopyPageMappingsBatchX`: pool pages shown in its tiled heap,
+// which its CPU never touches) are kept in the runtime's books alone: told to us as mapped
+// ([`title_memory_remapped`], `crate::inplace::title_memory_view`) while the host has an empty placeholder
+// there. Each such view cost a `MapViewOfFile3` and later an `UnmapViewOfFile2`, behind the kernel's
+// address-space lock; the opening's flashback makes and lets go some 400 to 800 of them a frame. So:
+// - our reads of title memory take the bytes of such a view from the books, which copy them out of the
+//   section's standing view ([`soft_read`]: `crate::host::read` and everything that goes through it; a texture
+//   is read through the copy, `crate::texture`; a block of one is "there" to `crate::texture::readable`);
+// - the guards guard it in their books, with no protection call, which the host would refuse
+//   ([`protect_here`], [`protect_alias`]); it is never noted absent, and it is a view to [`is_view`];
+// - what writes through its address without faulting has it made real first ([`soft_make_real`]:
+//   `crate::host::write_mapped`, `crate::host::copy_mapped` to a title destination, [`writing_through`] for the
+//   runtime's file reads, the title's questions to the host about it);
+// - any other touch, the title's or a direct one of ours, faults: the fault case ([`soft_install`], first of
+//   all handlers) makes the view real and the access is made again.
+// Made real, a view is read-only where the guards hold its block (as a guarded view is) and read-write where
+// they do not, decided under the guards' lock. In the fault case that lock is only tried (the thread that
+// faulted may hold it): when it is busy the view is made real read-only and noted ([`SOFT_RO`]), and the first
+// write to it, a fault's or one of ours ([`writing`]), opens it if the guards do not hold it.
+//
+// `verify`: every such view is mapped as before and noted as one that would be kept ([`WOULD`]); our reads of
+// it are compared with what the books would have given ([`soft_verify`]), and our writes and the kernel's that
+// would have made one real are counted ([`soft_would_write`]).
+//
+// No thread waits for a mapping call here. Lock order: the guards, then the runtime's books (its own lock,
+// never held across a call into this crate but the one that clears a bit).
+
+/// What the runtime gives for the views it keeps in its books alone.
+pub struct SoftViews {
+    /// `(address, to, bytes)`: if a view in the books holds `address`, copies its bytes from there on (to the
+    /// view's end at most) to `to`, host memory, and says `(true, bytes copied)`; else `(false, n)`: the next
+    /// `n` bytes (up to `bytes`) are in no such view.
+    pub read: fn(usize, *mut u8, usize) -> (bool, usize),
+    /// `(address, bytes, read_only(block), by)`: maps every view in the books that overlaps the range for real,
+    /// read-only where `read_only` of its 64 KiB block says so; whether one was. `by`: [`SOFT_BY_TITLE_FAULT`]
+    /// and the others. Must not log (it runs in the fault case).
+    pub make_real: fn(usize, usize, &dyn Fn(usize) -> bool, u8) -> bool,
+    /// `(address, bytes)`: whether a view in the books overlaps the range.
+    pub holds: fn(usize, usize) -> bool,
+    /// (verify) `(address, bytes)`: the views mapped for real there that would have been kept in the books,
+    /// compared byte for byte with what the books read: (pages the same, pages that differ).
+    pub verify: fn(usize, usize) -> (u64, u64),
+}
+
+/// Who had a view made real: a fault of the title's code or of a host library's (a touch that is not ours), a
+/// fault of our own code, a write of ours (copy-back, a copy to a title destination), a call of the title's (a
+/// file read into it, a question to the host about it).
+pub const SOFT_BY_TITLE_FAULT: u8 = 0;
+pub const SOFT_BY_OUR_FAULT: u8 = 1;
+pub const SOFT_BY_OUR_WRITE: u8 = 2;
+pub const SOFT_BY_TITLE_CALL: u8 = 3;
+
+static SOFT_HOOKS: std::sync::OnceLock<SoftViews> = std::sync::OnceLock::new();
+
+/// The runtime keeps views in its books alone ([`SoftViews`]), or notes the ones it would keep: its hooks, and
+/// the fault case registered ahead of every other handler of ours.
+pub fn use_soft_views(hooks: SoftViews) {
+    let _ = SOFT_HOOKS.set(hooks);
+    soft_install();
+}
+
+/// Blocks of views in the books alone: set before the runtime records one, cleared after it is made real or
+/// gone (a clear bit is never one).
+static SOFT: Bits = Bits::new();
+/// Blocks made real read-only for want of the guards' lock.
+static SOFT_RO: Bits = Bits::new();
+/// (verify) Blocks of views mapped for real that would be in the books.
+static WOULD: Bits = Bits::new();
+/// Whether a bit of [`SOFT`], [`SOFT_RO`], [`WOULD`] was ever set: one look, with the switch off, for every
+/// reader of title memory.
+static SOFT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SOFT_RO_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WOULD_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn blocks_of(at: usize, len: usize) -> std::ops::Range<usize> {
+    at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)
+}
+
+/// The runtime keeps `[at, at + len)` in its books alone from now on; `record` puts it there. This is the word
+/// [`title_memory_remapped`] is for a view mapped for real, and the runtime gives it in that one's place (then
+/// `crate::inplace::title_memory_view`, as ever).
+///
+/// First, under the guards' lock: the bit is set, `record` is called, and what the guards noted of the blocks
+/// (uncommitted, a hole, guarded) is forgotten. Whoever holds the guards' lock so sees a block either as it was
+/// or as a view in the books of which nothing is noted, never one that is both in the books and noted absent:
+/// the count of views met and not served ([`soft_missed`]) rests on that. Then the notes that are not the
+/// guards': only now, with the view in the books, is anything told to look at the memory again (a placed
+/// texture made due before that would be found not there).
+pub fn soft_view_noted(at: usize, len: usize, record: &dyn Fn()) {
+    let whole = std::time::Instant::now();
+    SOFT_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let mut g = remap_timed(8, guards);
+        let working = std::time::Instant::now();
+        blocks_of(at, len).for_each(|b| SOFT.set(b));
+        record();
+        forget_remapped(&mut g, at, len);
+        drop(g);
+        remap_part(9, working.elapsed().as_nanos() as u64);
+    }
+    remapped_notes(at, len);
     remap_part(4, whole.elapsed().as_nanos() as u64);
+}
+
+/// The runtime mapped `[at, at + len)` for real (it stays its view).
+pub fn soft_view_real(at: usize, len: usize) {
+    blocks_of(at, len).for_each(|b| SOFT.clear(b));
+}
+
+/// The runtime let `[at, at + len)` go (whichever it was, in the books alone or made real).
+pub fn soft_view_gone(at: usize, len: usize) {
+    blocks_of(at, len).for_each(|b| {
+        SOFT.clear(b);
+        SOFT_RO.clear(b);
+    });
+}
+
+/// (verify) `[at, at + len)` is (`on`), or is no more, a view mapped for real that would be kept in the books.
+pub fn soft_view_would(at: usize, len: usize, on: bool) {
+    if on {
+        WOULD_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+        blocks_of(at, len).for_each(|b| WOULD.set(b));
+    } else {
+        blocks_of(at, len).for_each(|b| WOULD.clear(b));
+    }
+}
+
+/// Whether a view in the books alone may hold a byte of `[at, at + len)`.
+#[inline]
+pub(crate) fn soft_any(at: usize, len: usize) -> bool {
+    len != 0 && SOFT_ANY.load(std::sync::atomic::Ordering::Relaxed) && {
+        let r = blocks_of(at, len);
+        SOFT.any(r.start, r.end)
+    }
+}
+
+/// (verify) Whether a view that would be in the books holds a byte of `[at, at + len)`.
+#[inline]
+fn would_any(at: usize, len: usize) -> bool {
+    len != 0 && WOULD_ANY.load(std::sync::atomic::Ordering::Relaxed) && {
+        let r = blocks_of(at, len);
+        WOULD.any(r.start, r.end)
+    }
+}
+
+/// The first block of `[first, last)` that may be a view in the books alone.
+pub(crate) fn soft_next(first: usize, last: usize) -> Option<usize> {
+    if !SOFT_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    SOFT.next_set(first, last)
+}
+
+/// Since the runtime's last line ([`soft_view_counts`]): reads served from the books and their bytes; blocks
+/// guarded in the books (here, as another view of a guarded page); views made real read-only for want of the
+/// guards' lock, and of those opened by a write; (verify) reads of views that would be in the books and their
+/// bytes, pages compared the same, pages that differ, our writes and the kernel's that would have made one
+/// real; kernel reads and "not there" answers that met a view the books hold (must be 0).
+static SOFT_N: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+const SN_READS: usize = 0;
+const SN_READ_BYTES: usize = 1;
+const SN_GUARD_HERE: usize = 2;
+const SN_GUARD_ALIAS: usize = 3;
+const SN_RO: usize = 4;
+const SN_RO_OPENED: usize = 5;
+const SN_WOULD_READS: usize = 6;
+const SN_WOULD_BYTES: usize = 7;
+const SN_SAME: usize = 8;
+const SN_DIFFER: usize = 9;
+const SN_WOULD_WRITES: usize = 10;
+const SN_MISSED: usize = 11;
+
+/// Since the start, the two that must stay 0: views the books hold met and not served from them, and (verify)
+/// pages that differ.
+static SOFT_TOTAL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn soft_count(what: usize, n: u64) {
+    SOFT_N[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`SOFT_N`] since the last asking (the runtime's line, every five seconds).
+pub fn soft_view_counts() -> [u64; 12] {
+    std::array::from_fn(|i| SOFT_N[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`SOFT_TOTAL`]: since the start, views the books hold that were met and not served from them, and (verify)
+/// pages that differ. Both must be 0.
+pub fn soft_view_totals() -> [u64; 2] {
+    [0, 1].map(|i| SOFT_TOTAL[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`SoftViews::read`]; `None` without the runtime's books.
+pub(crate) fn soft_read(at: usize, to: *mut u8, len: usize) -> Option<(bool, usize)> {
+    let hooks = SOFT_HOOKS.get()?;
+    let (books, n) = (hooks.read)(at, to, len);
+    if books && n != 0 {
+        soft_count(SN_READS, 1);
+        soft_count(SN_READ_BYTES, n as u64);
+    }
+    Some((books, n))
+}
+
+/// Whether the runtime's books hold a view that overlaps `[at, at + len)` right now.
+pub(crate) fn soft_holds(at: usize, len: usize) -> bool {
+    soft_any(at, len) && SOFT_HOOKS.get().is_some_and(|hooks| (hooks.holds)(at, len))
+}
+
+/// Something that does not fault found `[at, at + len)` "not there" (the kernel's read failed, Windows said
+/// reserved): counted if the books hold a view there, which should have been served from them or never asked
+/// about. MUST BE 0: it is the count that catches a path the port forgot. One bit test where no view is.
+pub(crate) fn soft_missed(at: usize, len: usize, what: &'static str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !soft_holds(at, len) {
+        return;
+    }
+    soft_count(SN_MISSED, 1);
+    let n = SOFT_TOTAL[0].fetch_add(1, Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            "soft views (VICTORY_SOFT_VIEWS): a view the books hold was met and not served from them: {what}, at \
+             {at:#x}+{len:#x} ({n} so far; must be 0)"
+        );
+    }
+}
+
+/// (verify) A read of ours of `[at, at + len)` went to memory mapped for real: what of it would be in the books
+/// is compared with the books (64 MB of reads a second at most are compared).
+pub(crate) fn soft_verify(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !would_any(at, len) {
+        return;
+    }
+    soft_count(SN_WOULD_READS, 1);
+    soft_count(SN_WOULD_BYTES, len as u64);
+    static WINDOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms() / 1000;
+    if WINDOW[0].swap(now, Relaxed) != now {
+        WINDOW[1].store(0, Relaxed);
+    }
+    if WINDOW[1].fetch_add(len as u64, Relaxed) > 64 << 20 {
+        return;
+    }
+    if let Some(hooks) = SOFT_HOOKS.get() {
+        let (same, differ) = (hooks.verify)(at, len);
+        soft_count(SN_SAME, same);
+        soft_count(SN_DIFFER, differ);
+        SOFT_TOTAL[1].fetch_add(differ, Relaxed);
+    }
+}
+
+/// (verify) A write of ours or the kernel's into `[at, at + len)` that would have made a view in the books real
+/// first.
+pub(crate) fn soft_would_write(at: usize, len: usize) {
+    if would_any(at, len) {
+        soft_count(SN_WOULD_WRITES, 1);
+    }
+}
+
+/// Makes the views in the books alone over `[at, at + len)` real ([`SoftViews::make_real`]), as `by` says;
+/// whether one was. Read-only where the guards hold the block, decided under their lock. A fault only tries
+/// that lock (the thread that faulted may hold it): busy, the view is made real read-only and noted
+/// ([`SOFT_RO`]). Every other caller waits for it, and must not hold it: a write of ours whose view came
+/// read-only with nobody to open it would be a kernel write lost in silence.
+pub fn soft_make_real(at: usize, len: usize, by: u8) -> bool {
+    if !soft_any(at, len) {
+        return false;
+    }
+    let Some(hooks) = SOFT_HOOKS.get() else {
+        return false;
+    };
+    let held = |g: &Guards, block: usize| g.protected.contains(&block);
+    if by != SOFT_BY_TITLE_FAULT && by != SOFT_BY_OUR_FAULT {
+        let g = guards();
+        return (hooks.make_real)(at, len, &|block| held(&g, block), by);
+    }
+    match GUARDS.try_lock() {
+        Ok(g) => (hooks.make_real)(at, len, &|block| held(&g, block), by),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let g = e.into_inner();
+            (hooks.make_real)(at, len, &|block| held(&g, block), by)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (hooks.make_real)(
+            at,
+            len,
+            &|block| {
+                SOFT_RO_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+                SOFT_RO.set(block);
+                soft_count(SN_RO, 1);
+                true
+            },
+            by,
+        ),
+    }
+}
+
+/// Blocks of `[start, end)` made real read-only for want of the guards' lock ([`SOFT_RO`]) that the guards do
+/// not hold: read-write, as they would have been made. `g`: the guards' lock, held, so that no guard of them is
+/// being made meanwhile.
+fn soft_ro_open(g: &Guards, start: usize, end: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if !SOFT_RO_ANY.load(std::sync::atomic::Ordering::Relaxed) || start >= end {
+        return;
+    }
+    let (mut from, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    while let Some(block) = SOFT_RO.next_set(from, last) {
+        from = block + 1;
+        if g.protected.contains(&block) || !SOFT_RO.take(block) {
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: a view the runtime mapped read-only for us; only its protection changes.
+        if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0 {
+            soft_count(SN_RO_OPENED, 1);
+        }
+    }
+}
+
+/// Our own image, first byte and end: a fault at an instruction in it is a touch of ours, any other the
+/// title's or a host library's. Read where the fault case is registered, not in it.
+fn own_image() -> (usize, usize) {
+    static IMAGE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *IMAGE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut module = std::ptr::null_mut();
+        let mut info = MODULEINFO { lpBaseOfDll: std::ptr::null_mut(), SizeOfImage: 0, EntryPoint: std::ptr::null_mut() };
+        // SAFETY: looks up the module that holds this function, no reference taken, and asks its size.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                own_image as *const () as *const u16,
+                &mut module,
+            ) != 0
+                && K32GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) != 0
+        };
+        if !found {
+            return (0, 0);
+        }
+        let base = info.lpBaseOfDll as usize;
+        (base, base + info.SizeOfImage as usize)
+    })
+}
+
+/// Registers the fault case of `VICTORY_SOFT_VIEWS`, once, ahead of every other handler of ours: a touch of a
+/// view in the runtime's books alone, any kind and anyone's, has the view made real and is made again. First,
+/// so that nothing takes it for memory that is not there: the handler of the copies in place
+/// (`crate::plaincopy`) would end its copy and send it to the kernel's, and the guards' ([`install`]) knows
+/// writes only. Both register once, at the front of the line, whenever they are first needed; they are made to
+/// register here, before this one goes in front of them.
+fn soft_install() {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn on_soft(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let at = r.ExceptionInformation[1];
+        if !soft_any(at, 1) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let (base, end) = own_image();
+        let by = if (base..end).contains(&(r.ExceptionAddress as usize)) { SOFT_BY_OUR_FAULT } else { SOFT_BY_TITLE_FAULT };
+        // Made real now, or by another thread's fault since this one faulted (its bit was still set when
+        // this thread looked): the access is made again. If it then faults for another reason (a write to a
+        // guarded view), its bit is clear and the fault is the guards'.
+        if soft_make_real(at, 1, by) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // (Not made real here. Made again only a few times for one address: a thread that would fault there
+        // for ever is better handed on, to be reported.)
+        thread_local! {
+            static AGAIN: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+        }
+        let times = AGAIN.with(|again| {
+            let (last, n) = again.get();
+            let n = if last == at { n + 1 } else { 1 };
+            again.set((at, n));
+            n
+        });
+        if times <= 16 && mapped(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        install();
+        crate::plaincopy::install();
+        own_image();
+        // SAFETY: the handler only looks at the record it is given and at our own state; what it has mapped
+        // is the runtime's own view.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_soft)) };
+    });
+}
+
+/// Whether `at` is committed memory now.
+fn mapped(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0 && info.State == MEM_COMMIT
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -2709,6 +3254,18 @@ fn install() {
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // (`VICTORY_SOFT_VIEWS`) A view made real read-only for want of this lock ([`soft_make_real`]) that
+        // the guards do not hold (`open` found nothing): read-write, as it would have been made. Under the
+        // lock, so that no guard of it is being made meanwhile.
+        if SOFT_RO_ANY.load(std::sync::atomic::Ordering::Relaxed) && SOFT_RO.take(at / BLOCK) {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            let mut old = 0;
+            // SAFETY: a view the runtime mapped read-only for us; only its protection changes.
+            if unsafe { VirtualProtect((at / BLOCK * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0 {
+                soft_count(SN_RO_OPENED, 1);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
         if writable(at) {
             EXCEPTION_CONTINUE_EXECUTION
@@ -3995,5 +4552,507 @@ mod guard_open_tests {
         // (Page numbers are of each run's own view: the runs are held against what they should find above.)
         assert_eq!(answers.len(), 3);
         TEST_GUARD_OPEN.set(None);
+    }
+}
+
+/// `VICTORY_SOFT_VIEWS`: a runtime that keeps views in its books alone, for tests: one set of hooks for the test
+/// process, over real sections and placeholders (the runtime's own books are tested with it, `victory-hle`
+/// `xmem`). The tests keep to memory of their own; they share the handlers and the guards' lock, and are run
+/// one after the other (`--test-threads=1`), as the suite is.
+#[cfg(test)]
+mod soft_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
+        MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, PAGE_READONLY,
+        PAGE_READWRITE, UnmapViewOfFile, UnmapViewOfFile2, VirtualAlloc2, VirtualFree, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// What the test runtime keeps in its books alone: address, section, offset in it, and where the page's
+    /// bytes are (a view of our own of the section, as the runtime's standing view).
+    static IN_BOOKS: Mutex<Vec<(usize, usize, u64, usize)>> = Mutex::new(Vec::new());
+    /// (verify) Views mapped for real that would be kept: address, and where the books would read the page.
+    static WOULD_BE: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    fn in_books() -> std::sync::MutexGuard<'static, Vec<(usize, usize, u64, usize)>> {
+        IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn would_be() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+        WOULD_BE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The test runtime's hooks, registered once.
+    fn books() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            use_soft_views(SoftViews {
+                read: |at, to, len| {
+                    let books = in_books();
+                    if let Some(&(base, _, _, bytes)) = books.iter().find(|v| (v.0..v.0 + BLOCK).contains(&at)) {
+                        let n = (base + BLOCK - at).min(len);
+                        // SAFETY: our view of the page, and room for `len` bytes.
+                        unsafe { std::ptr::copy_nonoverlapping((bytes + at - base) as *const u8, to, n) };
+                        return (true, n);
+                    }
+                    let next = books.iter().map(|v| v.0).filter(|&base| base > at).min();
+                    (false, next.map_or(len, |next| (next - at).min(len)))
+                },
+                make_real: |at, len, read_only, _| {
+                    let mut books = in_books();
+                    let mut any = false;
+                    books.retain(|&(base, section, offset, _)| {
+                        if base + BLOCK <= at || base >= at + len.max(1) {
+                            return true;
+                        }
+                        let map = || {
+                            // SAFETY: the section over the view's placeholder; acts only on a placeholder.
+                            unsafe {
+                                MapViewOfFile3(
+                                    section as _,
+                                    GetCurrentProcess(),
+                                    base as _,
+                                    offset,
+                                    BLOCK,
+                                    MEM_REPLACE_PLACEHOLDER,
+                                    PAGE_READWRITE,
+                                    std::ptr::null_mut(),
+                                    0,
+                                )
+                            }
+                            .Value as usize
+                                == base
+                        };
+                        // As the runtime: the block's own placeholder is cut out only if mapping fails.
+                        // SAFETY: acts only on a placeholder.
+                        if !map() && (unsafe { VirtualFree(base as _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) } == 0 || !map()) {
+                            return true;
+                        }
+                        if read_only(base / BLOCK) {
+                            let mut old = 0;
+                            // SAFETY: the view just mapped.
+                            unsafe { VirtualProtect(base as _, BLOCK, PAGE_READONLY, &mut old) };
+                        }
+                        soft_view_real(base, BLOCK);
+                        any = true;
+                        false
+                    });
+                    any
+                },
+                holds: |at, len| in_books().iter().any(|v| v.0 + BLOCK > at && v.0 < at + len.max(1)),
+                verify: |at, len| {
+                    let (mut same, mut differ) = (0, 0);
+                    for &(base, bytes) in would_be().iter() {
+                        if base + BLOCK <= at || base >= at + len {
+                            continue;
+                        }
+                        // SAFETY: a view mapped for real and our view of the page the books would read.
+                        let (here, there) = unsafe {
+                            (std::slice::from_raw_parts(base as *const u8, BLOCK), std::slice::from_raw_parts(bytes as *const u8, BLOCK))
+                        };
+                        if here == there {
+                            same += 1;
+                        } else {
+                            differ += 1;
+                        }
+                    }
+                    (same, differ)
+                },
+            });
+        });
+    }
+
+    /// What byte `i` of a scene's section holds.
+    fn pattern(i: usize) -> u8 {
+        (i / 7 + i / BLOCK * 3) as u8
+    }
+
+    /// A pagefile section of `blocks` blocks filled with [`pattern`], a view of our own of all of it, and a
+    /// placeholder of as many blocks with nothing cut out of it: (section, our view, the placeholder).
+    fn scene(blocks: usize) -> (usize, usize, usize) {
+        let size = blocks * BLOCK;
+        // SAFETY: a section and a view of our own, written inside the view; a fresh placeholder.
+        unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, size as u32, std::ptr::null());
+            assert!(!section.is_null());
+            let ours = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size).Value as usize;
+            assert_ne!(ours, 0);
+            for i in 0..size {
+                ((ours + i) as *mut u8).write(pattern(i));
+            }
+            let hole = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                size,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(hole, 0);
+            (section as usize, ours, hole)
+        }
+    }
+
+    /// As the runtime keeps `[at, at + BLOCK)`, a view of `section` at `offset`, in its books alone and tells of
+    /// it: no call to the host.
+    fn keep(at: usize, section: usize, offset: usize, ours: usize) {
+        soft_view_noted(at, BLOCK, &|| in_books().push((at, section, offset as u64, ours + offset)));
+        crate::inplace::title_memory_view(at, BLOCK, section, offset as u64);
+    }
+
+    /// As the runtime maps `[at, at + BLOCK)`, a view of `section` at `offset`, for real and tells of it.
+    fn map_real(at: usize, section: usize, offset: usize) {
+        // SAFETY: cuts the block's placeholder out and maps the section's page there.
+        let view = unsafe {
+            VirtualFree(at as _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+            MapViewOfFile3(
+                section as _,
+                GetCurrentProcess(),
+                at as _,
+                offset as u64,
+                BLOCK,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(view.Value as usize, at);
+        title_memory_remapped(at, BLOCK);
+        crate::inplace::title_memory_view(at, BLOCK, section, offset as u64);
+    }
+
+    /// As the runtime lets the view at `at` go, in the books alone or mapped.
+    fn let_go(at: usize) {
+        let soft = {
+            let mut books = in_books();
+            let before = books.len();
+            books.retain(|v| v.0 != at);
+            books.len() != before
+        };
+        would_be().retain(|v| v.0 != at);
+        soft_view_gone(at, BLOCK);
+        soft_view_would(at, BLOCK, false);
+        title_memory_remapped(at, BLOCK);
+        if !soft {
+            // SAFETY: a view mapped for the test; a placeholder again.
+            unsafe { UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut _ }, MEM_PRESERVE_PLACEHOLDER) };
+        }
+    }
+
+    /// The scene's section and our view of it go (its placeholder stays reserved: no later test gets its
+    /// addresses).
+    fn end(section: usize, ours: usize) {
+        // SAFETY: our view and the section's last handle.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: ours as *mut _ });
+            windows_sys::Win32::Foundation::CloseHandle(section as _);
+        }
+    }
+
+    /// Our view of the scene's bytes `[from, from + n)`.
+    fn held(ours: usize, from: usize, n: usize) -> &'static [u8] {
+        // SAFETY: inside our view, for a test that ends before the view goes.
+        unsafe { std::slice::from_raw_parts((ours + from) as *const u8, n) }
+    }
+
+    /// A view kept in the books alone: read from its page, there as far as a texture or a copy goes, guarded in
+    /// the books (told once, then clean, never absent) with nothing mapped; made real read-only since it is
+    /// guarded, a write through it faults, opens it and is reported; a direct read of the other one makes it
+    /// real (read-only too, guarded) and reads the page.
+    #[test]
+    fn a_view_in_the_books_alone_is_read_guarded_and_made_real() {
+        books();
+        let (section, ours, soft) = scene(2);
+        keep(soft, section, 0, ours);
+        keep(soft + BLOCK, section, BLOCK, ours);
+        // Read from the pages, across both views.
+        let mut out = vec![0u8; 2 * BLOCK - 200];
+        assert!(crate::host::read_into((soft + 100) as *const u8, &mut out));
+        assert!(out.iter().enumerate().all(|(i, &b)| b == pattern(i + 100)));
+        // There, as far as a texture or a copy goes.
+        assert!(crate::texture::committed(soft as *const u8, 2 * BLOCK));
+        assert_eq!(crate::texture::mapped_bytes(soft as *const u8, 2 * BLOCK), 2 * BLOCK as u64);
+        // Guarded in the books: told once, then clean; never absent; nothing mapped for it.
+        let blocks = vec![soft / BLOCK, soft / BLOCK + 1];
+        assert_eq!(guard(soft, soft + 2 * BLOCK), Some(blocks));
+        assert_eq!(guard(soft, soft + 2 * BLOCK), Some(Vec::new()));
+        assert!(guards().absent.range(soft / BLOCK..soft / BLOCK + 2).next().is_none());
+        assert!(soft_any(soft, BLOCK) && soft_any(soft + BLOCK, BLOCK) && !mapped(soft) && !mapped(soft + BLOCK));
+        // A write of ours is coming: made real, read-only, as guarded.
+        assert!(soft_make_real(soft, 1, SOFT_BY_OUR_WRITE));
+        assert!(!soft_any(soft, BLOCK) && soft_any(soft + BLOCK, BLOCK));
+        assert!(mapped(soft) && !writable(soft));
+        // A write through it faults, opens it and is reported.
+        // SAFETY: the view, read-write once the handler has opened it.
+        unsafe { ((soft + 8) as *mut u8).write_volatile(0xee) };
+        assert_eq!(guard(soft, soft + BLOCK), Some(vec![soft / BLOCK]));
+        assert_eq!(held(ours, 8, 1), [0xee]);
+        // A direct read of the other: the fault case makes it real and the read is made again.
+        // SAFETY: made real by the read's fault.
+        assert_eq!(unsafe { ((soft + BLOCK + 70) as *const u8).read_volatile() }, pattern(BLOCK + 70));
+        assert!(!soft_any(soft, 2 * BLOCK));
+        assert!(mapped(soft + BLOCK) && !writable(soft + BLOCK), "read-only: the guards hold it");
+        // Still clean: nothing wrote it.
+        assert_eq!(guard(soft + BLOCK, soft + 2 * BLOCK), Some(Vec::new()));
+        let_go(soft);
+        let_go(soft + BLOCK);
+        end(section, ours);
+    }
+
+    /// A write to a view in the books that nothing guards: the fault case makes it real read-write, cutting its
+    /// own placeholder out of the larger one only then, and the write lands; the guards then report it.
+    #[test]
+    fn a_write_to_a_view_in_the_books_makes_it_real_and_lands() {
+        books();
+        let (section, ours, at) = scene(3);
+        keep(at + BLOCK, section, BLOCK, ours);
+        // SAFETY: made real by the write's fault.
+        unsafe { ((at + BLOCK + 5) as *mut u8).write_volatile(0x5a) };
+        assert!(!soft_any(at + BLOCK, BLOCK) && writable(at + BLOCK));
+        assert_eq!(held(ours, BLOCK + 5, 1), [0x5a]);
+        // The blocks beside it are the placeholder's still.
+        assert!(!mapped(at) && !mapped(at + 2 * BLOCK));
+        assert_eq!(guard(at + BLOCK, at + 2 * BLOCK), Some(vec![at / BLOCK + 1]));
+        let_go(at + BLOCK);
+        end(section, ours);
+    }
+
+    /// The kernel's read fails on a view in the books and faults into nothing: reads of ours take such a view
+    /// from the books, mapped memory from the kernel, and zeros only where nothing is; how much is there is
+    /// answered right; the guards note the hole absent and the view never; and no view was met unserved.
+    #[test]
+    fn a_read_is_served_from_the_books_between_mapped_memory_and_a_hole() {
+        books();
+        let (section, ours, at) = scene(4);
+        map_real(at, section, 0);
+        keep(at + BLOCK, section, BLOCK, ours);
+        // (The third block: nothing.)
+        keep(at + 3 * BLOCK, section, 3 * BLOCK, ours);
+        let missed = soft_view_totals()[0];
+        // What is there, whole: mapped memory, then a view in the books.
+        let mut out = vec![0u8; 2 * BLOCK];
+        assert!(crate::host::read_into(at as *const u8, &mut out));
+        assert!(out.iter().enumerate().all(|(i, &b)| b == pattern(i)));
+        // Into the hole: not whole.
+        let mut out = vec![0u8; 3 * BLOCK];
+        assert!(!crate::host::read_into(at as *const u8, &mut out));
+        // The copy stands the hole: zeros there and nowhere else.
+        let mut out = vec![0xffu8; 4 * BLOCK];
+        crate::host::copy_mapped(out.as_mut_ptr(), at as *const u8, out.len(), false);
+        for (i, &b) in out.iter().enumerate() {
+            let want = if (2 * BLOCK..3 * BLOCK).contains(&i) { 0 } else { pattern(i) };
+            assert_eq!(b, want, "byte {i:#x}");
+        }
+        // A short one inside a view in the books, and one across the hole (the copy's way page by page).
+        let mut out = vec![0u8; 1000];
+        crate::host::copy_mapped(out.as_mut_ptr(), (at + 3 * BLOCK + 9) as *const u8, 1000, false);
+        assert!(out.iter().enumerate().all(|(i, &b)| b == pattern(3 * BLOCK + 9 + i)));
+        let mut out = vec![0xffu8; 1000];
+        crate::host::copy_mapped(out.as_mut_ptr(), (at + 3 * BLOCK - 500) as *const u8, 1000, false);
+        assert!(out[..500].iter().all(|&b| b == 0));
+        assert!(out[500..].iter().enumerate().all(|(i, &b)| b == pattern(3 * BLOCK + i)));
+        // How much is there: three blocks of four.
+        assert_eq!(crate::texture::mapped_bytes(at as *const u8, 4 * BLOCK), 3 * BLOCK as u64);
+        assert!(!crate::texture::committed(at as *const u8, 4 * BLOCK));
+        assert!(crate::texture::committed((at + 3 * BLOCK) as *const u8, BLOCK));
+        // The guards over the hole and the view after it: both told once; the hole noted absent, the view
+        // guarded in the books.
+        let first = at / BLOCK;
+        assert_eq!(guard(at + 2 * BLOCK, at + 4 * BLOCK), Some(vec![first + 2, first + 3]));
+        assert_eq!(guard(at + 2 * BLOCK, at + 4 * BLOCK), Some(Vec::new()));
+        {
+            let g = guards();
+            assert!(g.absent.contains(&(first + 2)) && !g.absent.contains(&(first + 3)));
+            assert!(g.protected.contains(&(first + 3)) && g.clean.contains(&(first + 3)));
+        }
+        // The views stayed in the books, and none was met unserved.
+        assert!(soft_any(at + BLOCK, BLOCK) && soft_any(at + 3 * BLOCK, BLOCK));
+        assert_eq!(soft_view_totals()[0], missed);
+        let_go(at);
+        let_go(at + BLOCK);
+        let_go(at + 3 * BLOCK);
+        title_memory_remapped(at + 2 * BLOCK, BLOCK);
+        end(section, ours);
+    }
+
+    /// A write of ours into a view in the books (the kernel's, which faults into nothing) has the view made
+    /// real first and lands: the copy-back's way, a block guarded in the books first, and a copy to a title
+    /// destination.
+    #[test]
+    fn a_write_of_ours_into_a_view_in_the_books_lands() {
+        books();
+        let (section, ours, at) = scene(3);
+        for k in 0..3 {
+            keep(at + k * BLOCK, section, k * BLOCK, ours);
+        }
+        let bytes = [0xa1u8, 0xa2, 0xa3, 0xa4];
+        // The copy-back's way: the guards opened, then the kernel's write.
+        writing(at + 10, bytes.len());
+        crate::host::write_mapped((at + 10) as *mut u8, bytes.as_ptr(), bytes.len());
+        assert_eq!(held(ours, 10, 4), bytes);
+        assert!(!soft_any(at, BLOCK) && writable(at));
+        // Guarded in the books first: opened by `writing`, then made real read-write.
+        assert_eq!(guard(at + BLOCK, at + 2 * BLOCK), Some(vec![at / BLOCK + 1]));
+        writing(at + BLOCK + 10, bytes.len());
+        crate::host::write_mapped((at + BLOCK + 10) as *mut u8, bytes.as_ptr(), bytes.len());
+        assert_eq!(held(ours, BLOCK + 10, 4), bytes);
+        assert_eq!(guard(at + BLOCK, at + 2 * BLOCK), Some(vec![at / BLOCK + 1]), "written since it was guarded");
+        // A copy to a title destination (the title's own buffer copies), guarded in the books too.
+        assert_eq!(guard(at + 2 * BLOCK, at + 3 * BLOCK), Some(vec![at / BLOCK + 2]));
+        crate::host::copy_mapped((at + 2 * BLOCK + 10) as *mut u8, bytes.as_ptr(), bytes.len(), true);
+        assert_eq!(held(ours, 2 * BLOCK + 10, 4), bytes);
+        assert!(!soft_any(at, 3 * BLOCK));
+        for k in 0..3 {
+            let_go(at + k * BLOCK);
+        }
+        end(section, ours);
+    }
+
+    /// A view made real while another thread holds the guards' lock is made read-only, whoever holds its block;
+    /// a write fault opens such a view that the guards do not hold, and so does a write of ours, whose kernel
+    /// write would else be lost.
+    #[test]
+    fn a_view_made_real_with_the_guards_lock_busy_is_read_only_until_a_write() {
+        books();
+        let (section, ours, at) = scene(2);
+        keep(at, section, 0, ours);
+        keep(at + BLOCK, section, BLOCK, ours);
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let g = guards();
+            locked.send(()).expect("the test waits");
+            let _ = released.recv();
+            drop(g);
+        });
+        is_locked.recv().expect("the holder has the lock");
+        // SAFETY: made real by the reads' faults, with the guards' lock busy.
+        unsafe {
+            assert_eq!((at as *const u8).add(3).read_volatile(), pattern(3));
+            assert_eq!((at as *const u8).add(BLOCK + 3).read_volatile(), pattern(BLOCK + 3));
+        }
+        release.send(()).expect("the holder waits");
+        holder.join().expect("the holder ends");
+        // Read-only, though the guards do not hold them.
+        assert!(mapped(at) && mapped(at + BLOCK) && !writable(at) && !writable(at + BLOCK));
+        assert!(guards().protected.range(at / BLOCK..at / BLOCK + 2).next().is_none());
+        // A write through the one faults and opens it;
+        // SAFETY: read-write once the handler has opened it.
+        unsafe { (at as *mut u8).add(4).write_volatile(0x44) };
+        assert!(writable(at));
+        assert_eq!(held(ours, 4, 1), [0x44]);
+        // a write of ours (the kernel's) opens the other.
+        let bytes = [0x77u8; 8];
+        writing(at + BLOCK + 16, bytes.len());
+        crate::host::write_mapped((at + BLOCK + 16) as *mut u8, bytes.as_ptr(), bytes.len());
+        assert_eq!(held(ours, BLOCK + 16, 8), bytes);
+        assert!(writable(at + BLOCK));
+        let_go(at);
+        let_go(at + BLOCK);
+        end(section, ours);
+    }
+
+    /// A view in the books that is another view of a guarded page is guarded in the books too: made real it is
+    /// read-only, and a write through it opens every view of the page, so that the copy of the guarded one
+    /// hears of it.
+    #[test]
+    fn a_view_in_the_books_of_a_guarded_page_is_made_real_read_only() {
+        books();
+        let (section, ours, at) = scene(2);
+        // The same page at two addresses: mapped for real at one (the title's pool view), in the books at the
+        // other (the card's view of it).
+        map_real(at, section, 0);
+        keep(at + BLOCK, section, 0, ours);
+        // A copy takes the mapped one: both views of the page are guarded, the one in the books there.
+        assert_eq!(guard(at, at + BLOCK), Some(vec![at / BLOCK]));
+        {
+            let g = guards();
+            assert!(g.protected.contains(&(at / BLOCK + 1)) && !g.clean.contains(&(at / BLOCK + 1)));
+        }
+        // Touched: real, and read-only as another view of a guarded page.
+        // SAFETY: made real by the read's fault.
+        assert_eq!(unsafe { ((at + BLOCK + 9) as *const u8).read_volatile() }, pattern(9));
+        assert!(mapped(at + BLOCK) && !writable(at + BLOCK));
+        // A write through it faults and opens both: the guarded view hears of it.
+        // SAFETY: read-write once the handler has opened it.
+        unsafe { ((at + BLOCK + 9) as *mut u8).write_volatile(0x99) };
+        assert!(writable(at) && writable(at + BLOCK));
+        assert_eq!(held(ours, 9, 1), [0x99]);
+        assert_eq!(guard(at, at + BLOCK), Some(vec![at / BLOCK]));
+        let_go(at);
+        let_go(at + BLOCK);
+        end(section, ours);
+    }
+
+    /// The copy in place (`crate::plaincopy`) over views in the books: its own handler would end the copy at
+    /// the first byte ("a page that was not there"); the fault case is ahead of it, the views are made real
+    /// under the copy and the copy goes on.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn the_copy_in_place_over_views_in_the_books_goes_on() {
+        books();
+        let (section, ours, at) = scene(2);
+        keep(at, section, 0, ours);
+        keep(at + BLOCK, section, BLOCK, ours);
+        let mut out = vec![0u8; 2 * BLOCK];
+        assert!(crate::plaincopy::guarded_for_tests(out.as_mut_ptr(), at as *const u8, out.len()));
+        assert!(out.iter().enumerate().all(|(i, &b)| b == pattern(i)));
+        assert!(!soft_any(at, 2 * BLOCK) && mapped(at) && mapped(at + BLOCK));
+        let_go(at);
+        let_go(at + BLOCK);
+        end(section, ours);
+    }
+
+    /// (verify) A read of ours of a view that would be kept is compared with what the books would read: the
+    /// same, and a page that is made to differ is counted; a write of ours there would have made the view real.
+    #[test]
+    fn verify_compares_what_the_books_would_read_and_counts_a_page_that_differs() {
+        books();
+        let (section, ours, at) = scene(2);
+        map_real(at, section, 0);
+        would_be().push((at, ours));
+        soft_view_would(at, BLOCK, true);
+        let before = (soft_view_totals()[1], SOFT_N[SN_SAME].load(Relaxed), SOFT_N[SN_WOULD_WRITES].load(Relaxed));
+        let mut out = vec![0u8; 4096];
+        assert!(crate::host::read_into((at + 64) as *const u8, &mut out));
+        assert_eq!(SOFT_N[SN_SAME].load(Relaxed), before.1 + 1);
+        assert_eq!(soft_view_totals()[1], before.0);
+        // Made to differ: the books would read the section's other page.
+        would_be().iter_mut().filter(|v| v.0 == at).for_each(|v| v.1 = ours + BLOCK);
+        assert!(crate::host::read_into((at + 64) as *const u8, &mut out));
+        assert_eq!(soft_view_totals()[1], before.0 + 1, "the page that differs is counted");
+        // A write of ours there would have made the view real.
+        let bytes = [1u8; 4];
+        writing(at, bytes.len());
+        crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), bytes.len());
+        assert_eq!(SOFT_N[SN_WOULD_WRITES].load(Relaxed), before.2 + 1);
+        let_go(at);
+        end(section, ours);
+    }
+
+    /// The bits' looks over ranges of any length.
+    #[test]
+    fn bits_tell_any_the_next_set_and_take() {
+        static B: Bits = Bits::new();
+        assert!(!B.any(0, usize::MAX) && B.next_set(0, usize::MAX).is_none());
+        let far = 0x7ff0_0000_0000usize / BLOCK;
+        for block in [5, 64, 4096 * 70, far] {
+            B.set(block);
+        }
+        assert_eq!(B.next_set(0, usize::MAX), Some(5));
+        assert_eq!(B.next_set(6, usize::MAX), Some(64));
+        assert_eq!(B.next_set(65, usize::MAX), Some(4096 * 70));
+        assert_eq!(B.next_set(4096 * 70 + 1, usize::MAX), Some(far));
+        assert_eq!(B.next_set(far + 1, usize::MAX), None);
+        assert!(B.any(5, 6) && !B.any(6, 64) && B.any(6, 65) && !B.any(0, 5));
+        assert_eq!(B.next_set(0, 5), None);
+        assert!(B.take(64) && !B.take(64) && !B.take(7));
+        assert_eq!(B.next_set(6, usize::MAX), Some(4096 * 70));
+        // Past the address space: nothing, and no long walk.
+        assert!(!B.any(usize::MAX / BLOCK, usize::MAX));
     }
 }

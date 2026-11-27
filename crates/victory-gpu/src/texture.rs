@@ -1410,7 +1410,11 @@ impl Staging {
             let _ = changed;
             return size;
         }
-        if through_copy() {
+        // (`VICTORY_SOFT_VIEWS`) A texture with pages in views the runtime keeps in its books alone has no
+        // memory to read in place there (the read would fault, and make every one of them real): its bytes
+        // come from the books, through the copy ([`with_title`]). `_mapped` is held: no view becomes one of
+        // those before the read below is done.
+        if through_copy() || crate::watch::soft_any(start, size) {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
@@ -1432,6 +1436,8 @@ impl Staging {
             return with_read(size, |read| {
                 // SAFETY: as below; only the copy happens under `_mapped`.
                 unsafe { std::ptr::copy_nonoverlapping(self.memory, read.as_mut_ptr(), size) };
+                // (`VICTORY_SOFT_VIEWS=verify`: what of it would have come from the books is compared with them.)
+                crate::watch::soft_verify(start, size);
                 drop(_mapped);
                 let hash = digest(read);
                 #[cfg(feature = "diagnostics")]
@@ -1452,6 +1458,9 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        // (`VICTORY_SOFT_VIEWS=verify`: this read in place is the one `copies` takes from the books, for a
+        // texture in the card's views of the pool; what the books would have read is compared with it.)
+        crate::watch::soft_verify(start, size);
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1734,6 +1743,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
     let (first, last) = (at / KERNEL_PAGE, at.saturating_add(len - 1) / KERNEL_PAGE);
     let of = last - first + 1;
     let mut there = 0;
+    // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is there, as far as the title and every
+    // caller go (its pages are committed; reads of it come from the books, writes make it real): the host,
+    // which has a placeholder there, would say it is not, and a texture or a copy would be left out in silence.
+    let soft = crate::watch::soft_any(at, len);
     // SAFETY: plain data.
     let mut info: [PSAPI_WORKING_SET_EX_INFORMATION; 256] = unsafe { std::mem::zeroed() };
     let mut page = first;
@@ -1755,7 +1768,10 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
             let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            if valid
+                || (soft && crate::watch::soft_any((page + i) * KERNEL_PAGE, 1))
+                || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte)
+            {
                 there += 1;
             } else if all {
                 return (there, of);
@@ -1771,6 +1787,12 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     let mut p = at as usize;
     let end = p + len;
     while p < end {
+        // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is committed, whatever the host says of
+        // its placeholder ([`readable`]).
+        if crate::watch::soft_any(p, 1) {
+            p = (p / SOFT_BLOCK + 1) * SOFT_BLOCK;
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -1782,6 +1804,9 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
     }
     true
 }
+
+/// The 64 KiB block a view in the runtime's books alone is (`crate::watch`, `VICTORY_SOFT_VIEWS`).
+const SOFT_BLOCK: usize = 64 << 10;
 
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
@@ -1828,16 +1853,28 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     }
     let (mut p, mut there) = (start, 0u64);
     while p < end {
+        // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is committed ([`readable`]).
+        if crate::watch::soft_any(p, 1) {
+            let next = ((p / SOFT_BLOCK + 1) * SOFT_BLOCK).min(end);
+            there += (next - p) as u64;
+            p = next;
+            continue;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+        let mut next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
         if n == 0 || next <= p {
             break;
         }
         if info.State == MEM_COMMIT {
             there += (next - p) as u64;
+        } else if let Some(soft) = crate::watch::soft_next(p / SOFT_BLOCK, next.div_ceil(SOFT_BLOCK))
+            && soft * SOFT_BLOCK > p
+        {
+            // (What the host calls one reserved stretch may hold such views further on.)
+            next = next.min(soft * SOFT_BLOCK);
         }
         p = next;
     }
