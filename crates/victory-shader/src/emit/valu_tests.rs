@@ -1419,6 +1419,64 @@ fn ds_min_max_f32_are_atomic_across_waves() {
     }
 }
 
+const DS_ADD_U32: u8 = 0x00;
+const DS_ADD_RTN_U32: u8 = 0x20;
+
+/// `f` with a test's mode for `VICTORY_LDS_NEGATED_ADD` on this thread.
+fn with_negated_add<R>(mode: super::lower::NegAdd, f: impl FnOnce() -> R) -> R {
+    super::lower::TEST_LDS_NEGATED_ADD.set(Some(mode));
+    let r = f();
+    super::lower::TEST_LDS_NEGATED_ADD.set(None);
+    r
+}
+
+#[test]
+fn an_lds_add_of_a_negated_value_subtracts_and_returns_the_old_value() {
+    // weatherParticle:CS_BeginUpdate's tail: v3 = 0 - v2 (v_sub_nc_u32), then ds_add_rtn_u32 of v3, whose atomic add
+    // NVIDIA's compiler refuses. Both forms give the old value, and old - v2 after.
+    use super::lower::NegAdd;
+    let cases = [[7u32, 3, 0, 0], [0, 1, 0, 0], [5, 0xFFFF_FFFF, 0, 0], [0x8000_0000, 0x8000_0001, 0, 0]];
+    for mode in [NegAdd::Off, NegAdd::Cas] {
+        let mut old = vec![vop1(0x001, 5, 0x80)];
+        old.extend(ds(DS_WRITE_B32, 0, 5, 1));
+        old.push(vop2(0x26, 3, 0x80, 2)); // v_sub_nc_u32 v3, 0, v2
+        old.extend(ds(DS_ADD_RTN_U32, 0, 5, 3));
+        let mut after = vec![vop1(0x001, 5, 0x80)];
+        after.extend(ds(DS_WRITE_B32, 0, 5, 1));
+        after.push(vop2(0x26, 3, 0x80, 2));
+        after.extend(ds(DS_ADD_U32, 0, 5, 3));
+        after.extend(ds(DS_READ_B32, 0, 5, 0));
+        for (body, returns_old) in [(old, true), (after, false)] {
+            let shader = with_negated_add(mode, || build_cs(&body, 1, 512));
+            // One thread with LDS declares WaveSize(32), which WARP refuses: hardware only.
+            run_cases_on(&shader, &cases, &[("hardware", false)], |backend, _, inp, got| {
+                let want = if returns_old { inp[0] } else { inp[0].wrapping_sub(inp[1]) };
+                assert_eq!(got, want, "{backend} {mode:?}: {:#x} less {:#x} gave {got:#x}, want {want:#x}", inp[0], inp[1]);
+            });
+        }
+    }
+}
+
+#[test]
+fn an_lds_add_of_a_negated_value_is_atomic_across_waves() {
+    // 64 threads (two host waves of 32): LDS[0] = v1, then every thread adds 0 - (thread + 1); v0 = LDS[0] after.
+    use super::lower::NegAdd;
+    for mode in [NegAdd::Off, NegAdd::Cas] {
+        let mut body = vec![vop1(0x001, 5, 0x80)];
+        body.extend(ds(DS_WRITE_B32, 0, 5, 1));
+        body.push(S_BARRIER);
+        body.push(vop2(0x25, 6, 0x81, 0)); // v_add_nc_u32 v6, 1, v0
+        body.push(vop2(0x26, 6, 0x80, 6)); // v_sub_nc_u32 v6, 0, v6
+        body.extend(ds(DS_ADD_U32, 0, 5, 6));
+        body.push(S_BARRIER);
+        body.extend(ds(DS_READ_B32, 0, 5, 0));
+        let shader = with_negated_add(mode, || build_cs(&body, 64, 512));
+        run_cases(&shader, &[[10_000, 0, 0, 0]], |backend, _, _, got| {
+            assert_eq!(got, 10_000 - 64 * 65 / 2, "{backend} {mode:?}");
+        });
+    }
+}
+
 #[test]
 fn v_cmp_class_f16_matches_rdna2() {
     // v_cmp_class_f16_e64 s6, v1, v2 (VOP3 opcode 0x08f); v_cndmask_b32_e64 v0, 0, 1, s6

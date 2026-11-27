@@ -217,6 +217,9 @@ struct Lower<'a> {
     lane_fail: HashMap<Value, Why>,
     vals: HashMap<Value, Val>,
     floats: HashMap<Value, V>,
+    /// Values a `v_sub_nc_u32 d, 0, x` (or `v_subrev_nc_u32 d, x, 0`) made, d -> x: an LDS atomic add of d is a
+    /// subtraction of x ([`lds_negated_add`]).
+    negs: HashMap<V, V>,
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
@@ -1392,6 +1395,40 @@ thread_local! {
     pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// How an LDS atomic subtraction is made ([`lds_negated_add`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NegAdd {
+    /// As before: an add of `0 - x` stays an atomic add, `ds_sub` an atomic subtract.
+    Off,
+    /// A compare-exchange loop that writes `old - x` and returns `old` ([`Lower::lds_int_sub`]).
+    Cas,
+    /// An atomic subtract (a test of the driver only).
+    Sub,
+}
+
+/// `VICTORY_LDS_NEGATED_ADD`: an LDS atomic add of a negated value (`v_sub_nc_u32 d, 0, x`, then `ds_add_u32` or
+/// `ds_add_rtn_u32` of d) and an LDS atomic subtract (`ds_sub_*`): unset as before; `cas` (or `1`) a
+/// compare-exchange loop; `sub` an atomic subtract. NVIDIA's compiler stops at an assertion on the first form and
+/// answers "out of memory" (weatherParticle:CS_BeginUpdate 7f61193d, three sessions of three in the owner's play).
+fn lds_negated_add() -> NegAdd {
+    #[cfg(test)]
+    if let Some(mode) = TEST_LDS_NEGATED_ADD.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<NegAdd> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LDS_NEGATED_ADD").ok().as_deref().map(str::trim) {
+        Some("cas" | "1") => NegAdd::Cas,
+        Some("sub") => NegAdd::Sub,
+        _ => NegAdd::Off,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lds_negated_add`], for its thread only.
+    pub(super) static TEST_LDS_NEGATED_ADD: std::cell::Cell<Option<NegAdd>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_D16_BITS=1`: d16 loads and gathers through views whose format
 /// the translator does not know keep an integer view's 16 bits
 /// ([`Lower::d16_bits`]); fxceless #927's halves places are not touched
@@ -1752,6 +1789,7 @@ impl<'a> Lower<'a> {
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
+            negs: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
             body_entry: entry,
@@ -5103,6 +5141,28 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // An add of a negated value is a subtraction (`VICTORY_LDS_NEGATED_ADD`): NVIDIA's compiler stops at an
+        // assertion on an LDS atomic add of `0 - x` and answers "out of memory" (weatherParticle:CS_BeginUpdate).
+        let neg_mode = lds_negated_add();
+        let sub_of = match rmw {
+            Some(Rmw::Add) => self.negs.get(&v0).copied(),
+            Some(Rmw::Sub) => Some(v0),
+            _ => None,
+        };
+        if neg_mode != NegAdd::Off
+            && let Some(x) = sub_of
+        {
+            let at = self.begin_guarded(guard);
+            let r = match neg_mode {
+                NegAdd::Cas => self.lds_int_sub(p, x),
+                _ => self.s.m.atomic(self.cur, Rmw::Sub, p, x),
+            };
+            let r = self.end_guarded(at, &[(r, outside)])[0];
+            if let Some(reg) = dst_reg {
+                self.write(inst, Reg::V(reg), r, None);
+            }
+            return Ok(());
+        }
         let at = self.begin_guarded(guard);
         let r = match rmw {
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
@@ -5117,6 +5177,25 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg), r, None);
         }
         Ok(())
+    }
+
+    /// The LDS dword at `p` less `x` by a compare-exchange loop; the old value returns (what `ds_sub_rtn_u32`,
+    /// or `ds_add_rtn_u32` of `0 - x`, gives). The form NVIDIA's compiler takes ([`lds_negated_add`]).
+    fn lds_int_sub(&mut self, p: V, x: V) -> V {
+        let pre = self.cur;
+        let init = self.s.m.load(pre, p);
+        let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(pre, Term::Br(lp));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(lp, i32t);
+        self.cur = lp;
+        let new = self.s.m.bin(lp, Bin::Sub, old, x);
+        let prev = self.s.m.cmpxchg(lp, p, old, new);
+        let done = self.s.m.cmp(lp, pred::EQ, prev, old);
+        self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
+        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.cur = exit;
+        old
     }
 
     /// `ds_max_f32` (`max`) or `ds_min_f32` on the LDS dword at `p` with
@@ -5208,6 +5287,15 @@ impl<'a> Lower<'a> {
         let inst: &'a Inst = &self.x.p.blocks[b].insts[i];
         let offset = inst.machine.offset;
         let name = inst.name();
+        // Diagnostics only (`super::diag_skipped`): a console instruction cut out of the program to find what a
+        // driver's compiler cannot take; what it writes reads 0. Branches stay (the structure is made before this).
+        if super::diag_skipped(offset) && !matches!(inst.fields, Fields::Sopp { .. }) {
+            for &(_, v) in &inst.writes {
+                let z = self.s.m.i32(0);
+                self.vals.insert(v, Val::I32(z));
+            }
+            return Ok(());
+        }
         self.local_ok = name.starts_with("s_bcnt1_i32_")
             || name.starts_with("s_ff1_i32_")
             || name.starts_with("v_mbcnt_");
@@ -9267,7 +9355,11 @@ impl<'a> Lower<'a> {
                     "v_subrev_nc_u32" => (Bin::Sub, b, a),
                     _ => (Bin::Mul, a, b),
                 };
-                self.s.m.bin(c, op, a, b)
+                let r = self.s.m.bin(c, op, a, b);
+                if op == Bin::Sub && self.s.m.int_value(a) == Some(0) {
+                    self.negs.insert(r, b);
+                }
+                r
             }
             "v_xnor_b32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);

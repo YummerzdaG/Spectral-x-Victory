@@ -332,6 +332,65 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+std::thread_local! {
+    /// The one console instruction [`diag_sweep`] cuts out now.
+    static DIAG_SWEEP_AT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Diagnostics only: whether the lowering leaves out the console instruction at `offset` (its writes read 0).
+/// `VICTORY_DIAG_SKIP=<hex offsets, comma separated>` names them for every program; [`diag_sweep`] one at a time.
+/// For finding what a driver cannot take in one program (weatherParticle:CS_BeginUpdate 7f61193d, whose pipeline
+/// NVIDIA's compiler refuses as "out of memory"); never in a run. In the fingerprint by its name.
+pub(crate) fn diag_skipped(offset: usize) -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static SET: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
+        let set = SET.get_or_init(|| {
+            std::env::var("VICTORY_DIAG_SKIP")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|w| usize::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok())
+                .collect()
+        });
+        set.contains(&offset) || DIAG_SWEEP_AT.get() == Some(offset)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let _ = offset;
+        false
+    }
+}
+
+/// Diagnostics only: `VICTORY_DIAG_SWEEP_LIST=<file of hex offsets>` and `VICTORY_DIAG_SWEEP_OUT=<folder>`: before
+/// a program is emitted as asked ([`emit`], which every translation goes through), it is emitted once per listed
+/// offset with that one instruction cut out ([`diag_skipped`]), each DXIL written to `<folder>/skip_<offset>.dxil`
+/// (a line in `<folder>/sweep.txt` each).
+#[cfg(feature = "diagnostics")]
+fn diag_sweep(make: &dyn Fn() -> Result<HostShader, ShaderError>) {
+    use std::io::Write;
+    let (Ok(list), Ok(out)) = (std::env::var("VICTORY_DIAG_SWEEP_LIST"), std::env::var("VICTORY_DIAG_SWEEP_OUT")) else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&list) else { return };
+    let out = std::path::PathBuf::from(out);
+    let _ = std::fs::create_dir_all(&out);
+    let Ok(mut log) = std::fs::File::create(out.join("sweep.txt")) else { return };
+    for word in text.split(|c: char| c.is_whitespace() || c == ',') {
+        let Ok(at) = usize::from_str_radix(word.trim_start_matches("0x"), 16) else { continue };
+        DIAG_SWEEP_AT.set(Some(at));
+        let made = make();
+        DIAG_SWEEP_AT.set(None);
+        let line = match made {
+            Ok(s) => match std::fs::write(out.join(format!("skip_{at:06x}.dxil")), &s.dxil) {
+                Ok(()) => format!("{at:06x} {} bytes", s.dxil.len()),
+                Err(e) => format!("{at:06x} not written: {e}"),
+            },
+            Err(e) => format!("{at:06x} does not translate: {e}"),
+        };
+        let _ = writeln!(log, "{line}");
+    }
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
@@ -380,6 +439,21 @@ pub fn with_wave_wide<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<HostShader, ShaderError> {
+    #[cfg(feature = "diagnostics")]
+    if !DIAG_SWEEP_AT.get().is_some() && std::env::var_os("VICTORY_DIAG_SWEEP_LIST").is_some() {
+        diag_sweep(&|| emit_once(c, native, p, st, io, res));
+    }
+    emit_once(c, native, p, st, io, res)
+}
+
+fn emit_once(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
