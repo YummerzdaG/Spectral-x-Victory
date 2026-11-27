@@ -11309,7 +11309,9 @@ impl Meter {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
-            "indirect mesh and compute dispatches: the largest group count asked for {mesh_largest} (run: at most 65535 a dimension), {mesh_groups:.0} groups asked per frame"
+            "indirect mesh and compute dispatches: the largest group count asked for {mesh_largest} (run: at most 65535 a dimension), {mesh_groups:.0} groups asked per frame; compute records are in these numbers: {} (VICTORY_CLAMP_ASKED_COMPUTE=1; a compute record in parts runs up to {} groups in x)",
+            if crate::indirect::asked_compute() != 0 { "yes" } else { "NO, mesh records only" },
+            crate::indirect::SPLIT * 65_535
         );
         // (Run 200 counted indirect compute records asking for 77,000 to
         // 98,000 groups in x, 0.2 to 0.8 a frame, cut to the 65,535 one
@@ -11491,6 +11493,29 @@ impl Meter {
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         {
+            let [draws, dispatches, ours] =
+                [0, 1, 2].map(|i| crate::draw::NO_SAMPLER_HEAP[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if draws + dispatches + ours > 0.0 {
+                tracing::info!(
+                    "root signatures set on host lists while the title had no sampler heap bound, per frame: {draws:.1} for draws, \
+                     {dispatches:.1} for dispatches (every root signature of ours indexes the sampler heap directly, and D3D12 \
+                     wants one bound first); a sampler heap of ours was bound in its place {ours:.1} times a frame \
+                     (VICTORY_SAMPLER_HEAP_OURS=1)"
+                );
+            }
+        }
+        {
+            let [left, dropped] = [0, 1].map(|i| crate::draw::HEAP_RANGES_LEFT[i].load(Ordering::Relaxed));
+            if left > 0 || dropped > 0 {
+                tracing::info!(
+                    "view heaps the title destroyed while the buffer-view passes kept a slot map of theirs, since the start: \
+                     at most {left} left behind under the heap's address (the next heap made at that address finds the old \
+                     map; VICTORY_HEAP_RANGES_BY_ID=1 keeps the maps by the heap's identity and drops them with it), \
+                     {dropped} dropped with their heap"
+                );
+            }
+        }
+        {
             let [busy, detiling, lists, shown, again, left] =
                 std::array::from_fn::<f64, 6, _>(|i| crate::heap_worker::STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if busy > 0.0 {
@@ -11531,6 +11556,38 @@ impl Meter {
                 crate::draw::EARLY_CATCH_UPS[0].load(Ordering::Relaxed),
                 crate::draw::EARLY_CATCH_UPS[1].load(Ordering::Relaxed) as f64 / 1e3
             );
+            let [samplers, invalid] = [0, 1].map(|i| crate::sampler::INVALID[i].load(Ordering::Relaxed));
+            if invalid > 0 {
+                tracing::info!(
+                    "sampler descriptions with a field the host calls invalid as we pass it on (an address mode outside 1 to \
+                     5, a bias or a level-of-detail bound that is not a number or out of range), since the start: {invalid} of \
+                     {samplers} (upstream VIctory e6fe8ecb makes them valid: counted first, not ported)"
+                );
+            }
+            let [rects, left, unknown] = [0, 1, 2].map(|i| crate::primitive::RECTS_ON_CPU[i].load(Ordering::Relaxed));
+            if left > 0 || unknown > 0 {
+                tracing::info!(
+                    "rectangles completed on the CPU (pipelines without the geometry stage), since the start: {rects}; vertex \
+                     elements of theirs left at the first corner's value for their format: {left} that \
+                     VICTORY_RECT_NORMALIZED=1 completes (8- and 16-bit normalised), {unknown} of formats it does not know either"
+                );
+            }
+            let [cuts, rewritten] = [0, 1].map(|i| crate::draw::TARGETS_REPLAYED[i].load(Ordering::Relaxed));
+            if rewritten > 0 {
+                tracing::info!(
+                    "render targets set again after a list cut, since the start: {cuts}, of them {rewritten} where the title had \
+                     rewritten a target's or the depth's descriptor since it set them (the rest of the list then draws into \
+                     the view the slot holds now; VICTORY_TARGETS_CAPTURED=1: into the one the title set)"
+                );
+            }
+            let [no_heap, passed_over] = [0, 1].map(|i| crate::draw::EARLY_NO_HEAP[i].load(Ordering::Relaxed));
+            if no_heap > 0 || passed_over > 0 {
+                tracing::info!(
+                    "early passes over textures picked by index, since the start: {no_heap} frames gave their one early turn to a \
+                     draw with no view heap bound and had no early pass (VICTORY_EARLY_HEAP_FIRST=1 looks for the heap before \
+                     the turn is taken); {passed_over} such draws were passed over with it"
+                );
+            }
             tracing::info!(
                 "copies left out since the start because both sides were one host texture: {}",
                 crate::list::SELF_COPIES.load(Ordering::Relaxed)

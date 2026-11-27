@@ -1516,6 +1516,22 @@ impl HostHeap {
     }
 }
 
+/// A sampler heap of our own, one slot holding a plain point sampler: bound
+/// on a host list whose title binds no sampler heap, when asked
+/// (`crate::draw`'s `samplers_ours`; after upstream VIctory e53474cd). Every
+/// root signature of ours says its sampler heap is indexed directly, and
+/// D3D12 wants one bound before such a signature is set. Made at its first
+/// use, kept for the process's life.
+pub(crate) fn fallback_samplers() -> Option<&'static HostHeap> {
+    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| {
+        let heap = HostHeap::new(true, 1)?;
+        null_sampler(heap.cpu(0));
+        Some(heap)
+    })
+    .as_ref()
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
