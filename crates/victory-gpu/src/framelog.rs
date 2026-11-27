@@ -182,6 +182,42 @@ pub enum T {
     /// committing and unmapping them.
     DiskViews,
     DiskViewUs,
+    /// `VICTORY_REFRESH_SPLIT=1` (`crate::refresh_split`, diagnostics builds): a submission's texture checks
+    /// (calls; their whole time, ns), those that read title memory and their bytes, of them the reads while
+    /// the runtime remapped title memory and their bytes; inside the checks, nanoseconds: the textures'
+    /// locks, asking the write watch or the guards, waiting for title memory to hold still, hashing (and its
+    /// bytes), detiling (and its bytes); hashing and detiling outside the checks (ns, bytes); the
+    /// subresource copies uploads recorded and their bytes; DirectStorage's writes noted and their bytes;
+    /// textures read that it wrote since their last check (count, the textures' bytes, the bytes of its 64
+    /// KiB blocks), textures it wrote whose check read nothing (count, the blocks' bytes); the split's own
+    /// time (ns).
+    SplitChecks,
+    SplitCheckNs,
+    SplitReads,
+    SplitReadBytes,
+    SplitNoWaitReads,
+    SplitNoWaitBytes,
+    SplitLockNs,
+    SplitAskNs,
+    SplitStillNs,
+    SplitHashNs,
+    SplitHashBytes,
+    SplitDetileNs,
+    SplitDetileBytes,
+    SplitHashOutNs,
+    SplitHashOutBytes,
+    SplitDetileOutNs,
+    SplitDetileOutBytes,
+    SplitLevels,
+    SplitLevelBytes,
+    SplitDiskNotes,
+    SplitDiskNoteBytes,
+    SplitDiskTextures,
+    SplitDiskTextureBytes,
+    SplitDiskWrittenBytes,
+    SplitDiskUnread,
+    SplitDiskUnreadBytes,
+    SplitOwnNs,
     Count,
 }
 
@@ -191,6 +227,12 @@ static TOTAL: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 /// Adds to a total.
 pub fn add(t: T, n: u64) {
     TOTAL[t as usize].fetch_add(n, Relaxed);
+}
+
+/// A total now (for tests).
+#[cfg(test)]
+pub(crate) fn total(t: T) -> u64 {
+    TOTAL[t as usize].load(Relaxed)
 }
 
 /// Takes from a total (a time that was summed over threads is corrected
@@ -628,6 +670,63 @@ fn remap_meter(f: &Frame) -> String {
     )
 }
 
+/// `VICTORY_REFRESH_SPLIT`'s part for a frame (`f` may be a mean of frames): a submission's texture checks
+/// split into their steps, DirectStorage's share of what they read, and the frame log's own texture refresh
+/// and title copies beside them (`crate::refresh_split`).
+#[cfg(feature = "diagnostics")]
+fn split_text(f: &Frame) -> String {
+    let t = |x: T| f.t[x as usize];
+    // Nanoseconds as milliseconds, bytes as megabytes.
+    let m = |x: T| f.t[x as usize] / 1e6;
+    let check = m(T::SplitCheckNs);
+    let steps = m(T::SplitLockNs) + m(T::SplitAskNs) + m(T::SplitStillNs) + m(T::SplitHashNs) + m(T::SplitDetileNs);
+    format!(
+        "{:.0} checks {:.1} ms, {:.0} read {:.1} MB ({:.0} of them, {:.1} MB, while the runtime remapped title memory); in \
+         the checks: the textures' locks {:.2} ms, asking the write watch and the guards {:.2}, waiting for title memory \
+         to hold still {:.2}, hashing {:.2} ms {:.1} MB, detiling {:.2} ms {:.1} MB, the rest (reading title memory, the \
+         lookups) {:.2}; outside the checks: hashing {:.2} ms {:.1} MB, detiling {:.2} ms {:.1} MB | uploads recorded \
+         {:.0}: {:.0} subresource copies {:.1} MB; staging {:.0} made {:.0} reused | DirectStorage: {:.0} writes noted \
+         {:.1} MB; of the textures read, {:.0} written by it since their last check ({:.1} MB of textures, {:.1} MB of \
+         its 64 KiB blocks); written by it and read nothing {:.0} ({:.1} MB of its blocks) | beside: the frame log's \
+         texture refresh {:.1} ms; title copies {:.1} ms {:.1} MB | the split's own time (the stamps and the lookups) \
+         {:.2} ms",
+        t(T::SplitChecks),
+        check,
+        t(T::SplitReads),
+        m(T::SplitReadBytes),
+        t(T::SplitNoWaitReads),
+        m(T::SplitNoWaitBytes),
+        m(T::SplitLockNs),
+        m(T::SplitAskNs),
+        m(T::SplitStillNs),
+        m(T::SplitHashNs),
+        m(T::SplitHashBytes),
+        m(T::SplitDetileNs),
+        m(T::SplitDetileBytes),
+        (check - steps).max(0.0),
+        m(T::SplitHashOutNs),
+        m(T::SplitHashOutBytes),
+        m(T::SplitDetileOutNs),
+        m(T::SplitDetileOutBytes),
+        t(T::Uploads),
+        t(T::SplitLevels),
+        m(T::SplitLevelBytes),
+        f.s[S_STAGING_MADE],
+        f.s[S_STAGING_REUSED],
+        t(T::SplitDiskNotes),
+        m(T::SplitDiskNoteBytes),
+        t(T::SplitDiskTextures),
+        m(T::SplitDiskTextureBytes),
+        m(T::SplitDiskWrittenBytes),
+        t(T::SplitDiskUnread),
+        m(T::SplitDiskUnreadBytes),
+        t(T::RefreshUs) / 1e3,
+        t(T::CopyUs) / 1e3,
+        t(T::CopyBytes) / 1e6,
+        m(T::SplitOwnNs),
+    )
+}
+
 /// The mean of `frames` (not empty).
 fn mean(frames: &[&Frame]) -> Frame {
     let n = frames.len() as f64;
@@ -677,9 +776,24 @@ fn lines(frames: &[Frame], usual: f64, seconds: f64) -> Vec<String> {
     }
     for f in long.iter().take(LONG_MOST) {
         out.push(format!("long frame {} at {:.1} s: {}", f.number, f.at, text(f)));
+        #[cfg(feature = "diagnostics")]
+        if crate::refresh_split::on() {
+            out.push(format!("the texture refresh of long frame {}, split (VICTORY_REFRESH_SPLIT=1): {}", f.number, split_text(f)));
+        }
     }
     if long.len() > LONG_MOST {
         out.push(format!("long frames: {} more in this reading are not listed", long.len() - LONG_MOST));
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::refresh_split::on() {
+        let all: Vec<&Frame> = frames.iter().collect();
+        out.push(format!(
+            "the texture refresh per frame, split (VICTORY_REFRESH_SPLIT=1): the mean of the reading's {} frames ({} of \
+             them long): {}",
+            frames.len(),
+            long.len(),
+            split_text(&mean(&all))
+        ));
     }
     out
 }
@@ -790,6 +904,33 @@ mod tests {
         f.t[T::PresentUs as usize] = ms * 100.0;
         f.t[T::Uploads as usize] = ms;
         f
+    }
+
+    /// With `VICTORY_REFRESH_SPLIT` on, each listed long frame is followed by its split, and the reading ends
+    /// with the split of its mean; off, nothing is added.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_split_follows_each_long_frame_when_on() {
+        let mut frames: Vec<Frame> = [150.0, 160.0, 400.0, 150.0].iter().enumerate().map(|(i, &ms)| frame(i as u64, ms)).collect();
+        frames[2].t[T::SplitChecks as usize] = 12.0;
+        frames[2].t[T::SplitCheckNs as usize] = 6e6;
+        frames[2].t[T::SplitDetileNs as usize] = 3e6;
+        frames[2].t[T::SplitHashNs as usize] = 1e6;
+        frames[2].t[T::SplitDiskTextures as usize] = 4.0;
+        crate::refresh_split::set_test(Some(false));
+        assert_eq!(lines(&frames, 150_000.0, 1.0).len(), 3, "off: no split lines");
+        crate::refresh_split::set_test(Some(true));
+        let out = lines(&frames, 150_000.0, 1.0);
+        assert_eq!(out.len(), 5, "{out:#?}");
+        assert!(out[2].starts_with("long frame 2 at"), "{}", out[2]);
+        assert!(out[3].starts_with("the texture refresh of long frame 2, split"), "{}", out[3]);
+        assert!(out[3].contains("12 checks 6.0 ms"), "{}", out[3]);
+        assert!(out[3].contains("the rest (reading title memory, the lookups) 2.00"), "{}", out[3]);
+        assert!(out[3].contains("4 written by it since their last check"), "{}", out[3]);
+        assert!(out[4].starts_with("the texture refresh per frame, split"), "{}", out[4]);
+        assert!(out[4].contains("the mean of the reading's 4 frames (1 of them long)"), "{}", out[4]);
+        assert!(out[4].contains("3 checks 1.5 ms"), "the mean: 12 checks and 6 ms over 4 frames: {}", out[4]);
+        crate::refresh_split::set_test(None);
     }
 
     #[test]

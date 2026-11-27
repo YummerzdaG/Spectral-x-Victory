@@ -2437,6 +2437,9 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    // `VICTORY_REFRESH_SPLIT`: DirectStorage's bytes are there (counted only).
+    #[cfg(feature = "diagnostics")]
+    crate::refresh_split::disk_wrote(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {

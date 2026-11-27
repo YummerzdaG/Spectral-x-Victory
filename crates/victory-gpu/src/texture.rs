@@ -79,6 +79,10 @@ pub(crate) struct Staging {
     /// pool of spare staging buffers ([`staging_buffer`]); 0: a buffer of
     /// its own, released when this is dropped.
     pooled: u64,
+    /// `VICTORY_REFRESH_SPLIT` (`crate::refresh_split`): DirectStorage's stamp when this texture's last check
+    /// began.
+    #[cfg(feature = "diagnostics")]
+    disk_seen: std::sync::atomic::AtomicU64,
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -281,11 +285,18 @@ fn digest(bytes: &[u8]) -> Digest {
         HASH_FAST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         HASH_FAST[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
-    match mode {
+    #[cfg(feature = "diagnostics")]
+    let started = crate::refresh_split::on().then(std::time::Instant::now);
+    let out = match mode {
         0 => Digest::Strong(blake3::hash(bytes)),
         1 => Digest::Fast(hash128(bytes)),
         _ => Digest::Both(blake3::hash(bytes), hash128(bytes)),
+    };
+    #[cfg(feature = "diagnostics")]
+    if let Some(started) = started {
+        crate::refresh_split::hashed(started, bytes.len());
     }
+    out
 }
 
 /// With the frame-rate lines: what [`digest`] hashed per frame over `frames`, and what `=check` found.
@@ -697,7 +708,12 @@ pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { st
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
     let started = std::time::Instant::now();
     let out = f();
-    let us = started.elapsed().as_micros() as u64;
+    let elapsed = started.elapsed();
+    let us = elapsed.as_micros() as u64;
+    #[cfg(feature = "diagnostics")]
+    if crate::refresh_split::on() {
+        crate::refresh_split::waited(slot, elapsed.as_nanos() as u64);
+    }
     REFRESH_WAITS[slot].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
     if slot == 2 {
         crate::framelog::add(crate::framelog::T::RefreshStillUs, us);
@@ -1235,6 +1251,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
             // SAFETY: live resources.
             let (gpu, d) = unsafe { (staging.buffer.GetGPUVirtualAddress(), texture.GetDesc()) };
             let len = u64::from(f.RowPitch) * u64::from(staging.rows[i]) * u64::from(f.Depth);
+            crate::refresh_split::level_uploaded(len);
             list.note_read(
                 || {
                     format!(
@@ -1584,11 +1601,17 @@ impl Staging {
 
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let check = crate::refresh_split::check_begin();
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
         let us = whole.elapsed().as_micros() as u64;
         REFRESH_WAITS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
         crate::framelog::add(crate::framelog::T::RefreshUs, us);
+        #[cfg(feature = "diagnostics")]
+        if let Some(check) = check {
+            crate::refresh_split::check_end(check, read, self.memory as usize, self.size, &self.disk_seen);
+        }
         read
     }
 
@@ -1828,8 +1851,20 @@ impl Staging {
         refresh_unlocked_with(self.memory, last, size, detile_partial(), |bytes| self.detile(bytes))
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    /// Detiles `tiled` (the texture's memory) into the staging buffer ([`Staging::detile_now`]), timed for
+    /// `VICTORY_REFRESH_SPLIT`.
     fn detile(&self, tiled: &[u8]) {
+        #[cfg(feature = "diagnostics")]
+        let started = crate::refresh_split::on().then(std::time::Instant::now);
+        self.detile_now(tiled);
+        #[cfg(feature = "diagnostics")]
+        if let Some(started) = started {
+            crate::refresh_split::detiled(started, tiled.len());
+        }
+    }
+
+    /// Detiles `tiled` (the texture's memory) into the staging buffer.
+    fn detile_now(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -2479,6 +2514,8 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         pooled,
+        #[cfg(feature = "diagnostics")]
+        disk_seen: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -2518,6 +2555,8 @@ fn refresh_unlocked_with(
     });
     if read {
         UNLOCKED[0].fetch_add(1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::refresh_split::read_no_wait(size);
         size
     } else {
         UNLOCKED[1].fetch_add(1, Relaxed);

@@ -85,6 +85,9 @@ mod tiles;
 pub mod signature;
 mod ticks;
 #[cfg(windows)]
+/// `VICTORY_REFRESH_SPLIT`: a submission's texture checks split into their steps (counts only).
+#[cfg(feature = "diagnostics")]
+mod refresh_split;
 mod texture;
 #[cfg(windows)]
 mod watch;
