@@ -205,10 +205,11 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put back
+/// ([`crate::host::moment`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -251,13 +252,13 @@ pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -284,10 +285,64 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::moment()));
             idle.1 += bytes;
         }
     }
+}
+
+/// The seconds a host list may wait in the pool before it goes
+/// (`VICTORY_LIST_POOL_IDLE_S`; unset or 0: kept, as before). A list in
+/// the pool keeps its two command allocators, and the driver keeps with
+/// them what the longest recording each ever held needed, over every
+/// reset, in its write-combined blocks of the PC's memory. The pool is
+/// taken newest first, so the oldest are those a burst left, and they
+/// stay: up to 512 lists. cool_fox counted 9 GB in lists' allocators of
+/// 40-46 GB private; the owner's 29 minutes of open world (11-27) had
+/// 18.8 GB in write-combined blocks, 620 of 32 MB, and on 11-25 306 of 400
+/// such blocks held none of our buffers. Op-lite/victory-scarlett ran 10
+/// (its Fox port C); ours follows it.
+#[cfg(windows)]
+fn idle_list_ms() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        std::env::var("VICTORY_LIST_POOL_IDLE_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |s| s.min(3600))
+    }) * 1000
+}
+
+/// Host lists let go as idle since the start ([`let_go_idle_lists`]).
+#[cfg(windows)]
+static IDLE_LET_GO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lets go of the host lists that waited in the pool [`idle_list_ms`] and
+/// 60 frames. Called once a second by the sweep; a list in the pool has run
+/// and was reset, so nothing in the air names it.
+#[cfg(windows)]
+pub(crate) fn let_go_idle_lists() {
+    let ms = idle_list_ms();
+    if ms == 0 || !pools() {
+        return;
+    }
+    let went: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let old = idle.0.iter().take_while(|Idle(_, _, put)| crate::host::long_ago(*put, ms, 60)).count();
+        let went: Vec<Idle> = idle.0.drain(..old).collect();
+        idle.1 -= went.iter().map(|Idle(_, bytes, _)| bytes).sum::<u64>();
+        went
+    };
+    IDLE_LET_GO.fetch_add(went.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    drop(went);
+}
+
+/// The frame log's line about the pool: lists in it now, and let go as idle.
+#[cfg(windows)]
+pub(crate) fn pool_line() {
+    let n = IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len();
+    tracing::info!(
+        "host lists in the pool now {n}, let go after waiting {} s since the start {} (VICTORY_LIST_POOL_IDLE_S)",
+        idle_list_ms() / 1000,
+        IDLE_LET_GO.load(std::sync::atomic::Ordering::Relaxed)
+    );
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
