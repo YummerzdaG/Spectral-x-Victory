@@ -441,7 +441,7 @@ fn clamp_into(
     how: u32,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list(), (dst, before), budget, src, count, spec, how);
+    let recorded = record_clamp_as(c, list, (dst, before), budget, src, count, spec, how);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -457,7 +457,7 @@ fn clamp_into(
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl crate::host::Record,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -538,18 +538,18 @@ fn record_clamp_as(
     let skip = usize::from(!waits);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        l.barrier(&first[skip..]);
         if records > 0 {
-            l.SetComputeRootSignature(&c.root);
-            l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.SetComputeRootUnorderedAccessView(4, budget);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+            l.cmd().SetComputeRootSignature(&c.root);
+            l.cmd().SetPipelineState(&c.pso);
+            l.cmd().SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.cmd().SetComputeRootShaderResourceView(1, src_gpu);
+            l.cmd().SetComputeRootShaderResourceView(2, count_gpu);
+            l.cmd().SetComputeRootUnorderedAccessView(3, dst_gpu);
+            l.cmd().SetComputeRootUnorderedAccessView(4, budget);
+            l.cmd().Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.barrier(&second[skip..]);
     }
     true
 }
@@ -775,7 +775,7 @@ pub(crate) fn record_segment(
 #[allow(clippy::too_many_arguments)]
 fn record_segment_as(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl crate::host::Record,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     at: u64,
     budget: u64,
@@ -795,23 +795,23 @@ fn record_segment_as(
         uav_barrier(),
         transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
     ];
-    let timed = crate::cardmeter::clamp_begin(l);
+    let timed = crate::cardmeter::clamp_begin(&l.cmd());
     // SAFETY: an open list; our root signature and pipeline; live source, table (the list's upload memory), slot
     // buffer and budget. Moving the slot buffer out of `INDIRECT_ARGUMENT` orders this pass after the reads of the
     // slots earlier passes filled. Threads past the table's count return at once and charge nothing.
     unsafe {
-        l.ResourceBarrier(&first);
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, src_gpu);
-        l.SetComputeRootShaderResourceView(2, table_gpu);
-        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.Dispatch(1, 1, 1);
-        l.ResourceBarrier(&second);
+        l.barrier(&first);
+        l.cmd().SetComputeRootSignature(&c.root);
+        l.cmd().SetPipelineState(&c.pso);
+        l.cmd().SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.cmd().SetComputeRootShaderResourceView(1, src_gpu);
+        l.cmd().SetComputeRootShaderResourceView(2, table_gpu);
+        l.cmd().SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.cmd().SetComputeRootUnorderedAccessView(4, budget);
+        l.cmd().Dispatch(1, 1, 1);
+        l.barrier(&second);
     }
-    crate::cardmeter::end(l, timed);
+    crate::cardmeter::end(&l.cmd(), timed);
     true
 }
 
@@ -897,7 +897,7 @@ pub(crate) static GATHER_NONE: [std::sync::atomic::AtomicU64; 5] = [const { std:
 /// recorded, if the layout or the addresses do not fit the clamp.
 fn record_gather_as(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &impl crate::host::Record,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     src: &ID3D12Resource,
@@ -927,16 +927,16 @@ fn record_gather_as(
     // passes of the lists before); the second puts the list's draws behind
     // the pass.
     unsafe {
-        l.ResourceBarrier(&first);
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, src_gpu);
-        l.SetComputeRootShaderResourceView(2, table_gpu);
-        l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.Dispatch(records.div_ceil(64), 1, 1);
-        l.ResourceBarrier(&second);
+        l.barrier(&first);
+        l.cmd().SetComputeRootSignature(&c.root);
+        l.cmd().SetPipelineState(&c.pso);
+        l.cmd().SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+        l.cmd().SetComputeRootShaderResourceView(1, src_gpu);
+        l.cmd().SetComputeRootShaderResourceView(2, table_gpu);
+        l.cmd().SetComputeRootUnorderedAccessView(3, dst_gpu);
+        l.cmd().SetComputeRootUnorderedAccessView(4, budget);
+        l.cmd().Dispatch(records.div_ceil(64), 1, 1);
+        l.barrier(&second);
     }
     true
 }
@@ -1159,7 +1159,7 @@ pub(crate) fn check_hit(
     // (common before and after every check).
     let common = D3D12_RESOURCE_STATE_COMMON;
     let spec = (kind, step, 1);
-    if !record_clamp_as(c, &list.list(), (&check.args, common), budget, src, None, spec, AHEAD) {
+    if !record_clamp_as(c, list, (&check.args, common), budget, src, None, spec, AHEAD) {
         return false;
     }
     let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;

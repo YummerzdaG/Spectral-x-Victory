@@ -442,8 +442,7 @@ fn dump_one(
     // SAFETY: an open list of ours and a live texture.
     let read = unsafe {
         if state != copy {
-            list.list()
-                .ResourceBarrier(&[crate::host::transition(texture, state, copy)]);
+            list.barrier(&[crate::host::transition(texture, state, copy)]);
         }
         let read = read_back(&host.device, &list.list(), texture);
         // The stencil plane of a depth-stencil target, which the title's
@@ -456,8 +455,7 @@ fn dump_one(
             .then(|| read_back_of(&host.device, &list.list(), texture, 1))
             .flatten();
         if state != copy {
-            list.list()
-                .ResourceBarrier(&[crate::host::transition(texture, copy, state)]);
+            list.barrier(&[crate::host::transition(texture, copy, state)]);
         }
         (read, stencil)
     };

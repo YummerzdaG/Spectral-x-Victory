@@ -1911,6 +1911,60 @@ impl std::ops::Deref for ListRef<'_> {
     }
 }
 
+/// Where a recording helper records (the clamp's and the gather's passes, twin copies): a host
+/// list, whose barriers go through its queue ([`HostList::barrier`], `VICTORY_BARRIER_BATCH`), or
+/// a plain command list (a prelude, a test's), where everything goes at once.
+pub(crate) trait Record {
+    /// The command list, to record anything but a barrier with.
+    fn cmd(&self) -> CmdRef<'_>;
+
+    /// Barriers.
+    ///
+    /// # Safety
+    ///
+    /// As for `ResourceBarrier`: the list is open and the resources the barriers name are alive.
+    unsafe fn barrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]);
+}
+
+/// [`Record::cmd`]: a host list's [`ListRef`], or a plain list.
+pub(crate) enum CmdRef<'a> {
+    Host(ListRef<'a>),
+    Plain(&'a ID3D12GraphicsCommandList),
+}
+
+impl std::ops::Deref for CmdRef<'_> {
+    type Target = ID3D12GraphicsCommandList;
+
+    fn deref(&self) -> &ID3D12GraphicsCommandList {
+        match self {
+            CmdRef::Host(list) => list,
+            CmdRef::Plain(list) => list,
+        }
+    }
+}
+
+impl Record for HostList {
+    fn cmd(&self) -> CmdRef<'_> {
+        CmdRef::Host(self.list())
+    }
+
+    unsafe fn barrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: the caller's.
+        unsafe { HostList::barrier(self, barriers) }
+    }
+}
+
+impl Record for ID3D12GraphicsCommandList {
+    fn cmd(&self) -> CmdRef<'_> {
+        CmdRef::Plain(self)
+    }
+
+    unsafe fn barrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: the caller's.
+        unsafe { self.ResourceBarrier(barriers) }
+    }
+}
+
 /// The resources barrier `b` names, each with a new reference.
 fn barrier_resources(b: &D3D12_RESOURCE_BARRIER, keep: &mut Vec<ID3D12Resource>) {
     // SAFETY: the union member that `Type` names.
@@ -2358,7 +2412,7 @@ fn record_plane_pass(
 /// host copies as they are; or, for the twin of a stencil plane, that plane
 /// alone, through the twin's buffer.
 fn record_twin_copy(
-    list: &ID3D12GraphicsCommandList,
+    list: &impl crate::host::Record,
     depth: &ID3D12Resource,
     twin: &crate::resource::Twin,
     colour: bool,
@@ -2380,7 +2434,7 @@ fn record_twin_copy(
     }
     let Some(through) = &twin.through else {
         // SAFETY: an open list and two live textures.
-        unsafe { list.CopyResource(to, from) };
+        unsafe { list.cmd().CopyResource(to, from) };
         return;
     };
     // A stencil plane and its twin: each mip and slice of the plane goes
@@ -2431,17 +2485,17 @@ fn record_twin_copy(
     // SAFETY: an open list and live resources; the buffer was made as big
     // as these footprints, and rests in the common state between copies.
     unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
+        list.barrier(&[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            list.cmd().CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
-        list.ResourceBarrier(&[transition(through, dest, source)]);
+        list.barrier(&[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            list.cmd().CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
-        list.ResourceBarrier(&[transition(through, source, common)]);
+        list.barrier(&[transition(through, source, common)]);
     }
 }
 
@@ -8583,7 +8637,7 @@ impl HostList {
         };
         self.settle(from, COPY_SOURCE);
         self.settle(to, COPY_DEST);
-        record_twin_copy(&self.list(), &depth.texture, twin, colour);
+        record_twin_copy(self, &depth.texture, twin, colour);
         self.settle(&twin.colour, UNORDERED_ACCESS);
     }
 
