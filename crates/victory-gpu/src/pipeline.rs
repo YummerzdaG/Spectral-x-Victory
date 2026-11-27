@@ -161,6 +161,9 @@ pub(crate) struct Translated {
     /// A compute shader's group size (`numthreads`); `[0; 3]` for other
     /// stages. A `DispatchX` that counts threads is made groups with it.
     pub(crate) threads: [u32; 3],
+    /// With `VICTORY_TABLE_NAMED_ONLY`: what its code can read of its tables (`crate::table_reads`); `None`:
+    /// not known, or the switch is off.
+    pub(crate) reads: Option<Arc<crate::table_reads::Reads>>,
 }
 
 #[cfg(windows)]
@@ -304,8 +307,13 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(victory_shader::native::StageIo::Cs(cs)) => cs.threads,
         _ => [0; 3],
     };
+    let reads = if crate::table_reads::mode() != 0 {
+        crate::table_reads::for_shader(container, main.as_ref(), &host)
+    } else {
+        None
+    };
     let used = main.map(|p| p.used).unwrap_or_default();
-    Ok(Translated { host, used, stores, threads })
+    Ok(Translated { host, used, stores, threads, reads })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

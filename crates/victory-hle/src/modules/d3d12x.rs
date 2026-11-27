@@ -56,6 +56,8 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
+        // (Made and read only with `VICTORY_TABLE_NAMED_ONLY`.)
+        victory_gpu::table_reads::use_cache(dir.with_file_name("table-reads"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
     #[cfg(not(windows))]

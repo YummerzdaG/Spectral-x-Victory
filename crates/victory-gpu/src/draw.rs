@@ -574,8 +574,9 @@ pub(crate) struct State {
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
     /// Tables made afresh in this list: (table, slot count, contents) → first
-    /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// dynamic slot, and its slots made, one bit each (all ones: every slot; anything else only with
+    /// `VICTORY_TABLE_NAMED_ONLY`, for a table of 128 slots at most).
+    fresh_tables: std::collections::HashMap<(u64, u32, u64), (u32, u128)>,
     /// The dynamic slots the list holds: title heap, that heap's identity
     /// (`HostHeap::id`), first, count; given back when the list has run, is
     /// reset or released.
@@ -949,6 +950,201 @@ pub(crate) fn ready_line(frames: f64) {
         per(c[14]),
         per(c[15]),
     );
+}
+
+thread_local! {
+    /// With `VICTORY_TABLE_NAMED_ONLY`: what the code of the program whose tables [`State::tables`] is asked for
+    /// can read of them (`crate::table_reads`); null: not known, every slot. Set by the caller for the length
+    /// of the call ([`ReadsSet`]), as [`STORES`] is. A place, not a handle to count: every draw comes through
+    /// here once a stage, on five threads that bind the same programs.
+    static TABLE_READS: std::cell::Cell<*const crate::table_reads::Reads> = const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// [`TABLE_READS`] set for as long as this lives, and taken back when it goes (where the call unwinds, too).
+struct ReadsSet<'a>(std::marker::PhantomData<&'a crate::table_reads::Reads>);
+
+impl<'a> ReadsSet<'a> {
+    fn new(reads: Option<&'a crate::table_reads::Reads>) -> Self {
+        TABLE_READS.set(reads.map_or(std::ptr::null(), std::ptr::from_ref));
+        ReadsSet(std::marker::PhantomData)
+    }
+}
+
+impl Drop for ReadsSet<'_> {
+    fn drop(&mut self) {
+        TABLE_READS.set(std::ptr::null());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`test_table_reads`] keeps alive for [`TABLE_READS`].
+    static TEST_TABLE_READS: std::cell::RefCell<Option<std::sync::Arc<crate::table_reads::Reads>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests: [`TABLE_READS`] for this thread's next calls of [`State::tables`], kept alive here until this is
+/// called again.
+#[cfg(test)]
+pub(crate) fn test_table_reads(reads: Option<std::sync::Arc<crate::table_reads::Reads>>) {
+    TABLE_READS.set(reads.as_deref().map_or(std::ptr::null(), std::ptr::from_ref));
+    TEST_TABLE_READS.set(reads);
+}
+
+/// Of `VICTORY_TABLE_NAMED_ONLY`, since the line last took them ([`table_named_line`]). 0: tables made afresh;
+/// 1: of them, those made by what their program names (128 slots at most, the program's account known and at
+/// fixed places, no later stage's share); 2: of the others, those whose program reads the table at a computed
+/// place; 3: those whose program's account is not known; 4: the slots of the tables made; 5: slots left
+/// unmade (with `check`: that would be), of them (with `check` only: a slot left out is not looked at further)
+/// 6: constant views, 7: texture views, 8: other views, 9: with nothing there; 10: tables found again in their
+/// list by a program that names slots they were made without; 11: those slots, made then; 12 (with `check`):
+/// descriptors the code reads past its table's end (made by neither path, as before); 13 (with `check`): slots
+/// the code reads that the used-resource list does not name; 14: nanoseconds on the slots that would be left,
+/// in the timed tables (`check`, diagnostics builds); 15: the timed tables among those of 1.
+static NAMED: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// Slots a program names that its fresh table lacks, since the start ([`State::named_have`]): must stay 0.
+static NAMED_LACKING: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's counts for [`NAMED`] not yet added to it, and its calls of [`State::tables`] since they
+    /// last were.
+    static NAMED_TALLY: std::cell::RefCell<([u64; 16], u32)> = const { std::cell::RefCell::new(([0; 16], 0)) };
+}
+
+/// `n` more of count `at` of [`NAMED`], kept by the thread until [`named_counted`].
+fn named_count(at: usize, n: u64) {
+    NAMED_TALLY.with(|t| t.borrow_mut().0[at] += n);
+}
+
+/// A call of [`State::tables`] with the switch ends: every 64th of a thread adds its counts to [`NAMED`]. (Not
+/// in tests, which read their own thread's counts: [`named_tallied`].)
+fn named_counted() {
+    if cfg!(test) {
+        return;
+    }
+    NAMED_TALLY.with(|t| {
+        let t = &mut *t.borrow_mut();
+        t.1 += 1;
+        if t.1 < 64 {
+            return;
+        }
+        t.1 = 0;
+        for (total, sum) in NAMED.iter().zip(t.0.iter_mut()) {
+            if *sum != 0 {
+                total.fetch_add(std::mem::take(sum), Ordering::Relaxed);
+            }
+        }
+    });
+}
+
+/// Tests: this thread's counts of [`NAMED`] so far.
+#[cfg(test)]
+pub(crate) fn named_tallied() -> [u64; 16] {
+    NAMED_TALLY.with(|t| t.borrow().0)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The slots found lacking on this thread ([`named_lacks`]).
+    static NAMED_LACKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: the slots found lacking on this thread so far.
+#[cfg(test)]
+pub(crate) fn named_lacked() -> u64 {
+    NAMED_LACKED.get()
+}
+
+/// Slot `k` of the fresh table of `n` slots in root parameter `slot`, which the program about to read the table
+/// names, was not made: counted at once, the first few said.
+fn named_lacks(slot: u8, k: u32, n: u32) {
+    #[cfg(test)]
+    NAMED_LACKED.set(NAMED_LACKED.get() + 1);
+    if NAMED_LACKING.fetch_add(1, Ordering::Relaxed) < 16 {
+        tracing::warn!(
+            root_parameter = slot,
+            descriptor = k,
+            slots = n,
+            "VICTORY_TABLE_NAMED_ONLY: a program names a slot its fresh table was made without (must not happen: its draw reads what the dynamic slot held)"
+        );
+    }
+}
+
+/// With the frame-rate lines, while `VICTORY_TABLE_NAMED_ONLY` is set: the tables made afresh and the slots
+/// their programs can read, per frame over `frames` frames; the slots found lacking since the start; and the
+/// programs' accounts since the last line (`crate::table_reads`).
+pub(crate) fn table_named_line(frames: f64) {
+    let mode = crate::table_reads::mode();
+    if mode == 0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let c: Vec<u64> = NAMED.iter().map(|n| n.swap(0, Ordering::Relaxed)).collect();
+    let per = |n: u64| n as f64 / frames;
+    let accounts = crate::table_reads::line();
+    // One table in 16 is timed (diagnostics builds): all of those made by name, at the timed ones' rate.
+    let left_ms = if c[15] > 0 { c[14] as f64 / c[15] as f64 * per(c[1]) / 1e6 } else { 0.0 };
+    tracing::info!(
+        "new tables by what their programs can read (VICTORY_TABLE_NAMED_ONLY={}), per frame (a thread's counts join after 64 of its binds): \
+         {:.0} tables made, {:.0} of them by what their program names, {:.0} read at a computed place and {:.0} of a program whose account \
+         is not known made whole (the rest: more than 128 slots, or shared by stages); {:.0} slots, {:.0} {} ({:.1} %){}; {:.1} tables \
+         found again by a program that names more, {:.1} slots {}; slots a program names that its table lacks since the start: {} \
+         (must be 0); accounts since the last line: {} worked out in {:.1} ms, {} read from their folder, {} not known; held against \
+         their translations: {} tables whose base word is read with no read named, {} places of halves and {} tables with a picked \
+         view the account lacked (each such table made whole)",
+        if mode == 2 { "check" } else { "1" },
+        per(c[0]),
+        per(c[1]),
+        per(c[2]),
+        per(c[3]),
+        per(c[4]),
+        per(c[5]),
+        if mode == 2 { "that =1 would leave unmade" } else { "left unmade" },
+        100.0 * c[5] as f64 / c[4].max(1) as f64,
+        if mode == 2 {
+            format!(
+                ": {:.0} constant views, {:.0} texture views, {:.0} other views, {:.0} with nothing there; in the timed tables \
+                 {left_ms:.2} ms on them (all such tables at that rate); {:.1} descriptors the code reads past its table's end, \
+                 {:.0} slots the code reads that the used list does not name",
+                per(c[6]),
+                per(c[7]),
+                per(c[8]),
+                per(c[9]),
+                per(c[12]),
+                per(c[13]),
+            )
+        } else {
+            String::new()
+        },
+        per(c[10]),
+        per(c[11]),
+        if mode == 2 { "that would be made then" } else { "made then" },
+        NAMED_LACKING.load(Ordering::Relaxed),
+        accounts[0],
+        accounts[6] as f64 / 1e6,
+        accounts[1],
+        accounts[2],
+        accounts[3],
+        accounts[4],
+        accounts[5],
+    );
+}
+
+/// The clock of a timed table ([`State::tables`]): in a build without diagnostics there is none.
+#[cfg(not(feature = "diagnostics"))]
+struct Lap;
+
+/// A clock that times nothing, for slots made outside a table's own making.
+fn no_clock() -> Lap {
+    #[cfg(feature = "diagnostics")]
+    {
+        Lap(None)
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        Lap
+    }
 }
 
 /// Diagnostics, since the last line ([`tables_line`]): the descriptor tables
@@ -2218,10 +2414,14 @@ impl State {
         // slots).
         let spans = if table_stages() { stage_spans(p) } else { Vec::new() };
         let mut staged: Vec<(u64, u32)> = Vec::new();
+        // (`VICTORY_TABLE_NAMED_ONLY`) What each stage's code can read of its tables goes with the call.
+        let named = crate::table_reads::mode() != 0;
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
+            let reads = named.then(|| ReadsSet::new(t.reads.as_deref()));
             let made = self.tables(list, &t.used, &t.host.root_indexed_views, &t.host.half_views, compute, &spans, &mut staged);
+            drop(reads);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -4748,6 +4948,11 @@ impl State {
                 self.table_entry(list, u, compute);
             }
         }
+        // (`VICTORY_TABLE_NAMED_ONLY`: 0 off, 1 on, 2 check) What this program's code can read of its tables.
+        let named = crate::table_reads::mode();
+        // SAFETY: null, or set by the caller for the length of this call from a translation it holds
+        // ([`ReadsSet`]).
+        let reads: Option<&crate::table_reads::Reads> = if named != 0 { unsafe { TABLE_READS.get().as_ref() } } else { None };
         let mut made = Vec::new();
         for slot in fresh {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -4834,11 +5039,45 @@ impl State {
                 }
                 (table, n, h.finish())
             };
+            // (`VICTORY_TABLE_NAMED_ONLY`) The slots of this table its program can read, one bit each: its
+            // entries, the ones picked by a root constant or read in halves, and what its code reads at fixed
+            // places (`crate::table_reads`). `None`: every slot (the switch is off; the program's account is
+            // not known or reads the table at a computed place; the table has more than 128 slots; later
+            // stages of the draw share it, `spans`).
+            let need: Option<u128> = (named != 0 && n <= 128 && !spans.iter().any(|s| s.0 == slot))
+                .then(|| reads.and_then(|r| r.bits(slot, n)))
+                .flatten()
+                .map(|code| {
+                    let entries = entries.iter().fold(code, |bits, u| bits | 1u128 << (u.table_offset_dwords / 8));
+                    selected.iter().fold(entries, |bits, &k| bits | 1u128 << k)
+                });
+            let all: u128 = if n >= 128 { u128::MAX } else { (1u128 << n) - 1 };
             #[cfg(feature = "diagnostics")]
             tally(0, 1);
-            if let Some(&first) = self.fresh_tables.get(&key) {
+            if let Some(&(first, have)) = self.fresh_tables.get(&key) {
                 #[cfg(feature = "diagnostics")]
                 tally(1, 1);
+                // (`VICTORY_TABLE_NAMED_ONLY`) Slots this program names that the table was made without: made
+                // now, before its draw is recorded (no earlier draw of the list reads them, by its own
+                // program's account, and the card reads the heap when the list runs). With `check` the table
+                // has every slot: counted, and kept as made.
+                let missing = if have == u128::MAX { 0 } else { need.unwrap_or(all) & !have };
+                if missing != 0 {
+                    named_count(10, 1);
+                    named_count(11, u64::from(missing.count_ones()));
+                    if named == 1 {
+                        let title_first = heap.index(table).filter(|at| at + n <= host.count());
+                        for k in (0..n.min(128)).filter(|k| missing >> k & 1 != 0) {
+                            self.fresh_slot(list, host, table, first, k, slot, &entries, &selected, &halved, title_first, &mut no_clock());
+                        }
+                    }
+                    if let Some(known) = self.fresh_tables.get_mut(&key) {
+                        known.1 |= missing;
+                    }
+                }
+                if named != 0 {
+                    Self::named_have(have | missing, n, slot, &entries, &selected, reads);
+                }
                 // Found in the table an earlier stage of this draw made
                 // ([`table_stages`]): the title's own slots of the texture
                 // views this stage reads are stamped and made as the
@@ -4886,6 +5125,8 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             let mut clock = table_asked(&mut self.recording, table, n);
+            #[cfg(not(feature = "diagnostics"))]
+            let mut clock = no_clock();
             let Some(first) = host.dynamic(n) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
@@ -4896,7 +5137,8 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             clock.lap(21);
-            self.fresh_tables.insert(key, first);
+            // (With `VICTORY_TABLE_NAMED_ONLY`: its slots made, or with `check` the ones that would be.)
+            self.fresh_tables.insert(key, (first, need.unwrap_or(u128::MAX)));
             if !spans.is_empty() {
                 staged.push((table, n));
             }
@@ -4905,84 +5147,195 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
-            // The whole range: a shader may index past the entries its
-            // used-resource list names (descriptor arrays).
+            if named != 0 {
+                named_count(0, 1);
+                named_count(4, u64::from(n));
+                match (&need, reads) {
+                    (Some(_), _) => named_count(1, 1),
+                    (None, None) => named_count(3, 1),
+                    (None, Some(reads)) if reads.table(slot).is_none() => named_count(2, 1),
+                    (None, Some(_)) => {}
+                }
+                #[cfg(feature = "diagnostics")]
+                if need.is_some() && clock.0.is_some() {
+                    named_count(15, 1);
+                }
+            }
+            // The whole range, by the used-resource list alone: a shader may index past the entries the list
+            // names (descriptor arrays). With `VICTORY_TABLE_NAMED_ONLY=1`, and where the program's account
+            // says what its code reads, only the slots it can read.
             for k in 0..n {
-                let index = first + k;
-                let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
-                        if let Some(gpu) = card_constant(list, address, size) {
-                            host.constant_at(index, gpu, size);
-                            continue;
-                        }
-                        let Some((gpu, to)) = list.scratch(u64::from(size)) else {
-                            host.make_null(index);
-                            continue;
-                        };
-                        list.defer_fill(to, address as *const u8, size as usize);
-                        host.constant_at(index, gpu, size);
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            tally(13, 1);
-                            clock.lap(22);
-                        }
+                let wanted = need.is_none_or(|bits| bits >> k & 1 != 0);
+                if !wanted && named == 1 {
+                    // Left as the dynamic slot was: no shader of the draw reads it. Its title slot is a
+                    // table's all the same, as making it would have said of a texture view no entry reads
+                    // (`texture_slot_tabled`): the heap passes' "left to its draws" rules go by that stamp.
+                    named_count(5, 1);
+                    if let Some(title) = title_first
+                        && crate::descriptor::view(table + u64::from(k) * 32)
+                            .is_some_and(|view| crate::descriptor::host::is_texture_view(&view))
+                    {
+                        host.texture_slot_tabled(title + k, false);
                     }
-                    Some(view) => {
-                        match halved(self, slot, k * 8) {
-                            Some(shown) => host.make_at(index, &shown),
-                            None => host.make_at(index, &view),
-                        }
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            tally(if crate::descriptor::host::is_texture_view(&view) { 14 } else { 15 }, 1);
-                            clock.lap(22);
-                        }
-                        let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        });
-                        if let Some(kind) = kind {
-                            self.ready(list, Some(kind), table + u64::from(k) * 32, Some(&view));
-                            #[cfg(feature = "diagnostics")]
-                            {
-                                tally(17, 1);
-                                clock.lap(23);
-                            }
-                        }
-                        // The title's slot is a table's: out of the queue
-                        // of textures picked by index if the draw read it
-                        // (its texture is up to date now), and made in
-                        // place as the texture pass would have made it,
-                        // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror(title + k, table + u64::from(k) * 32, true);
-                            }
-                            #[cfg(feature = "diagnostics")]
-                            clock.lap(24);
-                        }
-                    }
-                    None => {
-                        host.make_null(index);
-                        #[cfg(feature = "diagnostics")]
-                        {
-                            tally(16, 1);
-                            clock.lap(22);
-                        }
-                        if used.is_some() {
-                            once!(slot, "a table entry without a view");
-                        }
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                let began = (!wanted && clock.0.is_some()).then(std::time::Instant::now);
+                let what = self.fresh_slot(list, host, table, first, k, slot, &entries, &selected, &halved, title_first, &mut clock);
+                if !wanted {
+                    // (`check`) A slot `1` would have left.
+                    named_count(5, 1);
+                    named_count(6 + usize::from(what), 1);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(began) = began {
+                        named_count(14, began.elapsed().as_nanos() as u64);
                     }
                 }
             }
+            if named != 0 {
+                if named == 2
+                    && need.is_some()
+                    && let Some(code) = reads.and_then(|reads| reads.table(slot))
+                {
+                    let named_by_list =
+                        |k: u32| entries.iter().any(|u| u.table_offset_dwords / 8 == k) || selected.binary_search(&k).is_ok();
+                    named_count(12, code.iter().filter(|&&k| k >= n).count() as u64);
+                    named_count(13, code.iter().filter(|&&k| k < n && !named_by_list(k)).count() as u64);
+                }
+                Self::named_have(need.unwrap_or(u128::MAX), n, slot, &entries, &selected, reads);
+            }
             made.push((slot, first * 32));
+        }
+        if named != 0 {
+            named_counted();
         }
         #[cfg(feature = "diagnostics")]
         tally_done();
         made
+    }
+
+    /// (`VICTORY_TABLE_NAMED_ONLY`) The slots a program names of a fresh table it is about to read, looked up
+    /// once more in what the table has (`have`: one bit a slot, all ones for every slot), from the program's
+    /// own lists: its entries, the slots picked by a root constant or read in halves, and its code's account
+    /// (all of the table where that is not known or says "any"). One that is not there is counted
+    /// ([`named_lacks`]): must not happen.
+    fn named_have(
+        have: u128,
+        n: u32,
+        slot: u8,
+        entries: &[&UsedResource],
+        selected: &[u32],
+        reads: Option<&crate::table_reads::Reads>,
+    ) {
+        if have == u128::MAX {
+            return;
+        }
+        let lacks = |k: u32| {
+            if k < n && (k >= 128 || have >> k & 1 == 0) {
+                named_lacks(slot, k, n);
+            }
+        };
+        entries.iter().map(|u| u.table_offset_dwords / 8).for_each(lacks);
+        selected.iter().copied().for_each(lacks);
+        match reads.map(|reads| reads.table(slot)) {
+            Some(Some(code)) => code.iter().copied().for_each(lacks),
+            _ => (0..n).for_each(lacks),
+        }
+    }
+
+    /// Makes slot `k` of the fresh table at dynamic slot `first` from the record the title has at descriptor `k`
+    /// of `table` (root parameter `slot`), and makes what the draw reads of it readable: an entry of the
+    /// program's (`entries`) or a slot picked by a root constant or read in halves (`selected`; `halved` gives
+    /// the view shown in place of the title's there). Returns what was there: 0 a constant view, 1 a texture
+    /// view, 2 another view, 3 nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn fresh_slot(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        table: u64,
+        first: u32,
+        k: u32,
+        slot: u8,
+        entries: &[&UsedResource],
+        selected: &[u32],
+        halved: &impl Fn(&Self, u8, u32) -> Option<View>,
+        title_first: Option<u32>,
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] clock: &mut Lap,
+    ) -> u8 {
+        let index = first + k;
+        let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
+        match crate::descriptor::view(table + u64::from(k) * 32) {
+            Some(View::Constant(address, size)) => {
+                if let Some(gpu) = card_constant(list, address, size) {
+                    host.constant_at(index, gpu, size);
+                    return 0;
+                }
+                let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                    host.make_null(index);
+                    return 0;
+                };
+                list.defer_fill(to, address as *const u8, size as usize);
+                host.constant_at(index, gpu, size);
+                #[cfg(feature = "diagnostics")]
+                {
+                    tally(13, 1);
+                    clock.lap(22);
+                }
+                0
+            }
+            Some(view) => {
+                match halved(self, slot, k * 8) {
+                    Some(shown) => host.make_at(index, &shown),
+                    None => host.make_at(index, &view),
+                }
+                let texture = crate::descriptor::host::is_texture_view(&view);
+                #[cfg(feature = "diagnostics")]
+                {
+                    tally(if texture { 14 } else { 15 }, 1);
+                    clock.lap(22);
+                }
+                let kind = used.map(|u| u.kind).or_else(|| {
+                    selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                });
+                if let Some(kind) = kind {
+                    self.ready(list, Some(kind), table + u64::from(k) * 32, Some(&view));
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        tally(17, 1);
+                        clock.lap(23);
+                    }
+                }
+                // The title's slot is a table's: out of the queue
+                // of textures picked by index if the draw read it
+                // (its texture is up to date now), and made in
+                // place as the texture pass would have made it,
+                // for a shader that picks it by index all the same.
+                if let Some(title) = title_first
+                    && texture
+                {
+                    host.texture_slot_tabled(title + k, kind.is_some());
+                    if kind.is_some() {
+                        host.mirror(title + k, table + u64::from(k) * 32, true);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    clock.lap(24);
+                }
+                if texture { 1 } else { 2 }
+            }
+            None => {
+                host.make_null(index);
+                #[cfg(feature = "diagnostics")]
+                {
+                    tally(16, 1);
+                    clock.lap(22);
+                }
+                if used.is_some() {
+                    once!(slot, "a table entry without a view");
+                }
+                3
+            }
+        }
     }
 
     /// The first draws, at debug level: what they bind and read
@@ -6106,5 +6459,38 @@ mod tests {
         assert_eq!(dispatch_dimensions([10, 16, 5], [8, 8, 4], 0x20), Some(([2, 2, 2], [10, 0, 5])));
         // No thread along an axis: nothing runs.
         assert_eq!(dispatch_dimensions([0, 1, 1], [64, 1, 1], 0x20), None);
+    }
+
+    /// (`VICTORY_TABLE_NAMED_ONLY`) A slot a program names that its fresh table was made without is counted,
+    /// from each of the program's lists: an entry, a slot picked by a root constant, a descriptor its code
+    /// reads, and every slot where the code's account is not known. A table made whole lacks nothing, and what
+    /// the code reads past the table's end is no slot of it.
+    #[test]
+    fn a_slot_a_program_names_that_its_table_lacks_is_counted() {
+        let entry = |k: u32| UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let (first, third) = (entry(0), entry(2));
+        let entries = [&first, &third];
+        let reads = crate::table_reads::Reads::of(&[(1, 3), (1, 7)]);
+        // A table of six slots; the program names 0 and 2 (entries), 1 (picked) and 3 (its code).
+        let lacked = |have: u128, reads: Option<&crate::table_reads::Reads>| {
+            let before = named_lacked();
+            State::named_have(have, 6, 1, &entries, &[1], reads);
+            named_lacked() - before
+        };
+        assert_eq!(lacked(0b00_1111, Some(&reads)), 0, "all four are there (7 is past the table)");
+        assert_eq!(lacked(0b00_1011, Some(&reads)), 1, "the entry at 2");
+        assert_eq!(lacked(0b00_1101, Some(&reads)), 1, "the picked slot");
+        assert_eq!(lacked(0b00_0111, Some(&reads)), 1, "the code's descriptor 3");
+        assert_eq!(lacked(0b00_1111, None), 2, "an account not known: slots 4 and 5 too");
+        assert_eq!(lacked(u128::MAX, None), 0, "a table made whole");
     }
 }

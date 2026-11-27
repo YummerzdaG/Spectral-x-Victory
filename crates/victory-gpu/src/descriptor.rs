@@ -2206,6 +2206,141 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }
 
+    /// With `VICTORY_TABLE_NAMED_ONLY`: a new table gets only the slots its program can read (its entries and
+    /// what its code's account names). A slot between them that no program reads is left as the dynamic slot
+    /// was, and a constant view there is not filled. The table found again by a program that names more gets
+    /// those slots then, and one whose account is not known gets the rest. With `check` every slot is made as
+    /// without the switch, and the same is counted. No slot a program names is ever lacking.
+    #[cfg(windows)]
+    #[test]
+    fn a_new_table_gets_only_the_slots_its_program_can_read() {
+        use crate::table_reads::Reads;
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        let Some(device) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let memory = [[0u64; 64]; 3];
+        let constants = [[0u8; 256]; 2];
+        let h = test_view_heap(8);
+        let title = heap(h);
+        let first = title.handle(0).unwrap();
+        // The table: a constant view, a buffer view, a buffer view no entry names, a constant view no entry
+        // names, a buffer view.
+        let constant = |n: usize, k: u32| {
+            let at = constants[n].as_ptr() as u64;
+            create_cbv(std::ptr::null(), &[at as u32, (at >> 32) as u32, 64, 0], title.handle(k).unwrap());
+        };
+        let buffer = |n: usize, k: u32| {
+            let address = memory[n].as_ptr() as u64;
+            let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+            let mut words = [0u32; 16];
+            words[..10].copy_from_slice(&[41, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+            words[10] = address as u32;
+            words[11] = (address >> 32) as u32;
+            create_placed_srv(std::ptr::null(), &resource, &words, title.handle(k).unwrap());
+        };
+        constant(0, 0);
+        buffer(0, 1);
+        buffer(1, 2);
+        constant(1, 3);
+        buffer(2, 4);
+        let entry = |kind, k: u32| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords: k * 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let entries = [entry(ResourceType::Cbv, 0), entry(ResourceType::Srv, 1), entry(ResourceType::Srv, 4)];
+        let bind = |state: &mut crate::draw::State, list, reads: Option<Reads>| {
+            crate::draw::test_table_reads(reads.map(std::sync::Arc::new));
+            let before = crate::draw::named_tallied();
+            let made = state.tables(list, &entries, &[], &[], true, &[], &mut Vec::new());
+            crate::draw::test_table_reads(None);
+            assert!(
+                matches!(made[..], [(1, offset)] if offset != u32::MAX),
+                "one fresh table for root parameter 1, not {made:?}"
+            );
+            let after = crate::draw::named_tallied();
+            std::array::from_fn::<u64, 16, _>(|i| after[i] - before[i])
+        };
+        let state_for = || {
+            let mut state = crate::draw::State::default();
+            state.set_heaps(&[h]);
+            state.set_table(true, 1, first);
+            state
+        };
+        // What the program's code reads of the table: descriptors 0, 1 and 4, its entries'.
+        let code = || Some(Reads::of(&[(1, 0), (1, 1), (1, 4)]));
+        let lacked = crate::draw::named_lacked();
+
+        // Without the switch: every slot, both constant views filled; nothing is counted.
+        crate::table_reads::TEST_MODE.set(Some(0));
+        let list = device.new_list().expect("a host list");
+        let mut state = state_for();
+        assert_eq!(bind(&mut state, &list, code()), [0; 16]);
+        let whole = list.steps();
+        assert!(whole >= 4, "two fills and two refreshes at least, not {whole}");
+        drop(state);
+
+        // With it: slots 2 and 3 are left, and the constant view of slot 3 is not filled.
+        crate::table_reads::TEST_MODE.set(Some(1));
+        let list = device.new_list().expect("a host list");
+        let mut state = state_for();
+        let counts = bind(&mut state, &list, code());
+        assert_eq!(counts[..6], [1, 1, 0, 0, 5, 2], "one table, by what its program names; 5 slots, 2 left");
+        assert_eq!(list.steps(), whole - 1, "one constant view less to fill");
+        // The same program again: found, nothing to add.
+        let counts = bind(&mut state, &list, code());
+        assert_eq!((counts[0], counts[10], counts[11]), (0, 0, 0));
+        assert_eq!(list.steps(), whole - 1);
+        // A program whose code reads descriptor 2 too: that slot is made now (a view no entry names: made,
+        // not made readable).
+        let counts = bind(&mut state, &list, Some(Reads::of(&[(1, 0), (1, 1), (1, 2), (1, 4)])));
+        assert_eq!((counts[10], counts[11]), (1, 1), "found again by a program that names more: one slot");
+        assert_eq!(list.steps(), whole - 1);
+        // A program whose account is not known: the rest, the constant view with its fill.
+        let counts = bind(&mut state, &list, None);
+        assert_eq!((counts[10], counts[11]), (1, 1));
+        assert_eq!(list.steps(), whole, "the constant view's fill");
+        let counts = bind(&mut state, &list, None);
+        assert_eq!((counts[10], counts[11]), (0, 0), "the table has every slot now");
+        drop(state);
+
+        // With `check`: every slot is made as without the switch; the same is counted, by kind.
+        crate::table_reads::TEST_MODE.set(Some(2));
+        let list = device.new_list().expect("a host list");
+        let mut state = state_for();
+        let counts = bind(&mut state, &list, code());
+        assert_eq!(counts[..10], [1, 1, 0, 0, 5, 2, 1, 0, 1, 0], "2 would be left: a constant view and another view");
+        assert_eq!((counts[12], counts[13]), (0, 0));
+        assert_eq!(list.steps(), whole, "made whole");
+        let counts = bind(&mut state, &list, Some(Reads::of(&[(1, 0), (1, 1), (1, 2), (1, 4)])));
+        assert_eq!((counts[10], counts[11]), (1, 1), "one slot would be made then");
+        assert_eq!(list.steps(), whole);
+        drop(state);
+        // A program whose code reads descriptor 2 and one past the table's end; and one that reads the table
+        // at a computed place, whose table is made whole.
+        let list = device.new_list().expect("a host list");
+        let mut state = state_for();
+        let counts = bind(&mut state, &list, Some(Reads::of(&[(1, 0), (1, 1), (1, 2), (1, 4), (1, 9)])));
+        assert_eq!(counts[..10], [1, 1, 0, 0, 5, 1, 1, 0, 0, 0], "only the constant view of slot 3 would be left");
+        assert_eq!((counts[12], counts[13]), (1, 1), "one read past the table's end; one the used list does not name");
+        drop(state);
+        let list = device.new_list().expect("a host list");
+        let mut state = state_for();
+        let counts = bind(&mut state, &list, Some(Reads::of(&[(1, 0), (1, u32::MAX)])));
+        assert_eq!(counts[..6], [1, 0, 1, 0, 5, 0], "read at a computed place: made whole");
+        drop(state);
+
+        assert_eq!(crate::draw::named_lacked(), lacked, "no slot a program named was lacking");
+        crate::table_reads::TEST_MODE.set(None);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
     /// With `VICTORY_READY_ONCE`: a remembered entry stands on the buffer tables as they are when it is READ,
     /// not as they were when the call began. Here the first entry of a call is new, and making it makes a window
     /// of title memory: the tables change inside the call. The second entry, remembered from the calls before,
