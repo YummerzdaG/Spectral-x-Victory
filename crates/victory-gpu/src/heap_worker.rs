@@ -1,5 +1,6 @@
 //! The pass that uploads textures picked by index, on a thread of its own
-//! (`VICTORY_HEAP_WORKER=1`; off by default; needs `VICTORY_LATE_WAIT`).
+//! (`VICTORY_HEAP_WORKER=1`, or `=auto` only while the pass is heavy:
+//! [`Auto`]; off by default; needs `VICTORY_LATE_WAIT`).
 //!
 //! [`crate::draw::State::heap_textures`] runs on whichever thread of the
 //! title records the frame's first shader that picks textures by index: it
@@ -37,10 +38,249 @@ use crate::descriptor::Heap;
 use crate::host::HostList;
 use crate::object::This;
 
-/// Whether the pass runs on its own thread now.
+/// `VICTORY_HEAP_WORKER`: 0 off, 1 the pass always on the worker, 2
+/// (`=auto`) on the worker only while it is heavy ([`Auto`]).
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let m = match std::env::var("VICTORY_HEAP_WORKER").as_deref() {
+            Ok("1") => 1,
+            Ok("auto") => 2,
+            _ => 0,
+        };
+        if m != 0 && crate::host::late() { m } else { 0 }
+    })
+}
+
+/// Whether the worker may run the pass: with it, every pass on another
+/// thread first takes the pass from the worker ([`urgent`]). With `=auto`
+/// this holds in both of its modes.
 pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_WORKER").is_some_and(|v| v == "1")) && crate::host::late()
+    mode() != 0
+}
+
+/// `VICTORY_HEAP_WORKER=auto`: the pass goes to the worker while the
+/// texture pass is heavy (scene cuts, streaming bursts) and stays on the
+/// recording thread in steady play, where the worker loses (the boat
+/// -11 %, play +3.1 ms in hw1). The measure is the pass's milliseconds a
+/// frame wherever it ran: the recording thread's pass, or the worker's
+/// time at work. Over `VICTORY_HEAP_WORKER_ON_MS` (default 8) in one
+/// frame, or its running mean over half of that, or a backlog at the last
+/// pass (`VICTORY_HEAP_WORKER_DUE`, default 1024 slots due, the pass's own
+/// test for a backlog; not skewed by the pass's budget or by captures),
+/// the worker takes it;
+/// back on the recording thread once the mean has stayed under
+/// `VICTORY_HEAP_WORKER_OFF_MS` (default 3) for
+/// `VICTORY_HEAP_WORKER_OFF_FRAMES` frames in a row (default 90).
+struct Auto {
+    on_us: u64,
+    off_us: u64,
+    off_frames: u64,
+    due: u64,
+}
+
+fn auto() -> &'static Auto {
+    static AUTO: OnceLock<Auto> = OnceLock::new();
+    AUTO.get_or_init(|| {
+        let read = |name: &str, default: f64| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| *v >= 0.0).unwrap_or(default)
+        };
+        let a = Auto {
+            on_us: (read("VICTORY_HEAP_WORKER_ON_MS", 8.0) * 1e3) as u64,
+            off_us: (read("VICTORY_HEAP_WORKER_OFF_MS", 3.0) * 1e3) as u64,
+            off_frames: read("VICTORY_HEAP_WORKER_OFF_FRAMES", 90.0) as u64,
+            due: read("VICTORY_HEAP_WORKER_DUE", 1024.0) as u64,
+        };
+        tracing::info!(
+            "textures picked by index: on their own thread while the pass is heavy (VICTORY_HEAP_WORKER=auto): over {:.1} ms \
+             in a frame, a mean over {:.1} or {} slots due, back on the recording thread after {} frames under {:.1} ms",
+            a.on_us as f64 / 1e3,
+            a.on_us as f64 / 2e3,
+            a.due,
+            a.off_frames,
+            a.off_us as f64 / 1e3
+        );
+        a
+    })
+}
+
+/// `=auto`'s state.
+#[derive(Default)]
+struct AutoState {
+    /// Whether the worker has the pass now.
+    worker: bool,
+    /// The frame being summed, and its microseconds of pass so far.
+    frame: u64,
+    us: u64,
+    /// The running mean (an eighth of each new frame), in microseconds.
+    mean: f64,
+    /// Frames in a row with the mean under the low mark.
+    calm: u64,
+}
+
+impl AutoState {
+    const fn new() -> Self {
+        AutoState { worker: false, frame: 0, us: 0, mean: 0.0, calm: 0 }
+    }
+
+    /// Closes the frames before `frame` (those with no pass count as 0) and
+    /// decides who runs the next pass; `due`: slots due at the last pass. Returns the frames closed and
+    /// whether the worker had them, and `Some(to_worker)` on a switch.
+    fn advance(&mut self, a: &Auto, frame: u64, due: u64) -> (u64, bool, Option<bool>) {
+        if frame <= self.frame {
+            return (0, self.worker, None);
+        }
+        let gap = (frame - self.frame).min(64);
+        let had = self.worker;
+        let first = self.us;
+        let mut last = first as f64;
+        for _ in 0..gap {
+            self.mean += (last - self.mean) / 8.0;
+            last = 0.0;
+        }
+        self.frame = frame;
+        self.us = 0;
+        let mut switch = None;
+        let backlog = a.due > 0 && due >= a.due;
+        if !self.worker {
+            if first >= a.on_us || self.mean >= a.on_us as f64 / 2.0 || backlog {
+                self.worker = true;
+                self.calm = 0;
+                switch = Some(true);
+            }
+        } else if self.mean < a.off_us as f64 && !backlog {
+            self.calm += gap;
+            if self.calm >= a.off_frames {
+                self.worker = false;
+                self.calm = 0;
+                switch = Some(false);
+            }
+        } else {
+            self.calm = 0;
+        }
+        (gap, had, switch)
+    }
+}
+
+static AUTO_STATE: Mutex<AutoState> = Mutex::new(AutoState::new());
+/// For the frame line, since the last one: frames on the recording thread,
+/// frames on the worker, switches to the worker, switches back.
+pub(crate) static AUTO_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Whether `=auto` is set (for the frame line).
+pub(crate) fn auto_on() -> bool {
+    mode() == 2
+}
+
+/// `us` microseconds of the texture pass, on whichever thread ran it, for
+/// `=auto`'s measure.
+pub(crate) fn spent(us: u64) {
+    if mode() == 2 {
+        lock(&AUTO_STATE).us += us;
+    }
+}
+
+/// `=auto`: closes the frames before `frame` into the measure and decides
+/// who runs the next pass. Whether the worker does.
+fn auto_decide(frame: u64) -> bool {
+    let a = auto();
+    let mut s = lock(&AUTO_STATE);
+    let due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Relaxed);
+    let (closed, had, switch) = s.advance(a, frame, due);
+    AUTO_STATS[usize::from(had)].fetch_add(closed, Relaxed);
+    if let Some(to_worker) = switch {
+        AUTO_STATS[if to_worker { 2 } else { 3 }].fetch_add(1, Relaxed);
+    }
+    s.worker
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Auto, AutoState};
+
+    const A: Auto = Auto { on_us: 8_000, off_us: 3_000, off_frames: 90, due: 1024 };
+
+    /// Runs `frames` frames of `us` microseconds of pass each; the number of
+    /// them the worker had.
+    fn run(s: &mut AutoState, us: u64, frames: u64) -> u64 {
+        let mut worker = 0;
+        for _ in 0..frames {
+            s.us += us;
+            let f = s.frame + 1;
+            let (_, had, _) = s.advance(&A, f, 0);
+            worker += u64::from(had);
+        }
+        worker
+    }
+
+    #[test]
+    fn steady_play_stays_on_the_recording_thread() {
+        let mut s = AutoState::new();
+        assert_eq!(run(&mut s, 1_500, 2_000), 0, "the boat's 1.5 ms");
+        assert_eq!(run(&mut s, 3_900, 2_000), 0, "just under half the high mark");
+        assert!(!s.worker);
+    }
+
+    #[test]
+    fn a_cut_goes_to_the_worker_at_once_and_comes_back_after_calm() {
+        let mut s = AutoState::new();
+        run(&mut s, 1_000, 100);
+        // One heavy frame (a scene cut): the worker takes the next pass.
+        s.us += 31_000;
+        let f = s.frame + 1;
+        assert_eq!(s.advance(&A, f, 0).2, Some(true));
+        // The montage: heavy frames stay on the worker.
+        assert_eq!(run(&mut s, 20_000, 300), 300);
+        // Calm again: the mean has to fall under 3 ms, then 90 frames.
+        let back = run(&mut s, 500, 400);
+        assert!(!s.worker);
+        assert!((90..140).contains(&back), "frames on the worker after the burst: {back}");
+    }
+
+    #[test]
+    fn a_medium_load_holds_where_it_is() {
+        // Between the marks (a mean of 3-4 ms): no flapping either way.
+        let mut s = AutoState::new();
+        assert_eq!(run(&mut s, 3_500, 500), 0);
+        s.worker = true;
+        assert_eq!(run(&mut s, 3_500, 500), 500);
+    }
+
+    #[test]
+    fn a_backlog_goes_to_the_worker_and_holds_it() {
+        // A cut whose first passes are cheap (the pass waits on memory) but
+        // whose queue is long: the due count alone moves it.
+        let mut s = AutoState::new();
+        s.us = 500;
+        assert_eq!(s.advance(&A, 1, 2_535).2, Some(true), "the cafe's 2,535 due");
+        for f in 2..400 {
+            s.us = 500;
+            assert_eq!(s.advance(&A, f, 2_000).2, None, "still a backlog at {f}");
+        }
+        assert!(s.worker);
+        // Drained: back after the calm frames.
+        let mut back = None;
+        for f in 400..600 {
+            s.us = 500;
+            if s.advance(&A, f, 0).2 == Some(false) {
+                back = Some(f);
+                break;
+            }
+        }
+        assert_eq!(back, Some(489));
+    }
+
+    #[test]
+    fn frames_with_no_pass_count_as_none() {
+        let mut s = AutoState::new();
+        s.worker = true;
+        s.mean = 20_000.0;
+        s.us = 20_000;
+        // A long gap with no pass: the mean decays over the frames skipped.
+        let (closed, had, _) = s.advance(&A, 64, 0);
+        assert_eq!((closed, had), (64, true));
+        assert!(s.mean < 3_000.0);
+    }
 }
 
 /// For the frame line, since the last one: nanoseconds the worker was at
@@ -213,7 +453,7 @@ static URGENT: AtomicBool = AtomicBool::new(false);
 /// A pass over `heap` is due (once a frame). False if there is no worker:
 /// the caller runs the pass itself.
 pub(crate) fn kick(heap: &Heap) -> bool {
-    if !on() {
+    if !on() || (mode() == 2 && !auto_decide(crate::frame::current())) {
         return false;
     }
     static STARTED: OnceLock<bool> = OnceLock::new();
@@ -280,6 +520,7 @@ fn worker() {
             }
         }
         STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+        spent(started.elapsed().as_micros() as u64);
         // Whoever wants the pass now has it first.
         while make_way() {
             std::thread::yield_now();

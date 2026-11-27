@@ -12042,6 +12042,16 @@ impl Meter {
                     detiling / 1e6
                 );
             }
+            if crate::heap_worker::auto_on() {
+                let [inline, worker, up, down] =
+                    [0, 1, 2, 3].map(|i| crate::heap_worker::AUTO_STATS[i].swap(0, Ordering::Relaxed));
+                let all = (inline + worker).max(1) as f64;
+                tracing::info!(
+                    "textures picked by index (VICTORY_HEAP_WORKER=auto), since the last line: {inline} frames on the recording \
+                     thread, {worker} on their own thread ({:.0} %); {up} switches to their own thread, {down} back",
+                    worker as f64 * 100.0 / all
+                );
+            }
         }
         // Copies between depth textures and their colour twins, each way.
         let [twin_to_depth, twin_to_colour] =
