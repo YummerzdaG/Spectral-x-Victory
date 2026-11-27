@@ -4160,9 +4160,11 @@ mod hot_census_tests {
         write(1);
         assert_eq!(crate::hotcensus::known(block(1)), Some((1, 2, 1)));
         assert_eq!(guard(view, view + BLOCKS * BLOCK), pages(&[1]));
+        // The guards are told before the view goes (as `drop_views` does): the address is another test's to map
+        // from the moment it is unmapped, and what is told after that would forget that test's guards.
+        title_memory_remapped(view, BLOCKS * BLOCK);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
-        title_memory_remapped(view, BLOCKS * BLOCK);
         assert_eq!(crate::hotcensus::known(block(1)), Some((1, 2, 0)), "what the block shows is new");
         crate::hotcensus::TEST.set(None);
     }
