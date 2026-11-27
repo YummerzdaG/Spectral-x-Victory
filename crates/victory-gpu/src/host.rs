@@ -13140,7 +13140,7 @@ mod staging_flights {
             // SAFETY: an open list; both buffers are ours and outlive its run.
             unsafe {
                 for _ in 0..COPIES {
-                    a.list.CopyBufferRegion(&to, 0, &from, 0, BUSY);
+                    a.list().CopyBufferRegion(&to, 0, &from, 0, BUSY);
                 }
             }
             crate::texture::upload(&a, tex, sampled);
@@ -13189,7 +13189,7 @@ mod staging_flights {
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             // SAFETY: an open list; the texture is in the copy-source state.
-            unsafe { read.list.CopyTextureRegion(&into, 0, 0, 0, &out_of, None) };
+            unsafe { read.list().CopyTextureRegion(&into, 0, 0, 0, &out_of, None) };
             read.close();
             host.execute(&[&read]);
             let mut mapped = std::ptr::null_mut();
