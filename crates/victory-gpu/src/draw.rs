@@ -313,6 +313,62 @@ thread_local! {
     static TEST_TARGETS_CAPTURED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// The sampler heap of ours in [`heaps_wanted`]'s answer (a value no title
+/// heap's address takes).
+const SAMPLERS_OURS: usize = usize::MAX;
+
+/// Whether a host list whose title binds no sampler heap gets a one-slot
+/// sampler heap of ours (`VICTORY_SAMPLER_HEAP_OURS=1`; after upstream
+/// VIctory e53474cd, pull request #1778). Every root signature we make says
+/// its sampler heap is indexed directly, and D3D12 wants a heap of that kind
+/// bound before such a signature is set (upstream: the debug layer's id
+/// 1419, and NVIDIA removed their device over it). Unset, nothing is bound
+/// in its place, as before; root signatures set that way are counted either
+/// way ([`NO_SAMPLER_HEAP`]). None of our removals has been traced to this.
+fn samplers_ours() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLER_HEAP_OURS").is_some_and(|v| v == "1"))
+}
+
+/// The heaps a host list must have bound for the title's `title` (its view
+/// heap, its sampler heap; 0: none): the title's, and with `ours`
+/// ([`samplers_ours`]) our sampler heap where it binds none.
+fn heaps_wanted(title: [usize; 2], ours: bool) -> [usize; 2] {
+    if ours && title[1] == 0 { [title[0], SAMPLERS_OURS] } else { title }
+}
+
+/// Since the last frame-rate line: root signatures set on host lists while
+/// the title had no sampler heap bound, for draws and for dispatches; and
+/// the times our sampler heap was bound in its place ([`samplers_ours`]).
+pub(crate) static NO_SAMPLER_HEAP: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg(test)]
+mod sampler_heap_tests {
+    use super::*;
+
+    /// A root signature that indexes the heaps directly wants a sampler heap
+    /// bound first: with `VICTORY_SAMPLER_HEAP_OURS=1` ours stands in for a
+    /// title that binds none; without it the title's heaps are bound as they
+    /// are (after upstream e53474cd's test).
+    #[test]
+    fn a_list_without_a_sampler_heap_gets_ours_only_when_told() {
+        for title in [[0x10, 0x20], [0x10, 0], [0, 0], [0, 0x20]] {
+            assert_eq!(heaps_wanted(title, false), title, "unset: as the title binds them");
+        }
+        // The title binds both, or a sampler heap alone: nothing of ours.
+        assert_eq!(heaps_wanted([0x10, 0x20], true), [0x10, 0x20]);
+        assert_eq!(heaps_wanted([0, 0x20], true), [0, 0x20]);
+        // Views only (a compute list that only reads views), or neither.
+        assert_eq!(heaps_wanted([0x10, 0], true), [0x10, SAMPLERS_OURS]);
+        assert_eq!(heaps_wanted([0, 0], true), [0, SAMPLERS_OURS]);
+        // Ours is a sampler heap of one slot, made once.
+        if crate::host::host().is_some() {
+            let ours = crate::descriptor::host::fallback_samplers().expect("a sampler heap of ours");
+            assert!(std::ptr::eq(ours, crate::descriptor::host::fallback_samplers().unwrap()));
+        }
+    }
+}
+
 /// Since the start: render targets set again on the host list that
 /// continues a title's list after a cut (`State::replay`), and of them
 /// those where a target's or the depth's descriptor no longer read as it
@@ -2383,8 +2439,9 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+        let want = heaps_wanted(self.heaps, samplers_ours());
+        if self.host_heaps != want {
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
@@ -2392,9 +2449,22 @@ impl State {
                 .map(|h| Some(h.heap.clone()))
                 .collect();
             heaps.iter().flatten().for_each(|h| list.keep(h));
+            if want[1] == SAMPLERS_OURS {
+                // The title binds no sampler heap: ours in its place
+                // (`samplers_ours`; it lives as long as the process).
+                match crate::descriptor::host::fallback_samplers() {
+                    Some(ours) => {
+                        heaps.push(Some(ours.heap.clone()));
+                        NO_SAMPLER_HEAP[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {
+                        once!("no sampler heap of ours to bind");
+                    }
+                }
+            }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
+            self.host_heaps = want;
             self.host_roots = [0; 2];
         }
         // The depth target a draw only tests, for the views of it that the
@@ -2407,6 +2477,11 @@ impl State {
         TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
+            if self.heaps[1] == 0 {
+                // Set while the title has no sampler heap bound: what
+                // `samplers_ours` is for, counted with or without it.
+                NO_SAMPLER_HEAP[usize::from(compute)].fetch_add(1, Ordering::Relaxed);
+            }
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {

@@ -11459,6 +11459,18 @@ impl Meter {
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         {
+            let [draws, dispatches, ours] =
+                [0, 1, 2].map(|i| crate::draw::NO_SAMPLER_HEAP[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if draws + dispatches + ours > 0.0 {
+                tracing::info!(
+                    "root signatures set on host lists while the title had no sampler heap bound, per frame: {draws:.1} for draws, \
+                     {dispatches:.1} for dispatches (every root signature of ours indexes the sampler heap directly, and D3D12 \
+                     wants one bound first); a sampler heap of ours was bound in its place {ours:.1} times a frame \
+                     (VICTORY_SAMPLER_HEAP_OURS=1)"
+                );
+            }
+        }
+        {
             let [left, dropped] = [0, 1].map(|i| crate::draw::HEAP_RANGES_LEFT[i].load(Ordering::Relaxed));
             if left > 0 || dropped > 0 {
                 tracing::info!(
