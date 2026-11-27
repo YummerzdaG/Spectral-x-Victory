@@ -11275,7 +11275,9 @@ impl Meter {
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
-            "indirect mesh and compute dispatches: the largest group count asked for {mesh_largest} (run: at most 65535 a dimension), {mesh_groups:.0} groups asked per frame"
+            "indirect mesh and compute dispatches: the largest group count asked for {mesh_largest} (run: at most 65535 a dimension), {mesh_groups:.0} groups asked per frame; compute records are in these numbers: {} (VICTORY_CLAMP_ASKED_COMPUTE=1; a compute record in parts runs up to {} groups in x)",
+            if crate::indirect::asked_compute() != 0 { "yes" } else { "NO, mesh records only" },
+            crate::indirect::SPLIT * 65_535
         );
         // (Run 200 counted indirect compute records asking for 77,000 to
         // 98,000 groups in x, 0.2 to 0.8 a frame, cut to the 65,535 one

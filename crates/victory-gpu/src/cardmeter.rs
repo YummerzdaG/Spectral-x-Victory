@@ -66,6 +66,10 @@ impl Span {
     pub(crate) fn from_raw(raw: u32) -> Span {
         Span(raw)
     }
+    /// No pair is being recorded.
+    pub(crate) fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
 }
 
 struct Meter {
@@ -298,6 +302,22 @@ pub(crate) fn clamp_begin(list: &ID3D12GraphicsCommandList) -> Span {
     if !n.is_multiple_of(every) {
         return Span::NONE;
     }
+    begin(list, Kind::Clamp)
+}
+
+/// [`clamp_begin`] in two steps, for a caller whose list queues its
+/// barriers (`crate::host::Record`): whether the clamp about to be recorded
+/// is one of the sample (every clamp is counted). Asked BEFORE the list's
+/// command reference is taken, because taking it ends the queued barriers:
+/// a clamp outside the sample, and every clamp without
+/// `VICTORY_CARD_METER_CLAMPS`, must record exactly what it does unmetered.
+pub(crate) fn clamp_due() -> bool {
+    let every = clamp_every();
+    every != 0 && CLAMPS_ALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(every)
+}
+
+/// The first timestamp of a clamp [`clamp_due`] chose.
+pub(crate) fn clamp_timed(list: &ID3D12GraphicsCommandList) -> Span {
     begin(list, Kind::Clamp)
 }
 

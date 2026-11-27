@@ -53,6 +53,9 @@ cbuffer Record : register(b0) {
     // Bit 4, with bit 2: the table's first word is the number of records
     // (a segment's pass, `record_segment`: the CPU adds records while the
     // list is recorded), the offsets follow it.
+    // Bit 5: compute records note what they asked for in the budget's
+    // diagnostic words, as mesh records do (`asked_compute`). Without it
+    // the pass does what it did.
     uint has_count;
     uint count_offset;
 };
@@ -85,6 +88,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     bool ahead = (has_count & 2u) != 0;
     bool split = (has_count & 8u) != 0;
+    bool note_compute = (has_count & 32u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf.Load(count_offset));
     }
@@ -138,6 +142,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && kind == 2) {
         uint3 wanted = src_args.Load3(src_at);
+        // Diagnostics (bit 5): what the record asked for before the clamp.
+        // One dispatch runs at most 65,535 groups a dimension, in parts
+        // SPLIT times that in x; run 200 saw compute records ask 77,000 to
+        // 98,000 in x. A record ahead of its dispatch that the title has
+        // not filled is not counted.
+        if (note_compute) {
+            asked = max(wanted.x, max(wanted.y, wanted.z));
+            if (ahead && asked > (1u << 24)) {
+                asked = 0;
+            }
+        }
         uint3 g = min(wanted, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -166,10 +181,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
+    bool notes = kind > 2 || (note_compute && kind == 2);
+    if (active && notes) {
         // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
+        // largest group count a mesh record (with bit 5: or a compute
+        // record) asked for, and the groups asked in all.
         uint was;
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
@@ -212,7 +228,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && kind > 2 && n > 0) {
+    if (gi == 0 && notes && n > 0) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
@@ -425,6 +441,25 @@ pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Optio
 /// buffer's, bit 2 the gathered records' of [`gather`]).
 const AHEAD: u32 = 2;
 const IN_PARTS: u32 = 8;
+/// The clamp's bit 5: compute records note what they asked for.
+const ASKED_COMPUTE: u32 = 32;
+
+/// [`ASKED_COMPUTE`] when `VICTORY_CLAMP_ASKED_COMPUTE=1`, else nothing
+/// (off unless set: the clamp then does what it did). With it the line
+/// "indirect mesh and compute dispatches: the largest group count asked
+/// for" counts compute records too, as it says, and as it did before the
+/// clamp's budget moved to the card's memory (fx has it so, e4245f3c; ours
+/// lost it in the merge and has counted mesh records only since). It is
+/// the one number that shows a compute record our clamp cuts: more than
+/// 65,535 groups in a dimension, or in parts more than [`SPLIT`] times
+/// that in x.
+pub(crate) fn asked_compute() -> u32 {
+    static BIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BIT.get_or_init(|| match std::env::var_os("VICTORY_CLAMP_ASKED_COMPUTE") {
+        Some(v) if v == "1" => ASKED_COMPUTE,
+        _ => 0,
+    })
+}
 
 /// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
@@ -508,7 +543,7 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    let constants = [kind, stride, records, args_offset, has_count | how | asked_compute(), count_offset];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -536,6 +571,17 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    // The card meter's sample of clamps takes single clamps too, as it does
+    // a segment's pass (`VICTORY_CARD_METER_CLAMPS`; fx has it so, ours
+    // counted and timed the segments' passes only, which is no clamp at all
+    // while segments are off). Only a clamp of the sample takes the list's
+    // command reference for its timestamps: that ends the queued barriers,
+    // so without the meter, and for every other clamp, nothing changes.
+    let timed = if crate::cardmeter::clamp_due() {
+        crate::cardmeter::clamp_timed(&l.cmd())
+    } else {
+        crate::cardmeter::Span::NONE
+    };
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.barrier(&first[skip..]);
@@ -550,6 +596,9 @@ fn record_clamp_as(
             l.cmd().Dispatch(records.div_ceil(64), 1, 1);
         }
         l.barrier(&second[skip..]);
+    }
+    if !timed.is_none() {
+        crate::cardmeter::end(&l.cmd(), timed);
     }
     true
 }
@@ -789,7 +838,7 @@ fn record_segment_as(
         return false;
     }
     // Bit 2: gathered from the table; bit 16: its first word is the count, the offsets follow.
-    let constants = [kind, stride, SEGMENT_PASS, 0u32, 4u32 | 16u32, 0u32];
+    let constants = [kind, stride, SEGMENT_PASS, 0u32, 4u32 | 16u32 | asked_compute(), 0u32];
     let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
     let second = [
         uav_barrier(),
@@ -915,7 +964,7 @@ fn record_gather_as(
     {
         return false;
     }
-    let constants = [kind, stride, records, 0u32, 4u32, 0u32];
+    let constants = [kind, stride, records, 0u32, 4u32 | asked_compute(), 0u32];
     let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
     let second = [
         uav_barrier(),
@@ -1989,6 +2038,75 @@ void main() {
             let made: [u32; 6] = unsafe { readback_ptr.cast::<[u32; 6]>().read_volatile() };
             assert_eq!(made, parts, "{asked:?}");
         }
+    }
+
+    /// The clamp's diagnostic words (the budget's second and third: the
+    /// largest group count asked for, the groups asked in all) hold what a
+    /// COMPUTE record asked for only with bit 5
+    /// (`VICTORY_CLAMP_ASKED_COMPUTE=1`). Without it they are left alone, as
+    /// before, and a mesh record is noted either way. What the clamp writes
+    /// for the dispatch does not depend on the bit.
+    #[test]
+    fn warp_compute_records_note_what_they_asked_for_only_when_told() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        // The kind, the record, the flags; what is noted (largest, in all).
+        let cases: [(u32, [u32; 3], u32, [u32; 2]); 7] = [
+            (2, [100_000, 1, 1], 0, [0, 0]),
+            (2, [100_000, 1, 1], ASKED_COMPUTE, [100_000, 100_000]),
+            (2, [100_000, 1, 1], IN_PARTS | ASKED_COMPUTE, [100_000, 100_000]),
+            // The largest dimension, whichever it is.
+            (2, [7, 70_000, 2], ASKED_COMPUTE, [70_000, 70_000]),
+            // Ahead of its dispatch and never filled: not counted.
+            (2, [u32::MAX; 3], AHEAD | ASKED_COMPUTE, [0, 0]),
+            // A mesh record, with and without the bit.
+            (10, [70_000, 1, 1], 0, [70_000, 70_000]),
+            (10, [70_000, 1, 1], ASKED_COMPUTE, [70_000, 70_000]),
+        ];
+        let mut written: Vec<[u32; 6]> = Vec::new();
+        for (kind, asked, how, noted) in cases {
+            let (src_buf, src_ptr, _) = warp.shared_buffer(16);
+            let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let (readback_buf, readback_ptr, _) = warp.shared_buffer(64);
+            let dst_buf = warp.default_uav(64);
+            // SAFETY: mapped buffers of these sizes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(asked.as_ptr().cast(), src_ptr, 12);
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(readback_ptr, 0, 64);
+            }
+            assert!(record_clamp_as(
+                &warp.clamp,
+                &warp.list,
+                (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu,
+                (&src_buf, 0),
+                None,
+                (kind, 12, 1),
+                how,
+            ));
+            // SAFETY: an open list; the clamp left the scratch buffer readable as arguments.
+            unsafe {
+                warp.list.ResourceBarrier(&[transition(
+                    &dst_buf,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+            // SAFETY: an open list and live buffers.
+            unsafe { warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, 24) };
+            warp.submit_and_wait();
+            // SAFETY: the budget's first three words; the 24 bytes the copy wrote.
+            let (words, made) = unsafe { (budget_ptr.cast::<[u32; 3]>().read_volatile(), readback_ptr.cast::<[u32; 6]>().read_volatile()) };
+            assert_eq!([words[1], words[2]], noted, "kind {kind} asking {asked:?} with flags {how}");
+            written.push(made);
+        }
+        assert_eq!(written[0][..3], written[1][..3], "the compute dispatch the clamp wrote, with and without the bit");
+        assert_eq!(written[0][..3], [65_535, 1, 1]);
+        assert_eq!(written[2], [65_535, 1, 1, 34_465, 1, 1], "in parts, as without the bit");
+        assert_eq!(written[5][..3], written[6][..3], "the mesh dispatch, with and without the bit");
+        assert_eq!(written[5][..3], [65_535, 1, 1]);
     }
 
     /// A window of mesh records clamped ahead: the filled ones come out as
