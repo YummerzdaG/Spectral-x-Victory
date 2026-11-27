@@ -4761,6 +4761,9 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
+            if crate::descriptor::no_filler() == crate::descriptor::NO_FILLER_CHECK {
+                crate::descriptor::compared_without_filler(same_without_filler(view));
+            }
             if let Some(view) = placed_texture(view) {
                 return make(&view, at);
             }
@@ -4999,6 +5002,31 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     let texture = crate::resource::texture_at(address, resource)?;
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
+}
+
+/// `VICTORY_SHAPES_NO_FILLER=check` (`crate::descriptor::no_filler`):
+/// whether a view of placed memory has the host view its copy without the
+/// filler words of its resource description has. A texture's host view is
+/// the record made for its memory and the view's words ([`placed_texture`]);
+/// a buffer's, its address, its width (words 4 and 5) and the view's words;
+/// an unordered view of a texture gets none ([`make`]).
+fn same_without_filler(view: &View) -> bool {
+    const BUFFER: u32 = 1;
+    let View::Placed(unordered, resource, desc) = view else {
+        return true;
+    };
+    let plain = View::Placed(*unordered, crate::descriptor::without_filler(*resource), *desc);
+    if resource[0] == BUFFER {
+        let host_view = |v: &View| match v {
+            View::Placed(u, r, d) => Some((*u, r[4], r[5], *d)),
+            _ => None,
+        };
+        host_view(view) == host_view(&plain)
+    } else if *unordered {
+        true
+    } else {
+        placed_texture(view) == placed_texture(&plain)
+    }
 }
 
 /// With `VICTORY_NULL_MAGENTA=1`, a 2D colour texture view that shows
@@ -5626,6 +5654,35 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
         let View::Placed(_, resource, desc) = low.clone() else { unreachable!() };
         assert!(!same_placed_texture(&low, &View::Placed(true, resource, desc)));
         assert!(!same_placed_texture(&low, &View::Shader(0, None)));
+    }
+
+    /// VICTORY_SHAPES_NO_FILLER's check: a view of a placed texture and its
+    /// copy without the filler words of the resource description have one
+    /// host view (the same record, the same view words); a kept word that
+    /// differs (the width) gives another record. A buffer's host view does
+    /// not read the filler either.
+    #[cfg(windows)]
+    #[test]
+    fn a_placed_view_without_its_filler_has_the_same_host_view() {
+        // Title memory for the texture, at an address of its own (kept for
+        // the run: the records made for it are never released).
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; 3 << 16].into_boxed_slice());
+        let address = (memory.as_ptr() as u64 + 0xffff) & !0xffff;
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[10], desc[11]) = (28, 4, address as u32, (address >> 32) as u32);
+        let texture = [3, 0x1111, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0x2222];
+        let plain = crate::descriptor::without_filler(texture);
+        let as_written = placed_texture(&View::Placed(false, texture, desc)).expect("a record for the texture");
+        assert_eq!(placed_texture(&View::Placed(false, plain, desc)), Some(as_written.clone()));
+        assert!(same_without_filler(&View::Placed(false, texture, desc)));
+        let mut wider = texture;
+        wider[4] = 8;
+        let other = placed_texture(&View::Placed(false, wider, desc)).expect("a record for the wider texture");
+        assert_ne!(other, as_written);
+        let mut buffer = texture;
+        (buffer[0], buffer[4]) = (1, 0x1000);
+        assert!(same_without_filler(&View::Placed(false, buffer, desc)));
+        assert!(same_without_filler(&View::Placed(true, buffer, desc)));
     }
 
     /// The texture that stands for missing ones can be made and viewed.

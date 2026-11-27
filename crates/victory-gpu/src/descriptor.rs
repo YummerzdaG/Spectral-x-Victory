@@ -823,6 +823,110 @@ fn inline() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_SHAPES_NO_FILLER=1`: words 1 and 13 of the resource description
+/// of a view of placed memory are set to 0 where the title writes the view
+/// ([`create_placed_srv`], [`create_placed_uav`]), as `texture_at` leaves
+/// them out of its key. They are the padding of the 56-byte layout (after
+/// the dimension, and at the end), where the title leaves what its stack
+/// held: every such leftover was a shape of placed views of its own (2.6
+/// million in 28 minutes of the open world, against [`SHAPES`]), a new key
+/// of `placed_bytes_from`'s memo and, past the cap, a table entry for the
+/// run. Every holder of the view (shapes, entries, the host heap's tests of
+/// "the same view", the memo) then sees one description. `=check`: views
+/// are written as before; new shapes that would have merged are counted,
+/// and every slot made from a placed view compares its host view with that
+/// of the view without the filler words (those that differ must be 0).
+/// Off by default, and off with `VICTORY_PLACED_FILLER=1`, which keeps the
+/// words in `texture_at`'s key.
+pub(crate) fn no_filler() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let asked = match std::env::var("VICTORY_SHAPES_NO_FILLER").as_deref() {
+            Ok("1") => NO_FILLER_ON,
+            Ok("check") => NO_FILLER_CHECK,
+            _ => 0,
+        };
+        if asked != 0 && crate::resource::placed_filler_kept() {
+            tracing::warn!(
+                "VICTORY_SHAPES_NO_FILLER stays off: VICTORY_PLACED_FILLER=1 keeps the filler words in the key of placed textures"
+            );
+            return 0;
+        }
+        if asked != 0 {
+            tracing::info!(
+                mode = if asked == NO_FILLER_ON { "1" } else { "check" },
+                "views of placed memory without the filler words of their resource description (VICTORY_SHAPES_NO_FILLER)"
+            );
+        }
+        asked
+    })
+}
+pub(crate) const NO_FILLER_ON: u8 = 1;
+pub(crate) const NO_FILLER_CHECK: u8 = 2;
+
+/// A placed view's resource description without its filler words (1 and
+/// 13: padding that nothing reads, [`no_filler`]).
+pub(crate) fn without_filler(mut resource: [u32; 14]) -> [u32; 14] {
+    resource[1] = 0;
+    resource[13] = 0;
+    resource
+}
+
+/// The resource description a view of placed memory keeps in mode `mode`
+/// ([`no_filler`]): as the title wrote it, or without the filler words.
+fn placed_resource(resource: [u32; 14], mode: u8) -> [u32; 14] {
+    if mode == NO_FILLER_ON { without_filler(resource) } else { resource }
+}
+
+/// For the memory line ([`no_filler`]): new shapes of placed views since
+/// the start; of them, with `=check`, those that without the filler words
+/// are a shape seen before; slots made from placed views whose host view
+/// was compared with that of the view without the filler words; and of
+/// those, the ones whose host views differ (must be 0).
+static NO_FILLER_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `VICTORY_SHAPES_NO_FILLER=check`: the shapes of placed views without the
+/// filler words, for counting the ones that would have merged.
+static FILLERLESS: std::sync::Mutex<std::collections::BTreeSet<Shape>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// A shape of placed views was added ([`Views::shape`]): counted, and with
+/// `=check` held against the shapes without the filler words.
+fn new_shape(shape: &Shape) {
+    use std::sync::atomic::Ordering::Relaxed;
+    NO_FILLER_COUNTS[0].fetch_add(1, Relaxed);
+    if no_filler() == NO_FILLER_CHECK {
+        let (unordered, resource, rest) = *shape;
+        let fillerless = (unordered, without_filler(resource), rest);
+        if !FILLERLESS.lock().unwrap_or_else(|e| e.into_inner()).insert(fillerless) {
+            NO_FILLER_COUNTS[1].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// `VICTORY_SHAPES_NO_FILLER=check`: a slot made from a view of placed
+/// memory had the host view of its copy without the filler words (`same`)
+/// or another.
+pub(crate) fn compared_without_filler(same: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    NO_FILLER_COUNTS[2].fetch_add(1, Relaxed);
+    if !same {
+        NO_FILLER_COUNTS[3].fetch_add(1, Relaxed);
+    }
+}
+
+/// For the memory line: [`no_filler`]'s mode, the shapes of placed views
+/// kept, and [`NO_FILLER_COUNTS`].
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn no_filler_counts() -> (u8, u64, [u64; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        no_filler(),
+        views_read().shapes.len() as u64,
+        [0, 1, 2, 3].map(|i| NO_FILLER_COUNTS[i].load(Relaxed)),
+    )
+}
+
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -894,6 +998,7 @@ impl Views {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        new_shape(&shape);
         Some(at)
     }
 
@@ -1332,7 +1437,7 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(false, resource, desc));
+        record(handle, View::Placed(false, placed_resource(resource, no_filler()), desc));
     }
 }
 
@@ -1343,7 +1448,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        record(handle, View::Placed(true, resource, desc));
+        record(handle, View::Placed(true, placed_resource(resource, no_filler()), desc));
     }
 }
 
@@ -1936,6 +2041,57 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// VICTORY_SHAPES_NO_FILLER: two resource descriptions of placed views
+    /// that differ only in their filler words (1 and 13) are one shape once
+    /// those are out; a kept word that differs (the width, the format) is
+    /// another shape; as the title wrote them they are two.
+    #[test]
+    fn filler_words_make_no_shapes_of_their_own() {
+        if !inline() {
+            return;
+        }
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        // Words 0 and 12 no other test uses tell this test's shapes.
+        let base: [u32; 14] = std::array::from_fn(|k| 0x5ff0_0000 + k as u32);
+        let mine = |s: &Shape| s.1[0] == base[0] && s.1[12] == base[12];
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| mine(s)).count();
+        let with = |filler: (u32, u32), word: Option<(usize, u32)>| {
+            let mut r = base;
+            (r[1], r[13]) = filler;
+            if let Some((k, v)) = word {
+                r[k] = v;
+            }
+            r
+        };
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7b70_0000 + k as u32);
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        let a = with((0x1111, 0x2222), None);
+        let b = with((0x3333, 0x4444), None);
+        assert_eq!(without_filler(a), without_filler(b));
+        assert_ne!(a, b);
+        let put = |resource: [u32; 14], mode: u8| {
+            record(at, View::Placed(false, placed_resource(resource, mode), desc));
+            view(at)
+        };
+        assert_eq!(put(a, NO_FILLER_ON), Some(View::Placed(false, without_filler(a), desc)));
+        assert_eq!(put(b, NO_FILLER_ON), Some(View::Placed(false, without_filler(a), desc)));
+        assert_eq!(shapes(), 1, "one shape for two fillers");
+        let wider = with((0x5555, 0x6666), Some((4, 0x5ff0_1004)));
+        assert_ne!(without_filler(wider), without_filler(a));
+        put(wider, NO_FILLER_ON);
+        assert_eq!(shapes(), 2, "another width is another shape");
+        let other_format = with((0x1111, 0x2222), Some((8, 0x5ff0_1008)));
+        put(other_format, NO_FILLER_ON);
+        assert_eq!(shapes(), 3, "another format is another shape");
+        // As the title wrote them (the switch unset): a shape per filler.
+        assert_eq!(put(a, 0), Some(View::Placed(false, a, desc)));
+        assert_eq!(put(b, 0), Some(View::Placed(false, b, desc)));
+        assert_eq!(shapes(), 5);
+        // `=check` writes them as they are, too.
+        assert_eq!(placed_resource(a, NO_FILLER_CHECK), a);
     }
 
     /// A released resource's views go stale; the same view of a new

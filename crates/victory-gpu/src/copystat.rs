@@ -985,6 +985,18 @@ fn log_memory() {
         mb(kept[6]),
         big_blocks(),
     );
+    let (mode, shapes, filler) = crate::descriptor::no_filler_counts();
+    tracing::info!(
+        "shapes of placed views without the filler words (VICTORY_SHAPES_NO_FILLER={}): {} shapes kept, {} made \
+         since the start, {} of them would have merged; slots made from placed views compared {}, of them with \
+         another host view {} (must be 0)",
+        ["unset", "1", "check"][usize::from(mode.min(2))],
+        shapes,
+        filler[0],
+        filler[1],
+        filler[2],
+        filler[3],
+    );
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.
