@@ -194,6 +194,13 @@ struct Last {
     /// The frame it was read in ahead of its submission
     /// ([`Staging::refresh_ahead`]).
     ahead: Option<u64>,
+    /// With `VICTORY_TEXTURE_TURNS_EVEN`: the turn dealt to the texture for
+    /// the hash that finds writes the guard does not see ([`Turn`]).
+    turn: Option<Turn>,
+    /// With `VICTORY_TEXTURE_TURNS_EVEN`: the last frame the texture was
+    /// checked in under the guard, and the frames in a row up to it in which
+    /// its dealt turn had not come ([`turn_missed`]).
+    waited: (u64, u8),
 }
 
 impl Last {
@@ -315,6 +322,216 @@ pub(crate) fn hash_fast_line(frames: f64) {
             bytes / 1e6
         );
     }
+}
+
+/// A guarded texture nothing was seen writing is hashed in one frame of this many, its turn
+/// ([`hash_turn_due`]): what the guard cannot see (a write to the same pages through another view) is found then.
+const HASH_EVERY: u64 = 8;
+
+/// `VICTORY_TEXTURE_TURNS_EVEN`: 0 off, 1 on, 2 check ([`hash_turn_due`]).
+fn turns_even_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_TURNS_EVEN.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_TEXTURE_TURNS_EVEN").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "guarded textures are dealt their turns for the hash that finds unseen writes, evenly by bytes over the \
+                 eight frames (VICTORY_TEXTURE_TURNS_EVEN=1; by address they fall together)"
+            ),
+            2 => tracing::info!(
+                "guarded textures take their turns for the hash that finds unseen writes by address as ever, and are \
+                 dealt turns beside them that only count (VICTORY_TEXTURE_TURNS_EVEN=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_TEXTURE_TURNS_EVEN` (0 off, 1 on, 2 check), for its thread only.
+    static TEST_TURNS_EVEN: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// The bytes of the live guarded textures dealt to each turn ([`Turn`]).
+static TURN_BYTES: [std::sync::atomic::AtomicU64; HASH_EVERY as usize] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HASH_EVERY as usize];
+
+/// A guarded texture's dealt turn for the hash by turns: it is hashed in the frames whose number plus `key` is a
+/// multiple of [`HASH_EVERY`]. Dealt at the texture's first check under the guard, to the turn with the fewest
+/// bytes of live textures, and given back when its record goes ([`Last`]: the staging buffer dropped or told to
+/// forget).
+struct Turn {
+    key: u8,
+    bytes: u64,
+}
+
+impl Turn {
+    fn deal(bytes: u64) -> Self {
+        Turn { key: deal_in(&TURN_BYTES, bytes), bytes }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        TURN_BYTES[usize::from(self.key)].fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The turn of `table` with the fewest bytes (the first of equals), `bytes` added to it.
+fn deal_in(table: &[std::sync::atomic::AtomicU64; HASH_EVERY as usize], bytes: u64) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let key = (0..table.len()).min_by_key(|&key| table[key].load(Relaxed)).unwrap_or(0);
+    table[key].fetch_add(bytes, Relaxed);
+    key as u8
+}
+
+/// Hashing by turns counted. Since the last line: the bytes sent to the hash for their turn alone, by the frame's
+/// number mod [`HASH_EVERY`]; with `=check` the bytes the dealt turns would send, the same way; the textures.
+/// Since the start: the largest of those textures, and textures checked [`HASH_EVERY`] frames in a row without
+/// their dealt turn (must be 0).
+static TURN_HASHED: [std::sync::atomic::AtomicU64; HASH_EVERY as usize] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HASH_EVERY as usize];
+static TURN_WOULD: [std::sync::atomic::AtomicU64; HASH_EVERY as usize] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HASH_EVERY as usize];
+static TURN_TEXTURES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TURN_LARGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TURN_MISSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The frame number [`hash_turns_line`] last ran in.
+static TURN_LINE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the guarded texture at `start`, `size` bytes, has its turn for the hash in `frame`; and with
+/// `VICTORY_TEXTURE_TURNS_EVEN=check`, whether its dealt turn would be now.
+///
+/// By address, as ever: `frame + (start >> 16)` a multiple of [`HASH_EVERY`], "so the textures take turns". They
+/// do not where the title places textures at multiples of 512 KB: all of those have the same turn. The cell at
+/// 4,500 draws hashes 12.6-18.4 MB a frame this way (17 textures a frame, none of them changed), which is
+/// 100-150 MB in the frames numbered 0 mod 8 and nothing in the seven between: 16-19 ms of the submit thread in
+/// one frame, where its margin to the title is 6-9 ms. With the present not waited for
+/// (`VICTORY_ASYNC_PRESENT`) that leaves a present unsent when the next comes, and the next waits for both:
+/// 25-48 frames of 110-130 ms a run on those frame numbers (sk0b, sk4b, skp, ld1, sa0; the frame lines' texture
+/// refresh is 20-24 ms in them against 2.2-2.5).
+///
+/// `VICTORY_TEXTURE_TURNS_EVEN=1` (off by default): the turn is dealt ([`Turn`]). A texture is hashed in one frame
+/// of any [`HASH_EVERY`] in a row as before; which one is no longer its address. `=check` keeps the turns by
+/// address and deals beside: [`hash_turns_line`] says where the same bytes would fall, and both count a texture
+/// checked [`HASH_EVERY`] frames in a row without its dealt turn (must be 0: [`turn_missed`]).
+fn hash_turn_due(last: &mut Last, start: usize, size: usize, frame: u64) -> (bool, Option<bool>) {
+    let by_address = frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
+    let mode = turns_even_mode();
+    if mode == 0 {
+        return (by_address, None);
+    }
+    let key = last.turn.get_or_insert_with(|| Turn::deal(size as u64)).key;
+    let dealt = frame.wrapping_add(u64::from(key)).is_multiple_of(HASH_EVERY);
+    if turn_missed(&mut last.waited, frame, dealt) {
+        let missed = TURN_MISSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if missed <= 8 {
+            tracing::warn!(
+                frame,
+                start = format_args!("{start:#x}"),
+                size,
+                key,
+                "VICTORY_TEXTURE_TURNS_EVEN: a guarded texture was checked eight frames in a row without its dealt turn"
+            );
+        }
+    }
+    if mode == 1 { (dealt, None) } else { (by_address, Some(dealt)) }
+}
+
+/// Keeps `waited`, the last frame a texture was checked in under the guard and the frames in a row up to it in
+/// which its turn had not come (`due`); true when that makes [`HASH_EVERY`] of them. A turn is one frame number
+/// of every [`HASH_EVERY`], so this is never true while the texture keeps its turn: the count of it is what
+/// `VICTORY_TEXTURE_TURNS_EVEN` must leave at 0. A frame the texture was not checked in ends the row (nothing drew
+/// it), and so does a second check in the same frame.
+fn turn_missed(waited: &mut (u64, u8), frame: u64, due: bool) -> bool {
+    let (seen, row) = *waited;
+    if due {
+        *waited = (frame, 0);
+        return false;
+    }
+    if seen == frame {
+        return false;
+    }
+    let row = if seen.checked_add(1) == Some(frame) { row + 1 } else { 1 };
+    if u64::from(row) >= HASH_EVERY {
+        *waited = (frame, 0);
+        return true;
+    }
+    *waited = (frame, row);
+    false
+}
+
+/// Counts `size` bytes sent to the hash in `frame` for their turn alone.
+fn turn_hashed(frame: u64, size: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    TURN_HASHED[(frame % HASH_EVERY) as usize].fetch_add(size as u64, Relaxed);
+    TURN_TEXTURES.fetch_add(1, Relaxed);
+    TURN_LARGEST.fetch_max(size as u64, Relaxed);
+}
+
+/// How many of the frame numbers after `before` up to `upto` are `number` mod [`HASH_EVERY`].
+fn frames_numbered(number: u64, before: u64, upto: u64) -> u64 {
+    let to = |n: u64| (n + HASH_EVERY - number) / HASH_EVERY;
+    to(upto).saturating_sub(to(before))
+}
+
+/// With the frame-rate lines, in every mode: the guarded textures hashed for their turn alone since the last
+/// line (no write seen, not a movie's picture, not in the frames after an unseen change), per frame over `frames`
+/// and by the frame's number mod [`HASH_EVERY`]; with `VICTORY_TEXTURE_TURNS_EVEN` what it counts.
+pub(crate) fn hash_turns_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::frame::current();
+    let before = TURN_LINE_FRAME.swap(frame, Relaxed);
+    let hashed: [u64; HASH_EVERY as usize] = std::array::from_fn(|k| TURN_HASHED[k].swap(0, Relaxed));
+    let would: [u64; HASH_EVERY as usize] = std::array::from_fn(|k| TURN_WOULD[k].swap(0, Relaxed));
+    let textures = TURN_TEXTURES.swap(0, Relaxed) as f64 / frames;
+    let all: u64 = hashed.iter().sum();
+    if all == 0 && would.iter().all(|&bytes| bytes == 0) {
+        return;
+    }
+    // MB in one frame of each number: the bytes over the frames of that number since the last line.
+    let by_number = |bytes: &[u64; HASH_EVERY as usize]| {
+        let mb: Vec<f64> = (0..HASH_EVERY)
+            .map(|k| bytes[k as usize] as f64 / 1e6 / frames_numbered(k, before.min(frame), frame).max(1) as f64)
+            .collect();
+        let most = mb.iter().cloned().fold(0.0, f64::max);
+        let mean = mb.iter().sum::<f64>() / mb.len() as f64;
+        let list = mb.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(" ");
+        format!("{list} (the most {most:.1}, {:.1} times their mean)", if mean > 0.0 { most / mean } else { 0.0 })
+    };
+    let mode = turns_even_mode();
+    let how = match mode {
+        1 => "turns dealt by bytes: VICTORY_TEXTURE_TURNS_EVEN=1",
+        2 => "turns by address as ever; VICTORY_TEXTURE_TURNS_EVEN=check deals beside",
+        _ => "turns by address as ever",
+    };
+    let missed = TURN_MISSED.load(Relaxed);
+    let counted = match mode {
+        1 => format!("; textures checked eight frames in a row without their turn, since the start: {missed} (must be 0)"),
+        2 => format!(
+            "; dealt, the same bytes would fall: {}; textures that would be checked eight frames in a row without their \
+             dealt turn, since the start: {missed} (must be 0)",
+            by_number(&would)
+        ),
+        _ => String::new(),
+    };
+    tracing::info!(
+        "guarded textures hashed for their turn alone ({how}): {textures:.1} textures {:.2} MB a frame; MB in a frame by its \
+         number mod 8: {}; the largest such texture {:.1} MB{counted}",
+        all as f64 / 1e6 / frames,
+        by_number(&hashed),
+        TURN_LARGEST.load(Relaxed) as f64 / 1e6
+    );
 }
 
 /// A 128-bit hash of `bytes` that is not cryptographic: enough to tell whether a texture's memory changed since
@@ -1730,18 +1947,26 @@ impl Staging {
         if *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
-            let turn = frame.wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY)
-                && last.ahead.is_none_or(|at| frame > at + 1);
+            // By its address, or dealt (`VICTORY_TEXTURE_TURNS_EVEN`).
+            let (due, beside) = hash_turn_due(last, start, size, frame);
+            let rested = last.ahead.is_none_or(|at| frame > at + 1);
+            let turn = due && rested;
             // Linear pictures of one level are what the processor draws (the
             // planes of a movie), through a view of its own.
             let desc = &self.layout.desc;
             let film = desc.swizzle.0 == 0 && desc.mips == 1;
-            if unwritten && !turn && !film && frame >= last.unguarded {
-                return 0;
+            if unwritten && !film && frame >= last.unguarded {
+                // Nothing but its turn has this texture hashed.
+                if beside == Some(true) && rested {
+                    TURN_WOULD[(frame % HASH_EVERY) as usize].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+                if !turn {
+                    return 0;
+                }
+                turn_hashed(frame, size);
             }
             unseen = unwritten;
         }
@@ -3105,5 +3330,140 @@ mod mapped_once_tests {
             TEST_MAPPED_ONCE.set(None);
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod hash_turn_tests {
+    use super::{HASH_EVERY, Last, TEST_TURNS_EVEN, TURN_BYTES, deal_in, frames_numbered, hash_turn_due, turn_missed};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// The tests that deal on the one table of the live textures run one at a time.
+    static DEALING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Textures as the title places them in the cell: every one at a multiple of 512 KB, of 0.2 to 4.3 MB.
+    fn textures() -> Vec<(usize, usize)> {
+        (0..96usize).map(|i| (0x2_4000_0000 + i * 0x8_0000, 0x3_0000 + (i * 7919 % 64) * 0x1_0000)).collect()
+    }
+
+    /// By address every texture at a multiple of 512 KB has the same turn: one frame of eight hashes them all.
+    /// Dealt, no frame is more than one texture ahead of another, and each texture still has one turn in any
+    /// eight frames in a row. `=check` keeps the turns by address and deals beside.
+    #[test]
+    fn by_address_the_turns_fall_together_and_dealt_they_fall_evenly() {
+        let _one = DEALING.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(TURN_BYTES.iter().all(|turn| turn.load(Relaxed) == 0));
+        let textures = textures();
+        let largest = textures.iter().map(|t| t.1 as u64).max().unwrap();
+        let all: u64 = textures.iter().map(|t| t.1 as u64).sum();
+        // The bytes hashed in each of eight frames in a row, every texture checked in every frame.
+        let by_frame = |mode: u8| {
+            TEST_TURNS_EVEN.set(Some(mode));
+            let mut lasts: Vec<Last> = textures.iter().map(|_| Last::default()).collect();
+            let mut bytes = [0u64; HASH_EVERY as usize];
+            let mut turns = vec![0u32; textures.len()];
+            for frame in 800..800 + 3 * HASH_EVERY {
+                for (i, &(start, size)) in textures.iter().enumerate() {
+                    let (due, beside) = hash_turn_due(&mut lasts[i], start, size, frame);
+                    assert_eq!(beside.is_some(), mode == 2);
+                    if due {
+                        bytes[(frame % HASH_EVERY) as usize] += size as u64;
+                        turns[i] += 1;
+                    }
+                }
+            }
+            assert!(turns.iter().all(|&n| n == 3), "every texture has one turn in eight frames in a row");
+            TEST_TURNS_EVEN.set(None);
+            bytes.map(|b| b / 3)
+        };
+        let by_address = by_frame(0);
+        assert_eq!(by_address.iter().filter(|&&b| b > 0).count(), 1, "512 KB apart: one frame number has them all");
+        assert_eq!(by_address.iter().max(), Some(&all));
+        let dealt = by_frame(1);
+        assert_eq!(dealt.iter().sum::<u64>(), all);
+        let (most, least) = (dealt.iter().max().unwrap(), dealt.iter().min().unwrap());
+        assert!(most - least <= largest, "dealt: no frame number is more than a texture ahead of another ({dealt:?})");
+        assert_eq!(by_frame(2), by_address, "check keeps the turns by address");
+        assert!(TURN_BYTES.iter().all(|turn| turn.load(Relaxed) == 0), "every record that went gave its bytes back");
+    }
+
+    /// A texture keeps the turn it was dealt; its record gone (the staging dropped, or told to forget) gives the
+    /// bytes back and the next check deals anew. Off, nothing is dealt and the turn is the address's.
+    #[test]
+    fn a_dealt_turn_is_kept_and_given_back_with_the_record() {
+        let _one = DEALING.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(TURN_BYTES.iter().all(|turn| turn.load(Relaxed) == 0));
+        let held = |key: u8| TURN_BYTES[usize::from(key)].load(Relaxed);
+        TEST_TURNS_EVEN.set(Some(1));
+        let (mut first, mut second) = (Last::default(), Last::default());
+        hash_turn_due(&mut first, 0x1000_0000, 3 << 20, 5);
+        hash_turn_due(&mut second, 0x1008_0000, 1 << 20, 5);
+        let (a, b) = (first.turn.as_ref().unwrap().key, second.turn.as_ref().unwrap().key);
+        assert_ne!(a, b, "the second goes to a turn with nothing yet");
+        assert_eq!((held(a), held(b)), (3 << 20, 1 << 20));
+        hash_turn_due(&mut first, 0x1000_0000, 3 << 20, 6);
+        assert_eq!(first.turn.as_ref().unwrap().key, a, "kept");
+        assert_eq!(held(a), 3 << 20, "dealt once");
+        // What `Staging::forget` does.
+        first = Last::default();
+        assert_eq!(held(a), 0, "given back");
+        hash_turn_due(&mut first, 0x1000_0000, 3 << 20, 7);
+        assert_eq!(TURN_BYTES.iter().map(|turn| turn.load(Relaxed)).sum::<u64>(), 4 << 20, "dealt anew");
+        drop((first, second));
+        assert!(TURN_BYTES.iter().all(|turn| turn.load(Relaxed) == 0));
+        TEST_TURNS_EVEN.set(Some(0));
+        let mut off = Last::default();
+        // 0x1008_0000 >> 16 is a multiple of 8: its turn by address is every frame numbered 0 mod 8.
+        assert_eq!(hash_turn_due(&mut off, 0x1008_0000, 1 << 20, 8), (true, None));
+        assert_eq!(hash_turn_due(&mut off, 0x1008_0000, 1 << 20, 9), (false, None));
+        assert_eq!(hash_turn_due(&mut off, 0x1009_0000, 1 << 20, 15), (true, None));
+        assert!(off.turn.is_none() && off.waited == (0, 0), "off: nothing dealt, nothing kept");
+        TEST_TURNS_EVEN.set(None);
+    }
+
+    /// The must-be-0 count: a turn that comes every eighth frame is never missed, whatever the frames the texture
+    /// is checked in; no turn at all is found at the eighth frame in a row.
+    #[test]
+    fn eight_frames_in_a_row_without_a_turn_are_found() {
+        let mut waited = (0, 0);
+        for frame in 100..400u64 {
+            assert!(!turn_missed(&mut waited, frame, frame % HASH_EVERY == 3));
+            assert!(!turn_missed(&mut waited, frame, frame % HASH_EVERY == 3), "a second check in the frame");
+        }
+        let mut waited = (0, 0);
+        let found: Vec<u64> = (100..124u64).filter(|&frame| turn_missed(&mut waited, frame, false)).collect();
+        assert_eq!(found, [107, 115, 123]);
+        // Twice in every frame: the same.
+        let mut waited = (0, 0);
+        let found: Vec<u64> =
+            (200..216u64).flat_map(|frame| [frame, frame]).filter(|&frame| turn_missed(&mut waited, frame, false)).collect();
+        assert_eq!(found, [207, 215]);
+        // A frame the texture is not checked in ends the row: nothing drew it.
+        let mut waited = (0, 0);
+        for frame in (100..200u64).filter(|frame| frame % 7 != 0) {
+            assert!(!turn_missed(&mut waited, frame, false));
+        }
+    }
+
+    #[test]
+    fn a_turn_is_dealt_to_the_fewest_bytes() {
+        let table: [AtomicU64; HASH_EVERY as usize] = std::array::from_fn(|_| AtomicU64::new(0));
+        assert_eq!((0..8).map(|_| deal_in(&table, 10)).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7]);
+        table[5].store(4, Relaxed);
+        assert_eq!(deal_in(&table, 100), 5);
+        assert_eq!(deal_in(&table, 1), 0, "the first of equals");
+        assert_eq!(table[5].load(Relaxed), 104);
+    }
+
+    /// The line's "MB in a frame by its number": the frames of each number between two lines.
+    #[test]
+    fn the_frames_of_a_number_between_two_lines_are_counted() {
+        assert_eq!((0..HASH_EVERY).map(|k| frames_numbered(k, 0, 16)).collect::<Vec<_>>(), [2; 8]);
+        // After frame 13 up to frame 21: one of each number.
+        assert_eq!((0..HASH_EVERY).map(|k| frames_numbered(k, 13, 21)).collect::<Vec<_>>(), [1; 8]);
+        assert_eq!(frames_numbered(0, 15, 16), 1);
+        assert_eq!(frames_numbered(0, 16, 23), 0);
+        assert_eq!(frames_numbered(7, 16, 23), 1);
+        assert_eq!(frames_numbered(3, 20, 20), 0);
     }
 }
