@@ -2659,7 +2659,11 @@ impl State {
         }
         let textures_began = std::time::Instant::now();
         if !crate::heap_worker::kick(heap) {
+            // With `VICTORY_HEAP_WORKER=auto` the worker may still be in a
+            // pass it took before: it hands over what it recorded first.
+            let _pass = crate::heap_worker::on().then(crate::heap_worker::urgent);
             Self::heap_textures(Into::List(list), heap, host);
+            crate::heap_worker::spent(textures_began.elapsed().as_micros() as u64);
         }
         HEAP_PASS_PARTS[0].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -2802,7 +2806,11 @@ impl State {
         }
         let textures_began = std::time::Instant::now();
         if !crate::heap_worker::kick(heap) {
+            // With `VICTORY_HEAP_WORKER=auto` the worker may still be in a
+            // pass it took before: it hands over what it recorded first.
+            let _pass = crate::heap_worker::on().then(crate::heap_worker::urgent);
             Self::heap_textures(Into::List(list), heap, host);
+            crate::heap_worker::spent(textures_began.elapsed().as_micros() as u64);
         }
         HEAP_PASS_PARTS[0].fetch_add(textures_began.elapsed().as_micros() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -2947,6 +2955,9 @@ impl State {
         PASS_BUDGET.set(None);
         if catching {
             EARLY_CATCH_UPS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        if !bake {
+            crate::heap_worker::spent(began.elapsed().as_micros() as u64);
         }
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
