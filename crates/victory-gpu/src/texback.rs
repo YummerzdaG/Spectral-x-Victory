@@ -53,10 +53,58 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
+    #[cfg(test)]
+    if let Some(kinds) = TEST_KINDS.with(std::cell::Cell::get) {
+        return crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k));
+    }
     let kinds = kinds();
     !kinds.is_empty()
         && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
 }
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the kinds copied back on this thread, in [`kinds`]' place.
+    pub(crate) static TEST_KINDS: std::cell::Cell<Option<&'static [(u64, u32, u32)]>> = const { std::cell::Cell::new(None) };
+    /// For tests: what [`renew`] says on this thread.
+    pub(crate) static TEST_RENEW: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a write of a texture whose list already holds a copy-back target
+/// with a stale ticket registers the copy-back again
+/// (`VICTORY_TEXTURE_BACK_RENEW=1`; off by default).
+///
+/// A list keeps one target a texture (`HostList::texture_written`), with
+/// the ticket for the memory the texture tiled into when its shaders first
+/// wrote it in that list. When the title reuses or remaps that memory the
+/// ticket goes stale ([`replaced`], [`remapped`], [`released`]), rightly:
+/// the texels must not go to memory that is no longer the texture's. But a
+/// later write of the same texture in the same list then finds "a target
+/// already", and at the list's close the stale one is dropped
+/// ([`record`]): no read-back at all for a texture the list wrote last, and
+/// the title's CPU reads what the frame before left. (After
+/// fxceless/victory-fork 86d446b7, pull request #1376 by spk,
+/// GPL-3.0-or-later: "the title's ocean height map read back nothing".
+/// Theirs always renews; here behind a switch, with the count below in
+/// both cases.)
+///
+/// With the switch such a write makes a new target, for the memory the
+/// texture has now. Nothing else changes: a target that is fresh stays, and
+/// a stale one no write follows is dropped as before.
+pub(crate) fn renew() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RENEW.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BACK_RENEW").is_some_and(|v| v == "1"))
+}
+
+/// Since the last frame-rate line: copy-back targets a write of their
+/// texture found stale in its own list (once a target), and of them those
+/// registered again ([`renew`]). The rest were dropped at their list's
+/// close: read-backs that did not happen.
+pub(crate) static STALE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
@@ -109,6 +157,9 @@ pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+    /// Whether a write of the texture has found this target stale already
+    /// ([`Target::first_found_stale`]).
+    found_stale: bool,
 }
 
 impl Target {
@@ -119,10 +170,22 @@ impl Target {
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
         let ticket = track(resource as usize, at, end);
-        Some(Self { copy, layout, ticket })
+        Some(Self { copy, layout, ticket, found_stale: false })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+
+    /// Whether the ticket still stands: the memory the texture tiled into
+    /// when the target was made is still the texture's.
+    pub(crate) fn fresh(&self) -> bool {
+        self.ticket.valid.load(Ordering::Acquire)
+    }
+
+    /// A write of the texture found the target stale: whether that is the
+    /// first such write (for [`STALE`], which counts targets, not writes).
+    pub(crate) fn first_found_stale(&mut self) -> bool {
+        !std::mem::replace(&mut self.found_stale, true)
+    }
 }
 
 /// The readback resources and the allocation the pixels belong to.

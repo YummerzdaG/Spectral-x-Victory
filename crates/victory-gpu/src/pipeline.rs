@@ -375,7 +375,7 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) use make::frame_drew;
+pub(crate) use make::{COMPUTE_WAITED, frame_drew};
 
 impl Shader {
     /// Whether the program walks the ray-tracing structures: its code has

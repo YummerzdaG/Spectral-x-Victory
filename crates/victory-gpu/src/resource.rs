@@ -3002,6 +3002,36 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
         out,
     )
 }
+
+/// For tests elsewhere in the crate: a committed title texture of one level
+/// (R8G8B8A8) with memory of its own, and its release.
+#[cfg(test)]
+pub(crate) fn test_texture(width: u64, height: u32) -> This {
+    let properties = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 0,
+    };
+    let null = std::ptr::null();
+    let mut texture = null;
+    assert_eq!(create_committed(null, &properties, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut texture), S_OK);
+    texture
+}
+
+#[cfg(test)]
+pub(crate) fn test_release(this: This) -> u32 {
+    resource_release(this)
+}
+
 extern "system" fn resource_release(this: This) -> u32 {
     object::release_boxed::<Resource>(this)
 }
@@ -3689,6 +3719,151 @@ mod tests {
         resource_release(view);
         resource_release(source);
         assert_eq!(actual, packed_light, "the sampled texture kept the CPU upload instead of the GPU atlas");
+    }
+
+    /// A refresh that must detile into a staging buffer which a submission
+    /// sent ahead still copies from waits for the card first
+    /// (`crate::texture::staging_wait`; the fault of fx pull request #141):
+    /// at the wait the buffer still holds what the flight copies. Unset, the
+    /// buffer is rewritten under the flight, as it was; with `check` that is
+    /// counted. Unchanged memory, and a flight the card has run, wait for
+    /// nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_staging_buffer_a_flight_still_reads_is_waited_for_before_it_is_rewritten() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        static MAPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static SEEN_AT_WAIT: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        fn at_wait(_: u64) {
+            // SAFETY: the test's staging buffer, mapped while it lives.
+            let held = unsafe { std::slice::from_raw_parts(MAPPED.load(Relaxed) as *const u8, 4) };
+            SEEN_AT_WAIT.lock().unwrap().extend_from_slice(held);
+        }
+        let waits = || crate::host::TEST_CARD.with(|c| c.borrow().as_ref().map(|t| t.waits.clone()).unwrap_or_default());
+        let counts = || [0, 1, 3].map(|i| crate::texture::UNDER_FLIGHT[i].load(Relaxed));
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let mut tex = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &texture(16, 4, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut tex),
+            S_OK
+        );
+        let (memory, _) = texture_memory(tex).expect("the texture's memory");
+        let write = |byte: u8| {
+            // SAFETY: 4 rows of 16 four-byte texels of the title texture's own memory.
+            unsafe { std::ptr::write_bytes(memory.cast_mut(), byte, 256) }
+        };
+        write(0x11);
+        let sampled = host_resource(tex).expect("a host texture");
+
+        // Unset: nothing is noted for the list, and no refresh looks.
+        crate::texture::TEST_STAGING_WAIT.set(Some(0));
+        let first = host.new_list().unwrap();
+        crate::texture::upload(&first, tex, sampled);
+        assert_eq!(first.staged_count(), 0, "nothing is noted without the switch");
+        let staging = crate::texture::staging_of(tex).expect("a staging buffer");
+        staging.refresh();
+        assert_eq!(staging.first_bytes(4), [0x11; 4], "the first detiling");
+        MAPPED.store(staging.mapped_at(), Relaxed);
+        crate::host::TEST_CARD.set(Some(crate::host::TestCard { reached: 0, waits: Vec::new(), at_wait: Some(at_wait) }));
+        // A submission sent ahead copies from the buffer; the card has not run it.
+        staging.sent(10);
+        let before = counts();
+        write(0x22);
+        staging.refresh();
+        assert_eq!(staging.first_bytes(4), [0x22; 4], "unset: rewritten under the flight, as before");
+        assert!(waits().is_empty());
+        assert_eq!(counts(), before, "unset: nothing is counted");
+
+        // check: the same, counted.
+        crate::texture::TEST_STAGING_WAIT.set(Some(2));
+        write(0x33);
+        staging.refresh();
+        assert_eq!(staging.first_bytes(4), [0x33; 4]);
+        assert!(waits().is_empty(), "check waits for nothing");
+        assert_eq!(counts(), [before[0] + 1, before[1], before[2]], "check counts the detiling under the flight");
+
+        // On: the memory unchanged, nothing is detiled and nothing waited for.
+        crate::texture::TEST_STAGING_WAIT.set(Some(1));
+        staging.refresh();
+        assert!(waits().is_empty(), "an unchanged texture waits for nothing");
+        // Changed: the card is waited for first, and the buffer is whole until then.
+        write(0x44);
+        staging.refresh();
+        assert_eq!(waits(), [10], "the flight that copies from the buffer is waited for");
+        assert_eq!(*SEEN_AT_WAIT.lock().unwrap(), [0x33; 4], "at the wait the buffer still held what the flight copies");
+        assert_eq!(staging.first_bytes(4), [0x44; 4], "detiled after the wait");
+        assert_eq!(counts(), [before[0] + 2, before[1] + 1, before[2]], "found, waited for, none left under the flight");
+        // The card has run that flight now: the next change waits for nothing.
+        write(0x55);
+        staging.refresh();
+        assert_eq!(waits(), [10]);
+        assert_eq!(staging.first_bytes(4), [0x55; 4]);
+        // With the switch a list that records the copy notes the buffer for its submission.
+        let second = host.new_list().unwrap();
+        crate::texture::upload(&second, tex, sampled);
+        assert_eq!(second.staged_count(), 1, "the list's copy reads the staging buffer");
+
+        crate::texture::TEST_STAGING_WAIT.set(None);
+        crate::host::TEST_CARD.set(None);
+        first.close();
+        second.close();
+        drop(first);
+        drop(second);
+        drop(staging);
+        resource_release(tex);
+    }
+
+    /// A texture of a kind copied back, written by a list, whose memory the
+    /// title then reuses (the list's ticket for it goes stale), and written
+    /// again in the same list. Without `VICTORY_TEXTURE_BACK_RENEW` the list
+    /// keeps the stale target and records no read-back at its close (the
+    /// fault of fx 86d446b7, pull request #1376 by spk); with it the second
+    /// write registers the read-back again. Counted either way.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_back_whose_ticket_went_stale_is_registered_again_when_asked() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        static KINDS: [(u64, u32, u32); 1] = [(256, 256, 41)];
+        crate::texback::TEST_KINDS.set(Some(&KINDS[..]));
+        let null = std::ptr::null();
+        let mut tex = null;
+        let desc = ResourceDesc { flags: 4, ..texture(256, 256, 41, 1) };
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut tex), S_OK);
+        let (_, at, _) = title_texture(tex).expect("a title texture");
+        host_resource(tex).expect("a host texture");
+        let counts = || [0, 1].map(|i| crate::texback::STALE[i].load(Relaxed));
+
+        for renew in [false, true] {
+            crate::texback::TEST_RENEW.set(Some(renew));
+            let before = counts();
+            let list = host.new_list().unwrap();
+            list.texture_written(tex);
+            assert!(list.back_wanted_fresh(tex), "the write registered a read-back");
+            // The title reuses the texture's memory: the ticket goes stale.
+            crate::texback::replaced(at);
+            assert!(!list.back_wanted_fresh(tex), "the reuse made the ticket stale");
+            // Written again in the same list, twice: counted once.
+            list.texture_written(tex);
+            list.texture_written(tex);
+            assert_eq!(list.back_wanted_fresh(tex), renew, "registered again only with the switch");
+            assert_eq!(counts(), [before[0] + 1, before[1] + u64::from(renew)]);
+            list.close();
+            assert_eq!(list.texture_back_count(), usize::from(renew), "the read-back the list records at its close");
+            drop(list);
+        }
+
+        crate::texback::TEST_RENEW.set(None);
+        crate::texback::TEST_KINDS.set(None);
+        resource_release(tex);
     }
 
     /// The source a placed view aliases is held while the caller copies it:

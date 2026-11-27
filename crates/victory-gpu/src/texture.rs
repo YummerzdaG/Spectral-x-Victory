@@ -79,6 +79,10 @@ pub(crate) struct Staging {
     /// pool of spare staging buffers ([`staging_buffer`]); 0: a buffer of
     /// its own, released when this is dropped.
     pooled: u64,
+    /// The fence value behind the last submission sent ahead whose list
+    /// copies from the staging buffer ([`staging_wait`]); 0: none. Until the
+    /// card has reached it, the card may still be reading the buffer.
+    sent: std::sync::atomic::AtomicU64,
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -664,6 +668,70 @@ fn no_wait() -> bool {
 /// left for the next refresh because a page was not there.
 pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Whether a refresh that is about to detile into a staging buffer first
+/// waits for the submission sent ahead whose list still copies from that
+/// buffer (`VICTORY_STAGING_WAIT=1`; off by default; `check`: such refreshes
+/// are counted and nothing is waited for). 0 off, 1 on, 2 check.
+///
+/// A list copies a title texture from its staging buffer when the card runs
+/// it, not when it is recorded. With submissions sent ahead
+/// (`crate::host::late`) the card may still be at that copy when the next
+/// submission's check finds the texture's memory changed and detiles into
+/// the same mapped buffer: the copy then takes part of the old texture and
+/// part of the new, in whatever blocks the two met at. The next list that
+/// samples the texture copies it again, whole; what a draw of the flight in
+/// between made of the mix (a bake, a decoration pass) stays. Nothing else
+/// waits for that flight: `late_blocked` looks only at the title memory that
+/// flights' shaders may write.
+///
+/// After fxceless/victory-fork pull request #141 (Adrito, GPL-3.0-or-later),
+/// which found the fault under the same switches. Theirs settles the flights
+/// from the submission's preparing, through a callback handed down to the
+/// detiling; here the detiling itself waits, on the fence, for that one
+/// flight, on whichever thread it runs, so no refresh path is left out.
+///
+/// The wait is for the card alone (the fence value signalled behind the
+/// flight): not for the flight's copy-back, and it reads and writes nothing
+/// of the title's. A texture whose memory did not change is never waited
+/// for, nor one whose last copying submission the card has run. Unset,
+/// nothing is noted and no refresh looks: as before.
+pub(crate) fn staging_wait() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_STAGING_WAIT.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_STAGING_WAIT").as_deref() {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`staging_wait`] says on this thread.
+    pub(crate) static TEST_STAGING_WAIT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`staging_wait`], since the last frame-rate line: detilings that
+/// found the card still reading their staging buffer; those waited for; the
+/// microseconds waited; and those the card was still reading after the wait
+/// (must be 0: the wait failed).
+pub(crate) static UNDER_FLIGHT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    /// The microseconds the refresh running on this thread stood for the
+    /// card ([`staging_wait`]): left out of the refreshes' own times.
+    static STOOD_FOR_CARD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// For tests: the staging of title texture `resource`, if it has one.
+#[cfg(test)]
+pub(crate) fn staging_of(resource: This) -> Option<Arc<Staging>> {
+    STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(&(resource as usize)).cloned()
+}
+
 /// Since the last frame-rate line, of texture refreshes on every thread, in
 /// microseconds: waiting for the texture's own lock (another thread is
 /// refreshing the same texture), asking the write watch and the guards,
@@ -1055,6 +1123,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    // The card reads the staging buffer when it runs this list: noted for
+    // the list, which gives it the fence value behind its submission if
+    // that is sent ahead ([`staging_wait`]).
+    if staging_wait() != 0 {
+        list.staged(staging.clone());
+    }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
@@ -1289,16 +1363,19 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let read = self.refresh_now();
+        // (What it stood for the card is no texture work: [`staging_wait`].)
+        let stood = STOOD_FOR_CARD.with(|s| s.replace(0));
         let preparing = &crate::host::PREPARING;
-        preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+        preparing[2].fetch_add((started.elapsed().as_micros() as u64).saturating_sub(stood), Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
+        STOOD_FOR_CARD.with(|s| s.set(0));
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
-        let us = whole.elapsed().as_micros() as u64;
+        let us = (whole.elapsed().as_micros() as u64).saturating_sub(STOOD_FOR_CARD.with(std::cell::Cell::get));
         REFRESH_WAITS[3].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
         crate::framelog::add(crate::framelog::T::RefreshUs, us);
         read
@@ -1540,8 +1617,54 @@ impl Staging {
         refresh_unlocked_with(self.memory, last, size, |bytes| self.detile(bytes))
     }
 
+    /// A list of a submission sent ahead copies from the staging buffer:
+    /// the card reads it until the fence reaches `value` ([`staging_wait`]).
+    pub(crate) fn sent(&self, value: u64) {
+        self.sent.fetch_max(value, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Before the staging buffer is written ([`staging_wait`]): if the card
+    /// has not yet run the last submission whose list copies from it, that
+    /// is counted, and with the switch on waited for.
+    fn before_rewrite(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mode = staging_wait();
+        if mode == 0 {
+            return;
+        }
+        let sent = self.sent.load(Relaxed);
+        if sent == 0 || crate::host::card_ran(sent) {
+            return;
+        }
+        UNDER_FLIGHT[0].fetch_add(1, Relaxed);
+        if mode != 1 {
+            return;
+        }
+        let us = crate::host::wait_for_card(sent);
+        UNDER_FLIGHT[1].fetch_add(1, Relaxed);
+        UNDER_FLIGHT[2].fetch_add(us, Relaxed);
+        STOOD_FOR_CARD.with(|s| s.set(s.get() + us));
+        if !crate::host::card_ran(sent) {
+            UNDER_FLIGHT[3].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// For tests: the first `n` bytes of the staging buffer.
+    #[cfg(test)]
+    pub(crate) fn first_bytes(&self, n: usize) -> Vec<u8> {
+        // SAFETY: the mapped staging buffer holds at least a row.
+        unsafe { std::slice::from_raw_parts(self.data, n).to_vec() }
+    }
+
+    /// For tests: where the staging buffer is mapped.
+    #[cfg(test)]
+    pub(crate) fn mapped_at(&self) -> usize {
+        self.data as usize
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.before_rewrite();
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1934,6 +2057,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         pooled,
+        sent: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
