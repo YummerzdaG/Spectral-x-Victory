@@ -54,6 +54,18 @@ unsafe extern "C" {
     static victory_copy_guarded_fault: u8;
 }
 
+/// Whether `rip` is the guarded copy's own reading instruction (its read
+/// faults are its handler's: the copy ends and the bytes count as absent).
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn guarded_rip(rip: u64) -> bool {
+    rip == (&raw const victory_copy_guarded_at) as u64
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn guarded_rip(_rip: u64) -> bool {
+    false
+}
+
 /// Whether copies of title memory into host memory are made in place
 /// (`VICTORY_COPY_PLAIN=1`).
 pub(crate) fn on() -> bool {
