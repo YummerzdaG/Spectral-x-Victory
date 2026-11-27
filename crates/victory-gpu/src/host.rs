@@ -10053,14 +10053,18 @@ fn copy_fill(dst: *mut u8, src: *const u8, len: usize) {
     let timing_only = crate::copystat::mode() != 0;
     #[cfg(not(feature = "diagnostics"))]
     let timing_only = false;
+    // (`VICTORY_SOFT_VIEWS`: not in place where a view in the runtime's books alone holds a byte of the source;
+    // [`read`] takes those from the books.)
     if len > 0
         && len < crate::plaincopy::least()
         && !timing_only
         && fills_plain()
+        && !crate::watch::soft_any(src as usize, len)
         && crate::plaincopy::copy_short(dst, src, len)
     {
         #[cfg(feature = "diagnostics")]
         crate::backreads::touched(src as usize, len, false);
+        crate::watch::soft_verify(src as usize, len);
         return;
     }
     copy_mapped(dst, src, len, false);
@@ -10110,6 +10114,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         return;
     }
     if title_dst {
+        // (`VICTORY_SOFT_VIEWS`) The kernel reads the source and writes the destination in one call, and
+        // faults into no handler of ours: views in the runtime's books alone under either are made real
+        // first. (Never through the books: a copy of ours into a title destination that is not there would
+        // fault where the kernel's only fails.)
+        crate::watch::soft_make_real(dst as usize, len, crate::watch::SOFT_BY_OUR_WRITE);
+        crate::watch::soft_make_real(src as usize, len, crate::watch::SOFT_BY_OUR_WRITE);
+        crate::watch::soft_would_write(dst as usize, len);
         // The kernel writes the destination: it must not be guarded.
         crate::watch::writing(dst as usize, len);
     }
@@ -10117,7 +10128,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let moved = crate::ticks::now();
     // Into host memory: in place first, if asked for (`crate::plaincopy`);
     // through the kernel if that is off or met a page that was not there.
-    let whole = (!title_dst && crate::plaincopy::copy(dst, src, len)) || read(src, dst, len);
+    let whole = if title_dst { read_here(src, dst, len) } else { read_host(src, dst, len) };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.micros());
     if whole {
@@ -10129,8 +10140,13 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // (Not writable, upstream VIctory #3358, reeledMarek: a committed read-only
     // or execute-only page would fault at the zeros below. Asked only now,
     // after the copy failed.)
-    if title_dst && !writable(dst, len) {
-        return;
+    if title_dst {
+        // (`VICTORY_SOFT_VIEWS`: made real above; a view the books still hold here was missed.)
+        crate::watch::soft_missed(src as usize, len, "the source of a copy to title memory");
+        crate::watch::soft_missed(dst as usize, len, "the destination of a copy to title memory");
+        if !writable(dst, len) {
+            return;
+        }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
@@ -10156,16 +10172,40 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
+        // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is a placeholder to the host, which
+        // would have it read as zeros: its block is read from its pages ([`read`]), and the host is asked
+        // only about what lies before the next one.
+        let mut plain = remaining;
+        if crate::watch::soft_any(at as usize, remaining) {
+            const BLOCK: usize = 64 << 10;
+            let first = at as usize / BLOCK;
+            let next = crate::watch::soft_next(first, (at as usize).saturating_add(remaining).div_ceil(BLOCK));
+            if next == Some(first) {
+                let n = (BLOCK - at as usize % BLOCK).min(remaining);
+                if !read(at, to, n) {
+                    read_pieces(at, to, n, false);
+                }
+                offset += n;
+                continue;
+            }
+            if let Some(next) = next {
+                plain = (next * BLOCK - at as usize).min(remaining);
+            }
+        }
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
-            .saturating_sub(at as usize).min(remaining);
+            .saturating_sub(at as usize).min(plain);
         if size != size_of_val(&info) || n == 0 {
             read_pieces(at, to, remaining, false);
             break;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
+            // (A view kept in the books since the look above: looked at again, and read from them.)
+            if crate::watch::soft_any(at as usize, n) {
+                continue;
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
             // SAFETY: this path is only used with a writable host destination.
@@ -10180,19 +10220,22 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
 
 fn read_pieces(src: *const u8, dst: *mut u8, len: usize, title_dst: bool) {
     static ZERO_4K: [u8; 4 << 10] = [0; 4 << 10];
+    // (`VICTORY_SOFT_VIEWS`) Into host memory: views in the runtime's books alone from their pages
+    // ([`read`]). Into title memory: the kernel's copy alone, as [`copy_mapped`] says.
+    let piece = |at: *const u8, to: *mut u8, n: usize| if title_dst { read_here(at, to, n) } else { read(at, to, n) };
     // Something is unmapped: page by page (64 KiB, then 4 KiB in a piece
     // that fails), zeros for what cannot be read.
     for_pieces(src as usize, len, 64 << 10, |at, n| {
         let to = dst.wrapping_add(at - src as usize);
-        if !read(at as *const u8, to, n) {
+        if !piece(at as *const u8, to, n) {
             for_pieces(at, n, 4 << 10, |at, n| {
                 let to = dst.wrapping_add(at - src as usize);
-                if !read(at as *const u8, to, n) {
+                if !piece(at as *const u8, to, n) {
                     #[cfg(feature = "diagnostics")]
                     crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
                     if title_dst {
                         // Through the kernel, as the copy itself (upstream #3358).
-                        read(ZERO_4K.as_ptr(), to, n);
+                        read_here(ZERO_4K.as_ptr(), to, n);
                     } else {
                         // SAFETY: inside the host destination, which is mapped and writable.
                         unsafe { to.write_bytes(0, n) };
@@ -10243,12 +10286,68 @@ pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
     crate::backreads::touched(src as usize, dst.len(), false);
     // In place first, if asked for (`crate::plaincopy`): the destination is
     // memory of ours, as in `copy_mapped`.
-    crate::plaincopy::copy(dst.as_mut_ptr(), src, dst.len()) || read(src, dst.as_mut_ptr(), dst.len())
+    read_host(src, dst.as_mut_ptr(), dst.len())
 }
 
-/// Copies `len` bytes from `src` to `dst` unless a source page is not
-/// readable.
+/// [`read`], in place first where that is asked for (`crate::plaincopy`). `VICTORY_SOFT_VIEWS`: not in place
+/// where a view in the runtime's books alone holds a byte of the source (a read in place of one faults, and
+/// makes the view real; [`read`] takes its bytes from the books and leaves it as it is).
+fn read_host(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if !crate::watch::soft_any(src as usize, len) && crate::plaincopy::copy(dst, src, len) {
+        // (verify) What of it would have come from the books is compared with them.
+        crate::watch::soft_verify(src as usize, len);
+        return true;
+    }
+    read(src, dst, len)
+}
+
+/// Copies `len` bytes of title memory at `src` into HOST memory at `dst` unless a source page is not readable.
+///
+/// `VICTORY_SOFT_VIEWS`: the views the runtime keeps in its books alone are read from their pages
+/// (`crate::watch::soft_read`) and stay as they are; what lies between them by the kernel, as before
+/// ([`read_here`]). The kernel's read fails on such a view (the host has a placeholder there) and faults into
+/// no handler, so this is where every read of ours that does not touch title memory itself is routed. A
+/// kernel read that fails where the books hold a view is asked of the books again (a view kept this instant)
+/// and, if they still hold one there after that, counted (`crate::watch::soft_missed`; must be 0).
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if !crate::watch::soft_any(src as usize, len) {
+        if read_here(src, dst, len) {
+            // (verify) What of it would have come from the books is compared with them.
+            crate::watch::soft_verify(src as usize, len);
+            return true;
+        }
+        if !crate::watch::soft_any(src as usize, len) {
+            return false;
+        }
+    }
+    let (mut done, mut again) = (0, 0);
+    while done < len {
+        let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
+        let Some((books, n)) = crate::watch::soft_read(at as usize, to, len - done) else {
+            return read_here(at, to, len - done);
+        };
+        if n == 0 {
+            return false;
+        }
+        if books || read_here(at, to, n) {
+            done += n;
+            continue;
+        }
+        // The kernel's read of memory in no view of the books failed: a page that is not there, or a view
+        // that came into the books since they were asked.
+        if again < 3 && crate::watch::soft_holds(at as usize, n) {
+            again += 1;
+            continue;
+        }
+        crate::watch::soft_missed(at as usize, n, "a kernel read");
+        return false;
+    }
+    true
+}
+
+/// [`read`] by the kernel alone (`ReadProcessMemory`): of memory in none of the runtime's books, or into a
+/// title destination ([`copy_mapped`], which has both ends made real first).
+fn read_here(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
@@ -10289,6 +10388,10 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     #[cfg(feature = "diagnostics")]
     crate::backreads::touched(dst as usize, len, true);
+    // (`VICTORY_SOFT_VIEWS`) Views in the runtime's books alone under the destination are made real first: the
+    // kernel's write into a placeholder fails and faults into no handler, and the bytes would be lost.
+    crate::watch::soft_make_real(dst as usize, len, crate::watch::SOFT_BY_OUR_WRITE);
+    crate::watch::soft_would_write(dst as usize, len);
     let direct = direct_writes();
     let write = |at: usize, n: usize| {
         let from = src.wrapping_add(at - dst as usize);

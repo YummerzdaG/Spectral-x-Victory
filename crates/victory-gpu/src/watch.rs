@@ -1501,6 +1501,41 @@ impl Bits {
         }
         first < last
     }
+
+    /// Whether a bit of `[first, last)` is set.
+    fn any(&self, first: usize, last: usize) -> bool {
+        self.next_set(first, last).is_some()
+    }
+
+    /// The first block of `[first, last)` whose bit is set. A range of any length: a piece that was never made
+    /// is one look, a word of one that was is one look, and nothing past the address space is looked at.
+    fn next_set(&self, first: usize, last: usize) -> Option<usize> {
+        let last = last.min(BITS_PIECES * BITS_WORDS * 64);
+        let mut block = first;
+        while block < last {
+            let word = block / 64;
+            let Some(piece) = self.piece(word) else {
+                block = (word / BITS_WORDS + 1) * BITS_WORDS * 64;
+                continue;
+            };
+            let bits = piece[word % BITS_WORDS].load(std::sync::atomic::Ordering::SeqCst) >> (block % 64);
+            if bits == 0 {
+                block = (word + 1) * 64;
+                continue;
+            }
+            let at = block + bits.trailing_zeros() as usize;
+            return (at < last).then_some(at);
+        }
+        None
+    }
+
+    /// Clears `block`'s bit; whether it was set.
+    fn take(&self, block: usize) -> bool {
+        let word = block / 64;
+        let bit = 1u64 << (block % 64);
+        self.piece(word)
+            .is_some_and(|piece| piece[word % BITS_WORDS].fetch_and(!bit, std::sync::atomic::Ordering::SeqCst) & bit != 0)
+    }
 }
 
 /// The blocks an asking can answer for from the journal alone. A block has
@@ -1651,7 +1686,13 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    let is = status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0;
+    if is {
+        // (`VICTORY_SOFT_VIEWS`) Only a hole is asked this: a view in the runtime's books alone, which lies in
+        // such a reservation too, must never be (counted; must be 0).
+        soft_missed(block * BLOCK, BLOCK, "a hole asked of Windows whether it lies in a placeholder reservation");
+    }
+    is
 }
 
 /// The note that `block` is uncommitted is gone, or is true no longer: the
@@ -2121,6 +2162,10 @@ fn is_view(start: usize, end: usize) -> bool {
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     let mut at = start;
     loop {
+        // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone is a view; to Windows it is a hole.
+        if soft_any(at, 1) {
+            return true;
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -2139,6 +2184,11 @@ fn is_view(start: usize, end: usize) -> bool {
         // A hole (a placeholder, or free): on to what follows it.
         let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if next <= at || next >= end {
+            return true;
+        }
+        // (A hole to Windows may hold views in the books further on: their placeholder is cut out of it only
+        // when they are made real.)
+        if soft_any(at, next - at) {
             return true;
         }
         at = next;
@@ -2209,6 +2259,17 @@ fn protect_alias(g: &mut Guards, block: usize) {
     if g.protected.contains(&block) {
         return;
     }
+    // (`VICTORY_SOFT_VIEWS`) A view in the runtime's books alone: nothing writes through it before it is made
+    // real, and it is made real read-only because it is held here (under this lock, or read-only without it).
+    // Guarded in the books, with no call: the host has a placeholder there and would refuse.
+    if soft_any(block * BLOCK, BLOCK) {
+        g.protected.insert(block);
+        if view_known() {
+            g.viewed.insert(block);
+        }
+        soft_count(SN_GUARD_ALIAS, 1);
+        return;
+    }
     let mut old = 0;
     // SAFETY: title view memory; only its protection changes.
     if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0 {
@@ -2221,6 +2282,42 @@ fn protect_alias(g: &mut Guards, block: usize) {
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
+    // (`VICTORY_SOFT_VIEWS`) Views in the runtime's books alone are guarded there: noted read-only and clean
+    // with no protection call, which the host would refuse for the placeholder it has there (and the block would
+    // then be noted absent, and copied as zeros). Nothing writes one before it is made real, and it is made real
+    // read-only because it is held here ([`soft_make_real`]). The runs between them as before.
+    if soft_any(from * BLOCK, (to - from) * BLOCK) {
+        let mut at = from;
+        while at < to {
+            match soft_next(at, to) {
+                Some(soft) if soft == at => {
+                    protect_note(g, at, at + 1);
+                    soft_count(SN_GUARD_HERE, 1);
+                    at += 1;
+                }
+                next => {
+                    let end = next.unwrap_or(to);
+                    protect_plain(g, at, end);
+                    at = end;
+                }
+            }
+        }
+        return;
+    }
+    protect_plain(g, from, to);
+}
+
+/// Blocks `[from, to)` are read-only by our hand from now on, and clean.
+fn protect_note(g: &mut Guards, from: usize, to: usize) {
+    g.protected.extend(from..to);
+    g.clean.extend(from..to);
+    if view_known() {
+        g.viewed.extend(from..to);
+    }
+}
+
+/// [`protect_here`] of blocks none of which was a view in the runtime's books alone when it looked.
+fn protect_plain(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -2234,20 +2331,17 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
             ) != 0
         }
     };
-    let note = |g: &mut Guards, from: usize, to: usize| {
-        g.protected.extend(from..to);
-        g.clean.extend(from..to);
-        if view_known() {
-            g.viewed.extend(from..to);
-        }
-    };
     if set(from, to) {
-        note(g, from, to);
+        protect_note(g, from, to);
         return;
     }
     for block in from..to {
         if set(block, block + 1) {
-            note(g, block, block + 1);
+            protect_note(g, block, block + 1);
+        } else if soft_any(block * BLOCK, BLOCK) {
+            // (`VICTORY_SOFT_VIEWS`) Kept in the books since this asking looked: guarded there, not absent.
+            protect_note(g, block, block + 1);
+            soft_count(SN_GUARD_HERE, 1);
         } else {
             #[cfg(feature = "diagnostics")]
             let error = std::io::Error::last_os_error();
@@ -2279,6 +2373,9 @@ fn uncommitted_end(block: usize) -> usize {
     // SAFETY: a valid out pointer of the right size.
     let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
     if n != 0 && matches!(info.State, MEM_RESERVE | MEM_FREE) {
+        // (`VICTORY_SOFT_VIEWS`) Every decision that a block is not there rests on this answer: a view in the
+        // runtime's books alone must never come to it (counted; must be 0).
+        soft_missed(block * BLOCK, BLOCK, "a block asked of Windows whether it is committed");
         (info.BaseAddress as usize).saturating_add(info.RegionSize) / BLOCK
     } else {
         block
@@ -2334,8 +2431,13 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
         // where no bit was ever set).
         PUBLISHED.clear(block);
         let mut old = 0;
-        // SAFETY: a block we made read-only.
+        // SAFETY: a block we made read-only. (`VICTORY_SOFT_VIEWS`: or one guarded in the runtime's books
+        // alone, where the host has a placeholder and refuses; nothing is protected there to give back.)
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        // (Read-write now, whoever made it read-only: [`SOFT_RO`].)
+        if SOFT_RO_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+            SOFT_RO.clear(block);
+        }
     }
     !blocks.is_empty()
 }
@@ -2343,12 +2445,32 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// Before our own write into title memory `[at, at + len)` through the
 /// kernel (which does not fault into our handler): opens its guarded blocks.
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
-/// reads into its own memory.
+/// reads into its own memory, and for the addresses that show pages it wrote
+/// through a view of its own (a note: nothing writes through those addresses,
+/// so a view in the runtime's books alone stays there; a write that does go
+/// through the address is [`writing_through`]'s).
 pub fn writing(at: usize, len: usize) {
-    // The length is the title's (`fread`'s size times count, saturated).
-    open(&mut guards(), at, at.saturating_add(len));
+    {
+        let mut g = guards();
+        let end = at.saturating_add(len);
+        // The length is the title's (`fread`'s size times count, saturated).
+        open(&mut g, at, end);
+        // (`VICTORY_SOFT_VIEWS`) Blocks made real read-only for want of this lock: read-write too.
+        soft_ro_open(&g, at, end);
+    }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// [`writing`] for a write that goes through the addresses `[at, at + len)` themselves and does not fault into
+/// our handler (the kernel's, for a file read into title memory) or need not (a copy of ours that follows at
+/// once). `VICTORY_SOFT_VIEWS`: views in the runtime's books alone there are made real first; the kernel's write
+/// into a placeholder fails, a read cut short, which the title takes for what the file holds. The runtime calls
+/// it as `kernel_will_write_through`.
+pub fn writing_through(at: usize, len: usize) {
+    soft_make_real(at, len, SOFT_BY_TITLE_CALL);
+    soft_would_write(at, len);
+    writing(at, len);
 }
 
 /// What `VICTORY_PAGE_WRITES` asks to be done with a write the guards do
@@ -2636,12 +2758,21 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     remap_timed(7, || crate::inplace::title_memory_freeing(at, len));
     let mut g = remap_timed(8, guards);
     let working = std::time::Instant::now();
+    forget_remapped(&mut g, at, len);
+    drop(g);
+    remap_part(9, working.elapsed().as_nanos() as u64);
+    remap_part(4, whole.elapsed().as_nanos() as u64);
+}
+
+/// [`title_memory_remapped`]'s part under the guards' lock: what the guards noted of the blocks of `[at, at +
+/// len)` (uncommitted, a hole, guarded, clean, guarded with other views) is forgotten.
+fn forget_remapped(g: &mut Guards, at: usize, len: usize) {
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
         g.verified.remove(&block);
-        forget_hole(&mut g, block);
+        forget_hole(g, block);
     }
     let blocks: Vec<usize> = g.protected.range(range).copied().collect();
     for block in blocks {
@@ -2666,9 +2797,6 @@ pub fn title_memory_remapped(at: usize, len: usize) {
         // (run 235: 266 to 565 failed askings a frame with the blocks
         // remembered from their guards alone, no fewer than without).
         g.viewed.extend(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK));
-        drop(g);
-        remap_part(9, working.elapsed().as_nanos() as u64);
-        remap_part(4, whole.elapsed().as_nanos() as u64);
         return;
     }
     // What the range shows is new: no longer known to be a view.
@@ -2676,9 +2804,408 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     for block in viewed {
         g.viewed.remove(&block);
     }
-    drop(g);
-    remap_part(9, working.elapsed().as_nanos() as u64);
-    remap_part(4, whole.elapsed().as_nanos() as u64);
+}
+
+// `VICTORY_SOFT_VIEWS=copies|verify` (off by default; the runtime's `xmem::soft`). After Op-lite /
+// scarlett-local, victory-scarlett `scarlett-fox` bc264a4 (GPL-3.0-or-later), ported by hand to this tree.
+//
+// The views the title's page-mapping copies make (`CopyPageMappingsBatchX`: pool pages shown in its tiled heap,
+// which its CPU never touches) are kept in the runtime's books alone: told to us as mapped
+// ([`title_memory_remapped`], `crate::inplace::title_memory_view`) while the host has an empty placeholder
+// there. Each such view cost a `MapViewOfFile3` and later an `UnmapViewOfFile2`, behind the kernel's
+// address-space lock; the opening's flashback makes and lets go some 400 to 800 of them a frame. So:
+// - our reads of title memory take the bytes of such a view from the books, which copy them out of the
+//   section's standing view ([`soft_read`]: `crate::host::read` and everything that goes through it; a texture
+//   is read through the copy, `crate::texture`; a block of one is "there" to `crate::texture::readable`);
+// - the guards guard it in their books, with no protection call, which the host would refuse
+//   ([`protect_here`], [`protect_alias`]); it is never noted absent, and it is a view to [`is_view`];
+// - what writes through its address without faulting has it made real first ([`soft_make_real`]:
+//   `crate::host::write_mapped`, `crate::host::copy_mapped` to a title destination, [`writing_through`] for the
+//   runtime's file reads, the title's questions to the host about it);
+// - any other touch, the title's or a direct one of ours, faults: the fault case ([`soft_install`], first of
+//   all handlers) makes the view real and the access is made again.
+// Made real, a view is read-only where the guards hold its block (as a guarded view is) and read-write where
+// they do not, decided under the guards' lock. In the fault case that lock is only tried (the thread that
+// faulted may hold it): when it is busy the view is made real read-only and noted ([`SOFT_RO`]), and the first
+// write to it, a fault's or one of ours ([`writing`]), opens it if the guards do not hold it.
+//
+// `verify`: every such view is mapped as before and noted as one that would be kept ([`WOULD`]); our reads of
+// it are compared with what the books would have given ([`soft_verify`]), and our writes and the kernel's that
+// would have made one real are counted ([`soft_would_write`]).
+//
+// No thread waits for a mapping call here. Lock order: the guards, then the runtime's books (its own lock,
+// never held across a call into this crate but the one that clears a bit).
+
+/// What the runtime gives for the views it keeps in its books alone.
+pub struct SoftViews {
+    /// `(address, to, bytes)`: if a view in the books holds `address`, copies its bytes from there on (to the
+    /// view's end at most) to `to`, host memory, and says `(true, bytes copied)`; else `(false, n)`: the next
+    /// `n` bytes (up to `bytes`) are in no such view.
+    pub read: fn(usize, *mut u8, usize) -> (bool, usize),
+    /// `(address, bytes, read_only(block), by)`: maps every view in the books that overlaps the range for real,
+    /// read-only where `read_only` of its 64 KiB block says so; whether one was. `by`: [`SOFT_BY_TITLE_FAULT`]
+    /// and the others. Must not log (it runs in the fault case).
+    pub make_real: fn(usize, usize, &dyn Fn(usize) -> bool, u8) -> bool,
+    /// `(address, bytes)`: whether a view in the books overlaps the range.
+    pub holds: fn(usize, usize) -> bool,
+    /// (verify) `(address, bytes)`: the views mapped for real there that would have been kept in the books,
+    /// compared byte for byte with what the books read: (pages the same, pages that differ).
+    pub verify: fn(usize, usize) -> (u64, u64),
+}
+
+/// Who had a view made real: a fault of the title's code or of a host library's (a touch that is not ours), a
+/// fault of our own code, a write of ours (copy-back, a copy to a title destination), a call of the title's (a
+/// file read into it, a question to the host about it).
+pub const SOFT_BY_TITLE_FAULT: u8 = 0;
+pub const SOFT_BY_OUR_FAULT: u8 = 1;
+pub const SOFT_BY_OUR_WRITE: u8 = 2;
+pub const SOFT_BY_TITLE_CALL: u8 = 3;
+
+static SOFT_HOOKS: std::sync::OnceLock<SoftViews> = std::sync::OnceLock::new();
+
+/// The runtime keeps views in its books alone ([`SoftViews`]), or notes the ones it would keep: its hooks, and
+/// the fault case registered ahead of every other handler of ours.
+pub fn use_soft_views(hooks: SoftViews) {
+    let _ = SOFT_HOOKS.set(hooks);
+    soft_install();
+}
+
+/// Blocks of views in the books alone: set before the runtime records one, cleared after it is made real or
+/// gone (a clear bit is never one).
+static SOFT: Bits = Bits::new();
+/// Blocks made real read-only for want of the guards' lock.
+static SOFT_RO: Bits = Bits::new();
+/// (verify) Blocks of views mapped for real that would be in the books.
+static WOULD: Bits = Bits::new();
+/// Whether a bit of [`SOFT`], [`SOFT_RO`], [`WOULD`] was ever set: one look, with the switch off, for every
+/// reader of title memory.
+static SOFT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SOFT_RO_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WOULD_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn blocks_of(at: usize, len: usize) -> std::ops::Range<usize> {
+    at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)
+}
+
+/// The runtime keeps `[at, at + len)` in its books alone from now on; `record` puts it there. Under the guards'
+/// lock: the bit is set, `record` is called, and what the guards noted of the blocks (uncommitted, a hole,
+/// guarded) is forgotten, as [`title_memory_remapped`] forgets it (the runtime calls that next, for the notes
+/// that are not the guards'). Whoever holds the guards' lock so sees a block either as it was or as a view in
+/// the books of which nothing is noted: never one that is both in the books and noted absent.
+pub fn soft_view_noted(at: usize, len: usize, record: &dyn Fn()) {
+    SOFT_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut g = guards();
+    blocks_of(at, len).for_each(|b| SOFT.set(b));
+    record();
+    forget_remapped(&mut g, at, len);
+}
+
+/// The runtime mapped `[at, at + len)` for real (it stays its view).
+pub fn soft_view_real(at: usize, len: usize) {
+    blocks_of(at, len).for_each(|b| SOFT.clear(b));
+}
+
+/// The runtime let `[at, at + len)` go (whichever it was, in the books alone or made real).
+pub fn soft_view_gone(at: usize, len: usize) {
+    blocks_of(at, len).for_each(|b| {
+        SOFT.clear(b);
+        SOFT_RO.clear(b);
+    });
+}
+
+/// (verify) `[at, at + len)` is (`on`), or is no more, a view mapped for real that would be kept in the books.
+pub fn soft_view_would(at: usize, len: usize, on: bool) {
+    if on {
+        WOULD_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+        blocks_of(at, len).for_each(|b| WOULD.set(b));
+    } else {
+        blocks_of(at, len).for_each(|b| WOULD.clear(b));
+    }
+}
+
+/// Whether a view in the books alone may hold a byte of `[at, at + len)`.
+#[inline]
+pub(crate) fn soft_any(at: usize, len: usize) -> bool {
+    len != 0 && SOFT_ANY.load(std::sync::atomic::Ordering::Relaxed) && {
+        let r = blocks_of(at, len);
+        SOFT.any(r.start, r.end)
+    }
+}
+
+/// (verify) Whether a view that would be in the books holds a byte of `[at, at + len)`.
+#[inline]
+fn would_any(at: usize, len: usize) -> bool {
+    len != 0 && WOULD_ANY.load(std::sync::atomic::Ordering::Relaxed) && {
+        let r = blocks_of(at, len);
+        WOULD.any(r.start, r.end)
+    }
+}
+
+/// The first block of `[first, last)` that may be a view in the books alone.
+pub(crate) fn soft_next(first: usize, last: usize) -> Option<usize> {
+    if !SOFT_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    SOFT.next_set(first, last)
+}
+
+/// Since the runtime's last line ([`soft_view_counts`]): reads served from the books and their bytes; blocks
+/// guarded in the books (here, as another view of a guarded page); views made real read-only for want of the
+/// guards' lock, and of those opened by a write; (verify) reads of views that would be in the books and their
+/// bytes, pages compared the same, pages that differ, our writes and the kernel's that would have made one
+/// real; kernel reads and "not there" answers that met a view the books hold (must be 0).
+static SOFT_N: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+const SN_READS: usize = 0;
+const SN_READ_BYTES: usize = 1;
+const SN_GUARD_HERE: usize = 2;
+const SN_GUARD_ALIAS: usize = 3;
+const SN_RO: usize = 4;
+const SN_RO_OPENED: usize = 5;
+const SN_WOULD_READS: usize = 6;
+const SN_WOULD_BYTES: usize = 7;
+const SN_SAME: usize = 8;
+const SN_DIFFER: usize = 9;
+const SN_WOULD_WRITES: usize = 10;
+const SN_MISSED: usize = 11;
+
+/// Since the start, the two that must stay 0: views the books hold met and not served from them, and (verify)
+/// pages that differ.
+static SOFT_TOTAL: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn soft_count(what: usize, n: u64) {
+    SOFT_N[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`SOFT_N`] since the last asking (the runtime's line, every five seconds).
+pub fn soft_view_counts() -> [u64; 12] {
+    std::array::from_fn(|i| SOFT_N[i].swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`SOFT_TOTAL`]: since the start, views the books hold that were met and not served from them, and (verify)
+/// pages that differ. Both must be 0.
+pub fn soft_view_totals() -> [u64; 2] {
+    [0, 1].map(|i| SOFT_TOTAL[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`SoftViews::read`]; `None` without the runtime's books.
+pub(crate) fn soft_read(at: usize, to: *mut u8, len: usize) -> Option<(bool, usize)> {
+    let hooks = SOFT_HOOKS.get()?;
+    let (books, n) = (hooks.read)(at, to, len);
+    if books && n != 0 {
+        soft_count(SN_READS, 1);
+        soft_count(SN_READ_BYTES, n as u64);
+    }
+    Some((books, n))
+}
+
+/// Whether the runtime's books hold a view that overlaps `[at, at + len)` right now.
+pub(crate) fn soft_holds(at: usize, len: usize) -> bool {
+    soft_any(at, len) && SOFT_HOOKS.get().is_some_and(|hooks| (hooks.holds)(at, len))
+}
+
+/// Something that does not fault found `[at, at + len)` "not there" (the kernel's read failed, Windows said
+/// reserved): counted if the books hold a view there, which should have been served from them or never asked
+/// about. MUST BE 0: it is the count that catches a path the port forgot. One bit test where no view is.
+pub(crate) fn soft_missed(at: usize, len: usize, what: &'static str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !soft_holds(at, len) {
+        return;
+    }
+    soft_count(SN_MISSED, 1);
+    let n = SOFT_TOTAL[0].fetch_add(1, Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        tracing::warn!(
+            "soft views (VICTORY_SOFT_VIEWS): a view the books hold was met and not served from them: {what}, at \
+             {at:#x}+{len:#x} ({n} so far; must be 0)"
+        );
+    }
+}
+
+/// (verify) A read of ours of `[at, at + len)` went to memory mapped for real: what of it would be in the books
+/// is compared with the books (64 MB of reads a second at most are compared).
+pub(crate) fn soft_verify(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !would_any(at, len) {
+        return;
+    }
+    soft_count(SN_WOULD_READS, 1);
+    soft_count(SN_WOULD_BYTES, len as u64);
+    static WINDOW: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let now = crate::host::now_ms() / 1000;
+    if WINDOW[0].swap(now, Relaxed) != now {
+        WINDOW[1].store(0, Relaxed);
+    }
+    if WINDOW[1].fetch_add(len as u64, Relaxed) > 64 << 20 {
+        return;
+    }
+    if let Some(hooks) = SOFT_HOOKS.get() {
+        let (same, differ) = (hooks.verify)(at, len);
+        soft_count(SN_SAME, same);
+        soft_count(SN_DIFFER, differ);
+        SOFT_TOTAL[1].fetch_add(differ, Relaxed);
+    }
+}
+
+/// (verify) A write of ours or the kernel's into `[at, at + len)` that would have made a view in the books real
+/// first.
+pub(crate) fn soft_would_write(at: usize, len: usize) {
+    if would_any(at, len) {
+        soft_count(SN_WOULD_WRITES, 1);
+    }
+}
+
+/// Makes the views in the books alone over `[at, at + len)` real ([`SoftViews::make_real`]), as `by` says;
+/// whether one was. Read-only where the guards hold the block, decided under their lock. A fault only tries
+/// that lock (the thread that faulted may hold it): busy, the view is made real read-only and noted
+/// ([`SOFT_RO`]). Every other caller waits for it, and must not hold it: a write of ours whose view came
+/// read-only with nobody to open it would be a kernel write lost in silence.
+pub fn soft_make_real(at: usize, len: usize, by: u8) -> bool {
+    if !soft_any(at, len) {
+        return false;
+    }
+    let Some(hooks) = SOFT_HOOKS.get() else {
+        return false;
+    };
+    let held = |g: &Guards, block: usize| g.protected.contains(&block);
+    if by != SOFT_BY_TITLE_FAULT && by != SOFT_BY_OUR_FAULT {
+        let g = guards();
+        return (hooks.make_real)(at, len, &|block| held(&g, block), by);
+    }
+    match GUARDS.try_lock() {
+        Ok(g) => (hooks.make_real)(at, len, &|block| held(&g, block), by),
+        Err(std::sync::TryLockError::Poisoned(e)) => {
+            let g = e.into_inner();
+            (hooks.make_real)(at, len, &|block| held(&g, block), by)
+        }
+        Err(std::sync::TryLockError::WouldBlock) => (hooks.make_real)(
+            at,
+            len,
+            &|block| {
+                SOFT_RO_ANY.store(true, std::sync::atomic::Ordering::SeqCst);
+                SOFT_RO.set(block);
+                soft_count(SN_RO, 1);
+                true
+            },
+            by,
+        ),
+    }
+}
+
+/// Blocks of `[start, end)` made real read-only for want of the guards' lock ([`SOFT_RO`]) that the guards do
+/// not hold: read-write, as they would have been made. `g`: the guards' lock, held, so that no guard of them is
+/// being made meanwhile.
+fn soft_ro_open(g: &Guards, start: usize, end: usize) {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if !SOFT_RO_ANY.load(std::sync::atomic::Ordering::Relaxed) || start >= end {
+        return;
+    }
+    let (mut from, last) = (start / BLOCK, end.div_ceil(BLOCK));
+    while let Some(block) = SOFT_RO.next_set(from, last) {
+        from = block + 1;
+        if g.protected.contains(&block) || !SOFT_RO.take(block) {
+            continue;
+        }
+        let mut old = 0;
+        // SAFETY: a view the runtime mapped read-only for us; only its protection changes.
+        if unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0 {
+            soft_count(SN_RO_OPENED, 1);
+        }
+    }
+}
+
+/// Our own image, first byte and end: a fault at an instruction in it is a touch of ours, any other the
+/// title's or a host library's. Read where the fault case is registered, not in it.
+fn own_image() -> (usize, usize) {
+    static IMAGE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *IMAGE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW,
+        };
+        use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut module = std::ptr::null_mut();
+        let mut info = MODULEINFO { lpBaseOfDll: std::ptr::null_mut(), SizeOfImage: 0, EntryPoint: std::ptr::null_mut() };
+        // SAFETY: looks up the module that holds this function, no reference taken, and asks its size.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                own_image as *const () as *const u16,
+                &mut module,
+            ) != 0
+                && K32GetModuleInformation(GetCurrentProcess(), module, &mut info, size_of::<MODULEINFO>() as u32) != 0
+        };
+        if !found {
+            return (0, 0);
+        }
+        let base = info.lpBaseOfDll as usize;
+        (base, base + info.SizeOfImage as usize)
+    })
+}
+
+/// Registers the fault case of `VICTORY_SOFT_VIEWS`, once, ahead of every other handler of ours: a touch of a
+/// view in the runtime's books alone, any kind and anyone's, has the view made real and is made again. First,
+/// so that nothing takes it for memory that is not there: the handler of the copies in place
+/// (`crate::plaincopy`) would end its copy and send it to the kernel's, and the guards' ([`install`]) knows
+/// writes only. Both register once, at the front of the line, whenever they are first needed; they are made to
+/// register here, before this one goes in front of them.
+fn soft_install() {
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    unsafe extern "system" fn on_soft(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: the system passes the exception being dispatched.
+        let r = unsafe { &*(*info).ExceptionRecord };
+        if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let at = r.ExceptionInformation[1];
+        if !soft_any(at, 1) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let (base, end) = own_image();
+        let by = if (base..end).contains(&(r.ExceptionAddress as usize)) { SOFT_BY_OUR_FAULT } else { SOFT_BY_TITLE_FAULT };
+        // Made real now, or by another thread's fault since this one faulted (its bit was still set when
+        // this thread looked): the access is made again. If it then faults for another reason (a write to a
+        // guarded view), its bit is clear and the fault is the guards'.
+        if soft_make_real(at, 1, by) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // (Not made real here. Made again only a few times for one address: a thread that would fault there
+        // for ever is better handed on, to be reported.)
+        thread_local! {
+            static AGAIN: std::cell::Cell<(usize, u32)> = const { std::cell::Cell::new((0, 0)) };
+        }
+        let times = AGAIN.with(|again| {
+            let (last, n) = again.get();
+            let n = if last == at { n + 1 } else { 1 };
+            again.set((at, n));
+            n
+        });
+        if times <= 16 && mapped(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        install();
+        crate::plaincopy::install();
+        own_image();
+        // SAFETY: the handler only looks at the record it is given and at our own state; what it has mapped
+        // is the runtime's own view.
+        unsafe { AddVectoredExceptionHandler(1, Some(on_soft)) };
+    });
+}
+
+/// Whether `at` is committed memory now.
+fn mapped(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0 && info.State == MEM_COMMIT
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -2709,6 +3236,18 @@ fn install() {
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
             return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // (`VICTORY_SOFT_VIEWS`) A view made real read-only for want of this lock ([`soft_make_real`]) that
+        // the guards do not hold (`open` found nothing): read-write, as it would have been made. Under the
+        // lock, so that no guard of it is being made meanwhile.
+        if SOFT_RO_ANY.load(std::sync::atomic::Ordering::Relaxed) && SOFT_RO.take(at / BLOCK) {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            let mut old = 0;
+            // SAFETY: a view the runtime mapped read-only for us; only its protection changes.
+            if unsafe { VirtualProtect((at / BLOCK * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) } != 0 {
+                soft_count(SN_RO_OPENED, 1);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
         }
         if writable(at) {
             EXCEPTION_CONTINUE_EXECUTION

@@ -102,3 +102,11 @@ pub use watch::{
     title_memory_remapping, title_memory_written,
     writing as kernel_will_write,
 };
+// `VICTORY_SOFT_VIEWS`: the views of the page-mapping copies kept in the runtime's books alone (`watch`; after
+// Op-lite / scarlett-local, victory-scarlett bc264a4, GPL-3.0-or-later).
+#[cfg(windows)]
+pub use watch::{
+    SOFT_BY_OUR_FAULT, SOFT_BY_OUR_WRITE, SOFT_BY_TITLE_CALL, SOFT_BY_TITLE_FAULT, SoftViews, soft_make_real,
+    soft_view_counts, soft_view_gone, soft_view_noted, soft_view_real, soft_view_totals, soft_view_would,
+    use_soft_views, writing_through as kernel_will_write_through,
+};

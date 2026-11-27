@@ -193,9 +193,11 @@ fn note_fault(from: usize, len: usize) {
 }
 
 /// The handler that turns a read fault inside [`guarded`] into its return
-/// of false; put first in the line, once.
+/// of false; put first in the line, once. (`crate::watch` has it registered before its own fault case of
+/// `VICTORY_SOFT_VIEWS`, which must come ahead of this one: a view in the runtime's books alone is made real
+/// and the copy goes on, where this handler would end it.)
 #[cfg(target_arch = "x86_64")]
-fn install() {
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{
         EXCEPTION_ACCESS_VIOLATION, EXCEPTION_GUARD_PAGE, EXCEPTION_IN_PAGE_ERROR,
     };
@@ -227,7 +229,7 @@ fn install() {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn install() {}
+pub(crate) fn install() {}
 
 /// Copies `len` bytes from `from` to `to` in place; false if a page of the
 /// source was not there (then some of `to` may have been written).
@@ -245,6 +247,12 @@ fn guarded(to: *mut u8, from: *const u8, len: usize) -> bool {
 #[cfg(not(target_arch = "x86_64"))]
 fn guarded(_: *mut u8, _: *const u8, _: usize) -> bool {
     false
+}
+
+/// (Tests of `crate::watch`) [`guarded`]: the copy in place itself, whatever the switch says.
+#[cfg(test)]
+pub(crate) fn guarded_for_tests(to: *mut u8, from: *const u8, len: usize) -> bool {
+    guarded(to, from, len)
 }
 
 /// With [`on`]: copies title memory at `from` into host memory at `to`;
