@@ -12683,8 +12683,20 @@ mod staging_flights {
     #[test]
     fn warp_a_flight_copies_what_its_staging_buffer_held_when_it_was_sent() {
         let Some(host) = host() else {
+            // Not passed empty where the software adapter was asked for.
+            assert!(
+                std::env::var_os("VICTORY_D3D12_WARP").is_none(),
+                "no host device, and the software adapter was asked for (VICTORY_D3D12_WARP)"
+            );
             return;
         };
+        // Which adapter showed it, for the test's output.
+        // SAFETY: a plain query.
+        let software = host
+            .adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
         // SAFETY: a plain query.
         let completed = || unsafe { host.fence.GetCompletedValue() };
         // What keeps the card busy ahead of the texture's copy: copies
@@ -12772,8 +12784,12 @@ mod staging_flights {
         }
         crate::texture::TEST_STAGING_WAIT.set(None);
         eprintln!(
-            "staging_flights: the flight's texel unset {:#x} (in the air at the refresh: {}), with the switch {:#x} ({})",
-            texels[0], in_the_air[0], texels[1], in_the_air[1]
+            "staging_flights ({} adapter): the flight's texel unset {:#x} (in the air at the refresh: {}), with the switch {:#x} ({})",
+            if software { "the software" } else { "a hardware" },
+            texels[0],
+            in_the_air[0],
+            texels[1],
+            in_the_air[1]
         );
         assert!(
             in_the_air[0] && in_the_air[1],
