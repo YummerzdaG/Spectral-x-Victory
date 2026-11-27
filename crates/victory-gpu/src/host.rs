@@ -11510,6 +11510,14 @@ impl Meter {
                 crate::draw::EARLY_CATCH_UPS[0].load(Ordering::Relaxed),
                 crate::draw::EARLY_CATCH_UPS[1].load(Ordering::Relaxed) as f64 / 1e3
             );
+            let [cuts, rewritten] = [0, 1].map(|i| crate::draw::TARGETS_REPLAYED[i].load(Ordering::Relaxed));
+            if rewritten > 0 {
+                tracing::info!(
+                    "render targets set again after a list cut, since the start: {cuts}, of them {rewritten} where the title had \
+                     rewritten a target's or the depth's descriptor since it set them (the rest of the list then draws into \
+                     the view the slot holds now; VICTORY_TARGETS_CAPTURED=1: into the one the title set)"
+                );
+            }
             let [no_heap, passed_over] = [0, 1].map(|i| crate::draw::EARLY_NO_HEAP[i].load(Ordering::Relaxed));
             if no_heap > 0 || passed_over > 0 {
                 tracing::info!(

@@ -630,7 +630,60 @@ pub(crate) struct RtvRecord {
 const RTV_TAG: u32 = u32::from_le_bytes(*b"vRTV");
 const _: () = assert!(size_of::<RtvRecord>() <= 112);
 
+/// An [`RtvRecord`]'s values, kept apart from the descriptor slot they were
+/// read from: `draw::State` keeps the render target and depth views so from
+/// the moment the title sets them, for the list that continues after a cut
+/// (`draw::State::replay`; after fx pull request #1371). The resource is
+/// kept as a number, as `draw::State` keeps its others, never the address of
+/// descriptor memory the title may write again; whoever recorded the
+/// command owns the resource's lifetime, as before.
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RtvSnapshot {
+    tag: u32,
+    described: u32,
+    resource: usize,
+    desc: [u32; 6],
+}
+
+#[cfg(windows)]
+impl RtvSnapshot {
+    /// The record it was taken from.
+    pub(crate) fn restore(self) -> RtvRecord {
+        RtvRecord {
+            tag: self.tag,
+            described: self.described,
+            resource: self.resource as This,
+            desc: self.desc,
+        }
+    }
+}
+
 impl RtvRecord {
+    /// Its values, apart from the slot ([`RtvSnapshot`]).
+    #[cfg(windows)]
+    pub(crate) fn snapshot(self) -> RtvSnapshot {
+        RtvSnapshot {
+            tag: self.tag,
+            described: self.described,
+            resource: self.resource as usize,
+            desc: self.desc,
+        }
+    }
+
+    /// For tests elsewhere in the crate: a described render target view of
+    /// no resource (a typed null view) in `format`, as a slot would hold it.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_null_view(format: u32) -> RtvRecord {
+        const TEXTURE_2D: u32 = 4;
+        RtvRecord {
+            tag: RTV_TAG,
+            described: 1,
+            resource: std::ptr::null(),
+            desc: [format, TEXTURE_2D, 0, 0, 0, 0],
+        }
+    }
+
     /// The view description in the host's type (the same layout).
     #[cfg(windows)]
     pub(crate) fn desc(
@@ -1570,6 +1623,30 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    /// A snapshot keeps the words the record had when it was taken, whatever
+    /// is written to the record after (fx pull request #1371's test).
+    #[cfg(windows)]
+    #[test]
+    fn render_target_snapshot_preserves_original_descriptor_words() {
+        let mut record = super::RtvRecord {
+            tag: super::RTV_TAG,
+            described: 1,
+            resource: 0x1000usize as crate::object::This,
+            desc: [24, 4, 0, 0, 0, 0],
+        };
+        let snapshot = record.snapshot();
+        record.desc[0] = 26;
+        record.resource = 0x2000usize as crate::object::This;
+        let restored = snapshot.restore();
+        assert_eq!(restored.tag, record.tag);
+        assert_eq!(restored.described, record.described);
+        assert_eq!(restored.desc[0], 24);
+        assert_eq!(restored.resource as usize, 0x1000);
+        assert_eq!(record.desc[0], 26);
+        assert_eq!(record.resource as usize, 0x2000);
+        assert!(snapshot != record.snapshot(), "a rewritten slot reads as another view");
     }
 
     #[cfg(windows)]

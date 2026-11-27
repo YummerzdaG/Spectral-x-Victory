@@ -309,6 +309,33 @@ fn early_heap_first() -> bool {
 thread_local! {
     /// For tests: what [`early_heap_first`] says on this thread.
     static TEST_EARLY_HEAP_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests: what [`targets_captured`] says on this thread.
+    static TEST_TARGETS_CAPTURED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the start: render targets set again on the host list that
+/// continues a title's list after a cut (`State::replay`), and of them
+/// those where a target's or the depth's descriptor no longer read as it
+/// did when the title set the targets (the title wrote the slot in
+/// between).
+pub(crate) static TARGETS_REPLAYED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether a list that continues after a cut gets its render target and
+/// depth views from the values kept when the title set them
+/// (`VICTORY_TARGETS_CAPTURED=1`; after fx pull request #1371), as
+/// `OMSetRenderTargets` means it: the call takes the descriptors as they are
+/// then. Unset, they are read again from the handles' descriptors at the
+/// cut, as before: a slot the title has rewritten since names another view,
+/// and the rest of the list draws into it. How often that happens is
+/// counted either way ([`TARGETS_REPLAYED`]); never, and the switch changes
+/// nothing.
+fn targets_captured() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_TARGETS_CAPTURED.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETS_CAPTURED").is_some_and(|v| v == "1"))
 }
 
 /// Whether a buffer range a shader names through an unordered access view
@@ -563,6 +590,10 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
+    /// The render target and depth views as their descriptors read when
+    /// the title set them, one a handle (none: no view recorded there).
+    target_views: Vec<Option<crate::descriptor::RtvSnapshot>>,
+    depth_view: Option<crate::descriptor::RtvSnapshot>,
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -1389,6 +1420,60 @@ mod heap_ranges_tests {
 }
 
 #[cfg(test)]
+mod targets_replay_tests {
+    use super::*;
+
+    /// The title sets a render target, then writes another view into the
+    /// same descriptor slot; a list cut sets the targets again
+    /// (`State::replay`). Unset, the rest of the list gets the view the slot
+    /// holds NOW (the fault of fx pull request #1371, counted); with
+    /// `VICTORY_TARGETS_CAPTURED=1` it gets the view the title set.
+    #[test]
+    fn after_a_cut_the_targets_are_the_ones_the_title_set_only_when_told() {
+        use crate::descriptor::RtvRecord;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // Two formats of a typed null view (R8G8B8A8_UNORM, R10G10B10A2_UNORM).
+        let (set, later) = (RtvRecord::test_null_view(28), RtvRecord::test_null_view(24));
+        for captured in [false, true] {
+            TEST_TARGETS_CAPTURED.set(Some(captured));
+            let list = host.new_list().expect("a host list");
+            // A descriptor slot of the title's, and what each view's format is on the host.
+            let mut slot = Box::new(later);
+            let handle = std::ptr::from_mut::<RtvRecord>(&mut *slot) as u64;
+            let mut state = State::default();
+            state.set_targets(&list, &[handle], 0);
+            let later_format = state.target_formats[0];
+            *slot = set;
+            state.set_targets(&list, &[handle], 0);
+            let set_format = state.target_formats[0];
+            assert_ne!(set_format, later_format);
+            let counted = || [0, 1].map(|i| TARGETS_REPLAYED[i].load(Ordering::Relaxed));
+            let before = counted();
+            // A cut with the slot as the title left it: the same view.
+            state.replay(&list);
+            assert_eq!(state.target_formats[0], set_format);
+            // The title writes the slot again, and the list is cut once more.
+            *slot = later;
+            state.replay(&list);
+            assert_eq!(
+                state.target_formats[0],
+                if captured { set_format } else { later_format },
+                "the view after the cut: the one set (with the switch), or what the slot holds now"
+            );
+            let after = counted();
+            assert!(after[0] >= before[0] + 2, "both cuts counted");
+            assert!(after[1] > before[1], "the rewritten slot is counted either way");
+            list.close();
+            drop(list);
+            drop(slot);
+        }
+        TEST_TARGETS_CAPTURED.set(None);
+    }
+}
+
+#[cfg(test)]
 mod early_turn_tests {
     use super::*;
 
@@ -1840,19 +1925,32 @@ impl State {
 
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
-        let Some(host) = crate::host::host() else {
+        if crate::host::host().is_none() {
             return;
-        };
+        }
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
+        // The views as the descriptors read now: what the title sets.
+        self.target_views.clear();
+        self.target_views.extend(handles.iter().map(|&h| crate::descriptor::rtv_record(h).map(|r| r.snapshot())));
+        self.depth_view = crate::descriptor::dsv_record(depth).map(|r| r.snapshot());
         self.targets_set = true;
+        self.record_targets(list);
+    }
+
+    /// Makes the host views of the views kept in `target_views` and
+    /// `depth_view` and sets them on `list`.
+    fn record_targets(&mut self, list: &HostList) {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
         self.targets.clear();
         // The formats of the host views, for the draws' pipelines.
         let mut formats = [0; 9];
         let mut rtvs = Vec::new();
-        for &h in handles {
-            let Some(record) = crate::descriptor::rtv_record(h) else {
+        for (&h, view) in self.target_handles.iter().zip(&self.target_views) {
+            let Some(record) = view.map(crate::descriptor::RtvSnapshot::restore) else {
                 once!(
                     handle = format_args!("{h:#x}"),
                     "render target without a recorded view"
@@ -1888,7 +1986,7 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
+        let dsv = self.depth_view.map(crate::descriptor::RtvSnapshot::restore).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let desc = record.depth_desc();
@@ -1967,6 +2065,8 @@ impl State {
     /// shortcut: the render target views are made again from the handles'
     /// descriptors as they are now, not as they were when the title set
     /// the targets (a descriptor rewritten in between names another view).
+    /// Counted ([`TARGETS_REPLAYED`]); with [`targets_captured`] they are
+    /// made from the values kept when the title set them.
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
@@ -1975,8 +2075,21 @@ impl State {
             self.set_topology(list, self.topology);
         }
         if self.targets_set {
-            let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+            // What the handles' descriptors read now, against what they
+            // read when the title set the targets.
+            let now: Vec<_> =
+                self.target_handles.iter().map(|&h| crate::descriptor::rtv_record(h).map(|r| r.snapshot())).collect();
+            let depth_now = crate::descriptor::dsv_record(self.depth_handle).map(|r| r.snapshot());
+            TARGETS_REPLAYED[0].fetch_add(1, Ordering::Relaxed);
+            if now != self.target_views || depth_now != self.depth_view {
+                TARGETS_REPLAYED[1].fetch_add(1, Ordering::Relaxed);
+                if !targets_captured() {
+                    // As before: the views as the descriptors are now.
+                    self.target_views = now;
+                    self.depth_view = depth_now;
+                }
+            }
+            self.record_targets(list);
         }
         if !self.viewports.is_empty() {
             crate::draw::viewports(list, &self.viewports);
