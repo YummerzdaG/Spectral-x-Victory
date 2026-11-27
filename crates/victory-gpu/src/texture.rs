@@ -1083,6 +1083,14 @@ pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
     unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Whether another [`upload_from`] of `resource` from level `first`, in a list that made one, returns at once:
+/// the host wrote the texture, or it has a staging buffer from that level or a lower one (the list that made
+/// the first holds it, and its first level only falls). Not so for a texture whose staging buffer could not be
+/// made (its memory is not mapped yet): the next draw asks again (`crate::draw`, `VICTORY_READY_ONCE`).
+pub(crate) fn upload_settled(resource: This, first: u32) -> bool {
+    host_wrote(resource as usize) || staged_from(resource) <= first
+}
+
 /// Records, once per list, the copy of `resource`'s staging buffer into
 /// its host copy, and the detiling that refreshes the staging buffer at
 /// submission if the memory changed. Leaves the texture in the copy

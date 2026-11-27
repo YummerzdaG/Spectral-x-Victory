@@ -1795,6 +1795,16 @@ pub(crate) struct HostList {
     open_queries: Mutex<Vec<(ID3D12QueryHeap, u32, u32, usize)>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// What a draw goes by to tell a table entry it made ready earlier in this list from one to make ready again
+    /// (`crate::draw`, `VICTORY_READY_ONCE`; after the list's epoch of Yaekai's `VICTORY_TABLE_MEMO`). Numbers no
+    /// two lists share and no list has twice ([`next_count`]): `written` is another one whenever a step that may
+    /// write title memory is recorded (where `Deferred::refreshed` is emptied: refreshes after it copy again) and
+    /// at a reset; `moved` whenever a texture's state in the list changes, or what the list knows of a depth
+    /// texture's twin. A texture's first state in a list changes neither: it is counted in `firsts`, with the
+    /// list's other first notes since its reset (a first use, a twin), for the check alone.
+    written: std::sync::atomic::AtomicU64,
+    moved: std::sync::atomic::AtomicU64,
+    firsts: std::sync::atomic::AtomicU64,
     /// The pair of timestamps its run is timed with since its last reset
     /// (`crate::cardmeter`), or none.
     meter: AtomicU32,
@@ -1821,6 +1831,13 @@ pub(crate) struct HostList {
     /// the line its recording began at, or zeros.
     #[cfg(feature = "diagnostics")]
     pub(crate) shot_mark: Mutex<(u32, u32)>,
+}
+
+/// The numbers of [`HostList::written`] and [`HostList::moved`]: each handed out once, so that what was made
+/// ready under one is never taken for made ready under another list's, or under this list's after its reset.
+fn next_count() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -5581,6 +5598,9 @@ impl Host {
                 const_chunks: Mutex::default(),
                 open_queries: Mutex::new(Vec::new()),
                 _alive: Counted::new(),
+                written: std::sync::atomic::AtomicU64::new(next_count()),
+                moved: std::sync::atomic::AtomicU64::new(next_count()),
+                firsts: std::sync::atomic::AtomicU64::new(0),
                 meter: AtomicU32::new(u32::MAX),
                 pipeline_meter: AtomicU32::new(u32::MAX),
                 gather: Mutex::default(),
@@ -8095,6 +8115,10 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Nothing made ready in the recording before this one stands.
+        self.title_written();
+        self.texture_moved();
+        self.firsts.store(0, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut gather = self.gather.lock().unwrap_or_else(|e| e.into_inner());
@@ -8186,10 +8210,15 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(mut o) => Some(std::mem::replace(&mut o.get_mut().1, wanted)),
             }
-        }?;
+        };
+        let Some(before) = before else {
+            self.first_noted();
+            return None;
+        };
         if before == wanted {
             return None;
         }
+        self.texture_moved();
         // A frame shot copies a texture where it leaves a state shaders
         // write in, and leaves it in that state: the caller's move is the
         // same as in any other frame.
@@ -8207,9 +8236,11 @@ impl HostList {
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_state(&copy.texture, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first = false;
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
                 v.insert((wanted, wanted, copy.clone()));
+                first = true;
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -8218,7 +8249,11 @@ impl HostList {
             }
         };
         drop(states);
+        if first {
+            self.first_noted();
+        }
         if let Some(before) = before {
+            self.texture_moved();
             let barrier = transition(
                 &copy.texture,
                 D3D12_RESOURCE_STATES(before as i32),
@@ -8259,16 +8294,21 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut first = false;
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
-            .or_insert_with(|| TwinUse {
-                depth: depth.clone(),
-                twin: twin.clone(),
-                needs: [false; 2],
-                behind: [None; 2],
-                writing: false,
-                late: false,
+            .or_insert_with(|| {
+                first = true;
+                TwinUse {
+                    depth: depth.clone(),
+                    twin: twin.clone(),
+                    needs: [false; 2],
+                    behind: [None; 2],
+                    writing: false,
+                    late: false,
+                }
             });
+        let was = (u.needs, u.behind, u.writing, u.late);
         let copy = match u.behind[side] {
             Some(behind) => behind,
             None => {
@@ -8301,7 +8341,16 @@ impl HostList {
                 self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
             }
         }
+        let changed = was != (u.needs, u.behind, u.writing, u.late);
         drop(twins);
+        if first {
+            self.first_noted();
+        }
+        // What the list knows of the twin is other than it was, or a copy is recorded: an entry made ready before
+        // this is made ready again (`crate::draw`, `VICTORY_READY_ONCE`).
+        if changed || copy {
+            self.texture_moved();
+        }
         if copy {
             self.twin_copy(&depth, &twin, colour);
         } else if colour {
@@ -8454,9 +8503,15 @@ impl HostList {
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any = false;
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
+            any = true;
+        }
+        drop(twins);
+        if any {
+            self.texture_moved();
         }
     }
 
@@ -8920,6 +8975,8 @@ impl HostList {
         if list_reuse_set() {
             deferred.filled.clear();
         }
+        drop(deferred);
+        self.title_written();
     }
 
     /// Copies `len` bytes of title memory at `src` into the list's upload
@@ -9331,7 +9388,51 @@ impl HostList {
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
-        self.deferred().textures.insert(key)
+        let first = self.deferred().textures.insert(key);
+        if first {
+            self.first_noted();
+        }
+        first
+    }
+
+    /// The list's number for "nothing recorded since may have written title memory" (see the field): while it
+    /// is the same, a range refreshed in the list is not refreshed again (`Deferred::refreshed` was not emptied).
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// The list's number for "no texture's state in the list and no twin's use has changed since" (see the field).
+    pub(crate) fn moved(&self) -> u64 {
+        self.moved.load(Ordering::Relaxed)
+    }
+
+    /// What the list has noted for the first time since its reset (see the field).
+    pub(crate) fn firsts(&self) -> u64 {
+        self.firsts.load(Ordering::Relaxed)
+    }
+
+    /// How many steps the list has queued for its submission.
+    pub(crate) fn steps(&self) -> usize {
+        self.deferred().copies.len()
+    }
+
+    /// Tests: the list's note of what it refreshed is emptied and `written` is NOT told: what the check of
+    /// `VICTORY_READY_ONCE` is there to find.
+    #[cfg(test)]
+    pub(crate) fn forget_refreshed_quietly(&self) {
+        self.deferred().refreshed.clear();
+    }
+
+    fn title_written(&self) {
+        self.written.store(next_count(), Ordering::Relaxed);
+    }
+
+    fn texture_moved(&self) {
+        self.moved.store(next_count(), Ordering::Relaxed);
+    }
+
+    fn first_noted(&self) {
+        self.firsts.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
@@ -9350,6 +9451,7 @@ impl HostList {
         if list_reuse_set() {
             self.deferred().filled.clear();
         }
+        self.title_written();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -10708,6 +10810,7 @@ impl Meter {
         }
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
+        crate::draw::ready_line(frames);
         late_line(frames);
         let busy = card_clock_line(frames, ms);
         crate::queue2::line(frames);
