@@ -88,6 +88,9 @@ struct Block {
     in_frame: u16,
     /// Faults since the last line.
     window: u32,
+    /// When it was last made read-only and when it last faulted ([`Census::now`]; 0: never).
+    armed_at: u64,
+    fault_at: u64,
     /// Why it is open, if it is: 0 new or remapped, 1 a fault, 2 a write the runtime told of or another view's.
     cause: u8,
     /// By rule: what the rule makes of it, and since which frame.
@@ -150,6 +153,11 @@ struct Counts {
     by_frames: [(u64, u64, u64); 5],
     /// Faults by who asks about the block: each reader alone, several, nobody.
     by_reader: [u64; KINDS + 2],
+    /// Faults by the time since the block was made read-only, and blocks made read-only again after a fault by
+    /// the time since that fault ([`span`]): what a block left open for a few milliseconds after a write would
+    /// save (after avatarmanz 7bc7c074's and Belobug's `VICTORY_GUARD_REST`, 3 ms there).
+    since_armed: [u64; 5],
+    since_fault: [u64; 5],
     /// Calls that made a run of blocks read-only, by why its blocks were open: 0 all new or remapped, 1 all
     /// after a fault, 2 all after a write told of or another view's, 3 mixed; their blocks by each block's own
     /// reason; their nanoseconds; calls that made another view of guarded pages read-only.
@@ -170,6 +178,8 @@ impl Counts {
         unseen: 0,
         by_frames: [(0, 0, 0); 5],
         by_reader: [0; KINDS + 2],
+        since_armed: [0; 5],
+        since_fault: [0; 5],
         calls: [0; 4],
         armed: [0; 3],
         ns: 0,
@@ -189,10 +199,24 @@ fn bucket(frames: u32) -> usize {
     }
 }
 
+/// Where a time of `us` microseconds is counted: under 1 ms, 1-3, 3-10, 10-50, longer.
+fn span(us: u64) -> usize {
+    match us {
+        0..1_000 => 0,
+        1_000..3_000 => 1,
+        3_000..10_000 => 2,
+        10_000..50_000 => 3,
+        _ => 4,
+    }
+}
+
 /// The census. `bits`: the blocks a rule holds open are also kept in [`HELD`] (the one of the process; a test's
 /// own census keeps none).
 struct Census {
     bits: bool,
+    /// The time of what is being counted, in microseconds since the census began, never 0 ([`now`]; a test's
+    /// own).
+    now: u64,
     blocks: BTreeMap<usize, Block>,
     /// By rule: the blocks it holds open or has on probe.
     lit: [BTreeSet<usize>; R],
@@ -233,6 +257,7 @@ impl Census {
     const fn new(bits: bool) -> Census {
         Census {
             bits,
+            now: 1,
             blocks: BTreeMap::new(),
             lit: [const { BTreeSet::new() }; R],
             frame: 0,
@@ -337,6 +362,10 @@ impl Census {
             }
         }
         b.cause = 1;
+        if b.armed_at != 0 {
+            self.n.since_armed[span(self.now.saturating_sub(b.armed_at))] += 1;
+        }
+        b.fault_at = self.now;
         if b.window == 0 {
             self.touched.push(block);
         }
@@ -384,6 +413,10 @@ impl Census {
             let b = self.blocks.entry(block).or_default();
             reasons |= 1 << b.cause;
             self.n.armed[usize::from(b.cause)] += 1;
+            if b.cause == 1 && b.fault_at != 0 {
+                self.n.since_fault[span(self.now.saturating_sub(b.fault_at))] += 1;
+            }
+            b.armed_at = self.now;
             // Open again without a fault of its own, unless one says so ([`Census::fault`]) or it is told
             // remapped ([`Census::remapped`]).
             b.cause = 2;
@@ -522,6 +555,12 @@ fn blocks_of(from: usize, to: usize) -> Option<(usize, usize)> {
     (from < to).then(|| (from / BLOCK, to.div_ceil(BLOCK)))
 }
 
+/// Microseconds since the census began, never 0.
+fn now() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
 /// The readers' look at the frame counter: the rules are brought up to a frame the first time anything sees it.
 fn tick() {
     let frame = crate::frame::current();
@@ -534,13 +573,17 @@ fn tick() {
 /// opened ([`Census::fault`]).
 pub(crate) fn fault(block: usize, many: bool, others: u64) {
     let readers = (0..KINDS).fold(0u8, |bits, kind| bits | u8::from(ASKED[kind].get(block)) << kind);
-    census().fault(block, crate::frame::current(), many, others, readers);
+    let mut c = census();
+    c.now = now();
+    c.fault(block, crate::frame::current(), many, others, readers);
 }
 
 /// With the guards' lock held: the blocks `[from, to)` were made read-only in `calls` calls that took `ns`
 /// nanoseconds ([`Census::rearmed`]).
 pub(crate) fn rearmed(from: usize, to: usize, calls: u64, ns: u64) {
-    census().rearmed(from, to, calls, ns, crate::frame::current());
+    let mut c = census();
+    c.now = now();
+    c.rearmed(from, to, calls, ns, crate::frame::current());
 }
 
 /// With the guards' lock held: `block` was made read-only as another view of guarded pages.
@@ -656,6 +699,23 @@ pub(crate) fn line(frames: f64) {
         per(n.armed[2]),
         per(n.armed[0]),
         per(n.alias_calls),
+    );
+    let (armed, fault) = (n.since_armed.map(per), n.since_fault.map(per));
+    tracing::info!(
+        "  the guards' census, the times: faults by the time since their block was made read-only: under 1 ms {:.0}, 1-3 ms \
+         {:.0}, 3-10 ms {:.0}, 10-50 ms {:.0}, longer {:.0}; blocks made read-only again after a fault, by the time since \
+         that fault: under 1 ms {:.0}, 1-3 ms {:.0}, 3-10 ms {:.0}, 10-50 ms {:.0}, longer {:.0} (a block left open for a \
+         few milliseconds after a write would be spared the first of each)",
+        armed[0],
+        armed[1],
+        armed[2],
+        armed[3],
+        armed[4],
+        fault[0],
+        fault[1],
+        fault[2],
+        fault[3],
+        fault[4],
     );
     // The blocks with most faults: where they are (to be held against the copy census's rows), and whose.
     touched.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -783,6 +843,29 @@ mod tests {
         assert_eq!(c.take_touched(), vec![]);
         c.fault(102, 21, false, 0, 0);
         assert_eq!(c.take_touched(), vec![(102, 1, 1)]);
+    }
+
+    /// A fault is counted by the time since its block was made read-only, and a block made read-only again
+    /// after a fault by the time since that fault.
+    #[test]
+    fn faults_and_re_armings_are_counted_by_the_time_between_them() {
+        let mut c = made();
+        // (Made read-only at time 1, by `made`.)
+        c.now = 501;
+        c.fault(100, 1, false, 0, 0);
+        c.now = 2_501;
+        c.rearmed(100, 101, 1, 0, 1);
+        c.now = 2_601;
+        c.fault(100, 1, false, 0, 0);
+        c.now = 62_601;
+        c.rearmed(100, 102, 1, 0, 1);
+        c.now = 70_601;
+        c.fault(101, 1, false, 0, 0);
+        // Faults 0.5 ms, 0.1 ms and 8 ms after their block was made read-only.
+        assert_eq!(c.n.since_armed, [2, 0, 1, 0, 0]);
+        // Block 100 made read-only 2 ms and 60 ms after its fault; block 101 was not open after a fault.
+        assert_eq!(c.n.since_fault, [0, 1, 0, 0, 1]);
+        assert_eq!([999, 1_000, 2_999, 3_000, 9_999, 10_000, 49_999, 50_000].map(span), [0, 1, 1, 2, 2, 3, 3, 4]);
     }
 
     /// Faults in every other frame are no run: nothing is held, whatever the count of frames says.
