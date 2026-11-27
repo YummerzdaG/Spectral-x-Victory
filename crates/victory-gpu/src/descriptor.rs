@@ -598,6 +598,10 @@ impl Drop for Heap {
         // #589, AscilCH).
         if let Some(Some(host)) = self.host.get() {
             crate::memory::forget_heap(host);
+            // The slot maps of the passes over buffer views likewise, when
+            // asked (`VICTORY_HEAP_RANGES_BY_ID=1`; after fx pull request
+            // #1372); without it they stay under this address, counted.
+            crate::draw::forget_heap_ranges(std::ptr::from_ref(host) as usize, host.id());
         }
     }
 }

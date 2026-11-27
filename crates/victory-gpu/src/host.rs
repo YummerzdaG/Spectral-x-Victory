@@ -11459,6 +11459,17 @@ impl Meter {
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         {
+            let [left, dropped] = [0, 1].map(|i| crate::draw::HEAP_RANGES_LEFT[i].load(Ordering::Relaxed));
+            if left > 0 || dropped > 0 {
+                tracing::info!(
+                    "view heaps the title destroyed while the buffer-view passes kept a slot map of theirs, since the start: \
+                     at most {left} left behind under the heap's address (the next heap made at that address finds the old \
+                     map; VICTORY_HEAP_RANGES_BY_ID=1 keeps the maps by the heap's identity and drops them with it), \
+                     {dropped} dropped with their heap"
+                );
+            }
+        }
+        {
             let [busy, detiling, lists, shown, again, left] =
                 std::array::from_fn::<f64, 6, _>(|i| crate::heap_worker::STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if busy > 0.0 {
@@ -11499,6 +11510,14 @@ impl Meter {
                 crate::draw::EARLY_CATCH_UPS[0].load(Ordering::Relaxed),
                 crate::draw::EARLY_CATCH_UPS[1].load(Ordering::Relaxed) as f64 / 1e3
             );
+            let [no_heap, passed_over] = [0, 1].map(|i| crate::draw::EARLY_NO_HEAP[i].load(Ordering::Relaxed));
+            if no_heap > 0 || passed_over > 0 {
+                tracing::info!(
+                    "early passes over textures picked by index, since the start: {no_heap} frames gave their one early turn to a \
+                     draw with no view heap bound and had no early pass (VICTORY_EARLY_HEAP_FIRST=1 looks for the heap before \
+                     the turn is taken); {passed_over} such draws were passed over with it"
+                );
+            }
             tracing::info!(
                 "copies left out since the start because both sides were one host texture: {}",
                 crate::list::SELF_COPIES.load(Ordering::Relaxed)

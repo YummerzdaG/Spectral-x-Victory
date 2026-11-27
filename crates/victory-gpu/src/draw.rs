@@ -285,6 +285,32 @@ const CATCH_UP_LEAST: u64 = 1;
 /// Since the start: passes made to catch up ([`catch_up_ms`]), and the microseconds they took.
 pub(crate) static EARLY_CATCH_UPS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// Since the start: frames whose one early turn (`State::early_textures`)
+/// went to a draw with no view heap bound, so the frame had no early pass
+/// (counted without [`early_heap_first`]); and draws with no view heap that
+/// were passed over without taking a turn (with it).
+pub(crate) static EARLY_NO_HEAP: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Whether the early pass looks for the bound view heap BEFORE it takes the
+/// frame's turn (`VICTORY_EARLY_HEAP_FIRST=1`; after fx pull request #506).
+/// Unset, the frame's first draw takes the turn, heap or not, as before; a
+/// draw with none then spends the frame's `VICTORY_EARLY_TEXTURES_MS` pass
+/// for nothing (and a catching-up pass forgets the writes it was for).
+fn early_heap_first() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EARLY_HEAP_FIRST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_HEAP_FIRST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`early_heap_first`] says on this thread.
+    static TEST_EARLY_HEAP_FIRST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether a buffer range a shader names through an unordered access view
 /// is given to shaders as written (snapshot before the submission, compare
 /// and write back after) only if that shader's code can store to buffers.
@@ -1247,6 +1273,166 @@ static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ra
 /// keeps (`VICTORY_HEAP_PASS_MARKED`; nothing while that is unset).
 type Marked = crate::heap_pass::Picked<std::sync::Arc<crate::shadow::Shadow>>;
 static MARKED: std::sync::Mutex<Option<std::collections::HashMap<usize, Marked>>> = std::sync::Mutex::new(None);
+
+/// Whether the per-heap slot maps above ([`RANGES`], [`MARKED`]) are kept by
+/// the heap's identity (`HostHeap::id`) and dropped when the title destroys
+/// the heap (`VICTORY_HEAP_RANGES_BY_ID=1`; after fx pull request #1372).
+/// Unset they are kept by the host heap's ADDRESS and never dropped, as
+/// before: the host half lies inside the title heap's own allocation, so a
+/// heap made later at a destroyed heap's address starts with the old heap's
+/// map (until the pass's sixteenth round starts it anew), and the dead
+/// heap's map keeps its host copies alive. Heaps destroyed with a map still
+/// kept are counted either way ([`HEAP_RANGES_LEFT`]): none, and the switch
+/// has nothing to do.
+fn heap_ranges_by_id() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RANGES_BY_ID.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RANGES_BY_ID").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`heap_ranges_by_id`] says on this thread.
+    static TEST_RANGES_BY_ID: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The key of a host heap's slot maps: its address, or with
+/// [`heap_ranges_by_id`] its identity (one or the other for the whole run).
+fn heap_ranges_key(address: usize, id: u64) -> usize {
+    if heap_ranges_by_id() { id as usize } else { address }
+}
+
+/// Since the start: heaps destroyed while a slot map of theirs was kept
+/// (left behind under their address, without the switch; a pass holding a
+/// map's lock at that moment counts as one, so an upper bound), and heaps
+/// whose maps were dropped with them (with it).
+pub(crate) static HEAP_RANGES_LEFT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// The title destroyed the heap whose host half is at `address` and has the
+/// identity `id` (`descriptor::Heap`'s drop, after the heap registry's lock
+/// is let go). With [`heap_ranges_by_id`] its slot maps go, and the host
+/// copies they kept are let go outside both locks; without it they stay,
+/// counted.
+pub(crate) fn forget_heap_ranges(address: usize, id: u64) {
+    let key = heap_ranges_key(address, id);
+    if !heap_ranges_by_id() {
+        let ranges = RANGES.try_lock().ok().map(|kept| kept.as_ref().is_some_and(|heaps| heaps.contains_key(&key)));
+        let marked = MARKED.try_lock().ok().map(|kept| kept.as_ref().is_some_and(|heaps| heaps.contains_key(&key)));
+        if ranges.unwrap_or(true) || marked.unwrap_or(true) {
+            HEAP_RANGES_LEFT[0].fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
+    let marked = MARKED.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|heaps| heaps.remove(&key));
+    let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|heaps| heaps.remove(&key));
+    if marked.is_some() || ranges.is_some() {
+        HEAP_RANGES_LEFT[1].fetch_add(1, Ordering::Relaxed);
+    }
+    drop((marked, ranges));
+}
+
+#[cfg(test)]
+mod heap_ranges_tests {
+    use super::*;
+
+    /// A destroyed heap's slot maps: without the switch they stay under the
+    /// heap's address (the fault: the next heap at that address finds them)
+    /// and the heap is counted; with it they are kept by identity and go
+    /// with the heap, and another heap's stay.
+    #[test]
+    fn a_destroyed_heaps_slot_maps_go_with_it_only_when_told() {
+        // Addresses and identities no real heap has.
+        let (address, id, other) = (usize::MAX - 0x1000, u64::MAX - 1, u64::MAX - 2);
+        let put = |key: usize| {
+            RANGES.lock().unwrap().get_or_insert_with(Default::default).insert(key, (17, Ranges::new()));
+            MARKED.lock().unwrap().get_or_insert_with(Default::default).insert(key, Marked::new(false));
+        };
+        let has = |key: usize| {
+            let ranges = RANGES.lock().unwrap().as_ref().is_some_and(|heaps| heaps.contains_key(&key));
+            let marked = MARKED.lock().unwrap().as_ref().is_some_and(|heaps| heaps.contains_key(&key));
+            (ranges, marked)
+        };
+        let left = || [0, 1].map(|i| HEAP_RANGES_LEFT[i].load(Ordering::Relaxed));
+
+        // Unset: kept by address, left behind at the heap's end, counted.
+        TEST_RANGES_BY_ID.set(Some(false));
+        assert_eq!(heap_ranges_key(address, id), address);
+        put(address);
+        let before = left();
+        forget_heap_ranges(address, id);
+        assert_eq!(has(address), (true, true), "the maps stay under the address: the next heap there finds them");
+        assert!(left()[0] > before[0], "counted as left behind");
+        // (This test's own entries go; nothing else is kept under such a key.)
+        RANGES.lock().unwrap().as_mut().unwrap().remove(&address);
+        MARKED.lock().unwrap().as_mut().unwrap().remove(&address);
+
+        // With the switch: kept by identity, dropped with the heap.
+        TEST_RANGES_BY_ID.set(Some(true));
+        assert_eq!(heap_ranges_key(address, id), id as usize);
+        put(id as usize);
+        put(other as usize);
+        let before = left();
+        forget_heap_ranges(address, id);
+        assert_eq!(has(id as usize), (false, false), "both passes' maps went with the heap");
+        assert_eq!(has(other as usize), (true, true), "another heap's maps stay");
+        assert_eq!(left()[1], before[1] + 1);
+        // A heap with no map: nothing to drop, not counted.
+        forget_heap_ranges(address, id);
+        assert_eq!(left()[1], before[1] + 1);
+        forget_heap_ranges(0, other);
+        assert_eq!(has(other as usize), (false, false));
+        TEST_RANGES_BY_ID.set(None);
+    }
+}
+
+#[cfg(test)]
+mod early_turn_tests {
+    use super::*;
+
+    /// The frame's first draw has no view heap bound. Unset, it spends the
+    /// frame's one early turn for nothing: the frame's next draw, with a
+    /// heap, gets no pass (the fault, counted). With
+    /// `VICTORY_EARLY_HEAP_FIRST=1` the turn is kept and that draw's pass
+    /// runs, once.
+    #[test]
+    fn a_first_draw_with_no_view_heap_spends_the_frames_early_turn_unless_told() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        for heap_first in [false, true] {
+            TEST_EARLY_HEAP_FIRST.set(Some(heap_first));
+            let list = host.new_list().expect("a host list");
+            let mut state = State::default();
+            let (last_frame, baked_ms) = (AtomicU64::new(u64::MAX), AtomicU64::new(0));
+            let turn = |state: &State| state.early_textures_turn(&list, false, (12, 1500), 7, (&last_frame, &baked_ms));
+            let counted = || [0, 1].map(|i| EARLY_NO_HEAP[i].load(Ordering::Relaxed));
+            let before = counted();
+            assert!(!turn(&state), "no view heap: no pass");
+            if heap_first {
+                assert_eq!(last_frame.load(Ordering::Relaxed), u64::MAX, "the frame's turn is not taken");
+                assert!(counted()[1] > before[1], "passed over, counted");
+            } else {
+                assert_eq!(last_frame.load(Ordering::Relaxed), 7, "the frame's one turn is spent for nothing");
+                assert!(counted()[0] > before[0], "counted as a frame without its early pass");
+            }
+            // The frame's next draw has a view heap.
+            let heap = crate::descriptor::test_view_heap(4);
+            state.set_heaps(&[heap]);
+            assert_eq!(turn(&state), heap_first, "the frame's early pass runs only where the turn was kept");
+            assert_eq!(last_frame.load(Ordering::Relaxed), 7);
+            assert!(!turn(&state), "and once a frame");
+            list.close();
+            drop(list);
+            let release = crate::object::slot::<extern "system" fn(This) -> u32>(heap, 0x10);
+            assert_eq!(release(heap), 0);
+        }
+        TEST_EARLY_HEAP_FIRST.set(None);
+    }
+}
+
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Where the pass over textures picked by index records its uploads: into
 /// a list of the title's, or into lists of the thread that runs it ahead.
@@ -2564,7 +2750,7 @@ impl State {
         let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
         let (passes, ranges) = kept
             .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
+            .entry(heap_ranges_key(std::ptr::from_ref(host) as usize, host.id()))
             .or_insert_with(|| (0, Ranges::new()));
         let changed = host.buffer_changes();
         let slots = if *passes % 16 == 0 {
@@ -2712,7 +2898,9 @@ impl State {
         for picked in heaps.values_mut() {
             picked.note_forgotten(forgotten.as_deref());
         }
-        let ranges = heaps.entry(std::ptr::from_ref(host) as usize).or_insert_with(|| Marked::new(false));
+        let ranges = heaps
+            .entry(heap_ranges_key(std::ptr::from_ref(host) as usize, host.id()))
+            .or_insert_with(|| Marked::new(false));
         let changed = host.buffer_changes();
         let record = |index: u32| heap.handle(index).map(crate::descriptor::record_at);
         let slots = ranges.plan(changed, || host.buffer_slots(), record, crate::descriptor::record_entry);
@@ -2868,21 +3056,59 @@ impl State {
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
-        let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
-        if first {
-            BAKED_MS.store(0, Ordering::Relaxed);
+        self.early_textures_turn(list, bake, (early_ms, bake_ms), crate::frame::current(), (&FRAME, &BAKED_MS));
+    }
+
+    /// The view heap bound now and its host half, if both are there: what
+    /// the early pass works on.
+    fn early_heap<'a>(&self) -> Option<(&'a crate::descriptor::Heap, &'a crate::descriptor::host::HostHeap)> {
+        let heap: &'a crate::descriptor::Heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        Some((heap, heap.host()?))
+    }
+
+    /// [`State::early_textures_budgeted`] for a draw that is a bake's or
+    /// not, in frame `frame`; the frame last seen and the milliseconds its
+    /// bake draws took are handed in (statics there, a test's own in a
+    /// test). Whether a pass ran here.
+    ///
+    /// The frame's one early turn goes to the first draw that comes here,
+    /// view heap or not: a first draw with none bound spends it for nothing
+    /// and the frame has no early pass (counted, [`EARLY_NO_HEAP`]). With
+    /// [`early_heap_first`] the heap is looked for before any turn is taken.
+    fn early_textures_turn(
+        &self,
+        list: &HostList,
+        bake: bool,
+        (early_ms, bake_ms): (u64, u64),
+        frame: u64,
+        (last_frame, baked_ms): (&AtomicU64, &AtomicU64),
+    ) -> bool {
+        if early_heap_first() && self.early_heap().is_none() {
+            EARLY_NO_HEAP[1].fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
+        let first = last_frame.swap(frame, Ordering::Relaxed) != frame;
+        if first {
+            baked_ms.store(0, Ordering::Relaxed);
+        }
+        let left = bake_ms.saturating_sub(baked_ms.load(Ordering::Relaxed));
         // When a pass last began, in milliseconds, and whether one is catching up.
         static LAST_MS: AtomicU64 = AtomicU64::new(0);
         static CATCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = crate::host::now_ms();
         let mut catching = false;
+        // The frame's one early turn is the one taken here.
+        let mut spent_first = false;
         let budget = if bake && left > 0 {
             // What a bake may read must be there now: up to 2 GiB.
             (left, 2 << 30)
         } else if first && early_ms > 0 {
+            spent_first = true;
             (early_ms, 64 << 20)
         } else if catch_up_ms() != 0
             && crate::descriptor::host::FRESH_WRITES.load(Ordering::Relaxed) >= CATCH_UP_LEAST
@@ -2895,7 +3121,7 @@ impl State {
             EARLY_CATCH_UPS[0].fetch_add(1, Ordering::Relaxed);
             (6, 48 << 20)
         } else {
-            return;
+            return false;
         };
         LAST_MS.store(now, Ordering::Relaxed);
         crate::descriptor::host::FRESH_WRITES.store(0, Ordering::Relaxed);
@@ -2909,22 +3135,18 @@ impl State {
             }
         }
         let _turn = Turn(catching);
-        let Some(heap) = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())
-        else {
-            return;
-        };
-        let Some(host) = heap.host() else {
-            return;
+        let Some((heap, host)) = self.early_heap() else {
+            if spent_first {
+                // The frame's early pass is gone for a draw that has no
+                // view heap (what `early_heap_first` spares).
+                EARLY_NO_HEAP[0].fetch_add(1, Ordering::Relaxed);
+            }
+            return false;
         };
         let bake = bake && left > 0;
         // What can wait for a later list is the worker's.
         if !bake && crate::heap_worker::kick(heap) {
-            return;
+            return false;
         }
         let _pass = crate::heap_worker::on().then(crate::heap_worker::urgent);
         let n = EARLY_TEXTURE_PASSES[usize::from(bake)].fetch_add(1, Ordering::Relaxed) + 1;
@@ -2949,8 +3171,9 @@ impl State {
             EARLY_CATCH_UPS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if bake {
-            BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+            baked_ms.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
+        true
     }
 
     /// For a draw of the title's skin bake (any pixel shader with the
