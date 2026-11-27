@@ -4,7 +4,8 @@
 
 use super::*;
 
-/// `VICTORY_LOOP_ONE_EXIT=1`: a loop closed by a plain jump from a latch of its own (the
+/// `VICTORY_LOOP_ONE_EXIT=1` (compute programs) or `=all` (every stage; 0 unset): a loop closed
+/// by a plain jump from a latch of its own (the
 /// console compiler's loops: `s_cbranch_scc1 latch`, the latch restores EXEC and falls into the
 /// header) is cut at its iteration limit in the branch that enters the latch, and a lane at the
 /// limit leaves by the loop's own exit and runs on, as a loop closed by a conditional branch
@@ -19,30 +20,46 @@ use super::*;
 /// the volumetrics passes dispatched over the list left those tiles dark. DXC removes such
 /// loop exits from HLSL for the same reason; this DXIL does not pass through it. Loops of
 /// another shape (a latch several branches or a jump reach) keep the way out of the program.
+/// `1` is for compute programs alone because that is where a wave's lanes meet after a loop
+/// (lane masks, wave reads, the exchange of a console wave's halves), and because a pixel lane
+/// at the limit is discarded today, which `all` changes to running on.
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s does). A test can
 /// choose for its own thread.
-pub(in crate::emit) fn loop_one_exit() -> bool {
+pub(in crate::emit) fn loop_one_exit() -> u8 {
     #[cfg(test)]
     if let Some(on) = TEST_LOOP_ONE_EXIT.get() {
-        return on;
+        return u8::from(on);
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_LOOP_ONE_EXIT").is_ok_and(|v| v.trim() == "1"))
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LOOP_ONE_EXIT").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("all") => 2,
+        _ => 0,
+    })
 }
 
 #[cfg(test)]
 thread_local! {
-    /// A test's choice for [`loop_one_exit`], for its thread only.
+    /// A test's choice for [`loop_one_exit`] (off, or `1`), for its thread only.
     pub(in crate::emit) static TEST_LOOP_ONE_EXIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 impl<'a> Lower<'a> {
+    /// Whether this program's loops keep one exit ([`loop_one_exit`]).
+    pub(super) fn one_exit(&self) -> bool {
+        match loop_one_exit() {
+            0 => false,
+            1 => self.x.native.stage == HwStage::Cs,
+            _ => true,
+        }
+    }
+
     /// [`loop_one_exit`]: `to`, a target of the branch closing IR block `from`, as a loop's
     /// latch: a block only that branch reaches, closed by a plain jump back to a counted
     /// header (the console compiler's loops: `s_cbranch_scc1 latch`, the latch restores EXEC
     /// and falls into the header). The header.
     pub(super) fn latch_of(&self, from: usize, to: usize) -> Option<usize> {
-        if !loop_one_exit() {
+        if !self.one_exit() {
             return None;
         }
         let LaneExit::Jump(header) = self.x.st.exits[to] else {

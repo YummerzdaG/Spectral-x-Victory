@@ -1573,7 +1573,7 @@ fn lanes_that_leave_a_loop_in_different_rounds_are_one_wave_after_it() {
     eprintln!("  with the loop's way out of the program, as before: {}", as_before(&old));
 }
 
-/// `f` with [`lower::loop_one_exit`] as `on` for this thread.
+/// `f` with `VICTORY_LOOP_ONE_EXIT` off or `1` for this thread.
 fn with_loop_one_exit<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = lower::TEST_LOOP_ONE_EXIT.replace(Some(on));
     let r = f();
