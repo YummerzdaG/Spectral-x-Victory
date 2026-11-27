@@ -1259,6 +1259,82 @@ pub(crate) enum Into<'a> {
 /// picked by index that runs inside it (`heap_textures`), and the buffer
 /// slots the pass over buffer views looked at; since the last frame line.
 pub(crate) static HEAP_PASS_PARTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the pass over the heap's buffer views ([`State::heap_buffers`]) leaves to their draws the slots that
+/// the pass over records copied in as bytes leaves to them (`VICTORY_HEAP_PASS_RING`: 0 unset, 1 on, 2 `check`).
+/// Off by default.
+///
+/// The pass is for shaders that pick a buffer from the heap by an index they compute: every buffer view of the
+/// heap is given its host slot and its memory brought up to date. It keeps what each slot's view reads, looks
+/// again at the slots written since its last run (and at all of them every 16th run), works out one span a host
+/// copy from everything it keeps, and has the list refresh each span. Nearly all of what it keeps is slots of the
+/// ring of per-draw tables, which a draw makes in place when it reads them through its table and brings up to
+/// date itself: run skp (the prologue's cell) kept 157,706 views over 4,482 host copies whose spans cover
+/// 2,271 MB, looked at 8,028 slots a frame and at 37,000 to 72,000 every 16th (96 to 195 ms in one go), 16.3 ms a
+/// frame on the one recording thread that runs it, and 4,482 refreshes a frame for the submitting thread.
+///
+/// The rule is the one the launcher runs on already (`VICTORY_HEAP_SYNC_BLOCKS=1`,
+/// `crate::descriptor::host::HostHeap::left_to_draws`): a table's slot of late, any slot of a block of the ring,
+/// and with `VICTORY_TABLE_SLOTS=1` a slot named as a table entry of late, is the draws'; its record is not
+/// mirrored when the title copies it in, so a shader that picked it by index would read a stale view as it is.
+/// With this switch the buffer pass asks the same and leaves such a slot: it is not looked at, what was kept for
+/// it goes, and its copy's span shrinks to the views that are picked by index. Every 16th run still looks at
+/// every slot that is not the draws', so one that stops being a table's is taken up within 16 runs.
+///
+/// Not exact: it rests on what that rule rests on, that a table's slot is not picked by a computed index. Were
+/// that false for a buffer view, the pass makes it right today and the switch would leave it stale until a draw
+/// reads it. `check` runs the pass as ever and counts what the switch would leave ([`HEAP_PASS_RING`],
+/// [`heap_pass_ring_line`]): the size, not a proof. The marked pass (`VICTORY_HEAP_PASS_MARKED`) runs as before.
+fn heap_pass_ring() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HEAP_PASS_RING").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+/// Of [`heap_pass_ring`], since the line last took them: 0 runs of the pass; 1 slots it was to look at; 2 of
+/// them left to their draws (`check`: that would be); 3 views kept after each run, summed; 4 views kept from
+/// earlier runs let go as the draws' (`check`: that would be); 5 host copies whose span a run had refreshed,
+/// summed; 6 the bytes of those spans; with `check`, 7 and 8: the copies and bytes without the views of slots
+/// left to their draws.
+static HEAP_PASS_RING: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// With the frame-rate lines, while [`heap_pass_ring`] is set: what the pass over the heap's buffer views did,
+/// per frame over `frames` frames.
+pub(crate) fn heap_pass_ring_line(frames: f64) {
+    let mode = heap_pass_ring();
+    if mode == 0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    let c: Vec<f64> = HEAP_PASS_RING.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64).collect();
+    let runs = c[0].max(1.0);
+    let mb = |bytes: f64| bytes / runs / (1 << 20) as f64;
+    let without = if mode == 2 {
+        format!("; without the views of slots left to their draws: {:.0} copies, {:.0} MB", c[7] / runs, mb(c[8]))
+    } else {
+        String::new()
+    };
+    tracing::info!(
+        "the heap's buffer pass and the tables' slots (VICTORY_HEAP_PASS_RING={}), per frame: {:.2} runs; {:.0} slots to look at, {:.0} \
+         of them {} to their draws; a run: {:.0} views kept after it, {:.0} kept from earlier runs {}; the spans of {:.0} host copies \
+         refreshed, {:.0} MB{}",
+        if mode == 2 { "check" } else { "1" },
+        c[0] / frames,
+        c[1] / frames,
+        c[2] / frames,
+        if mode == 2 { "would be left" } else { "left" },
+        c[3] / runs,
+        c[4] / runs,
+        if mode == 2 { "would be let go" } else { "let go as the draws'" },
+        c[5] / runs,
+        mb(c[6]),
+        without,
+    );
+}
+
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -2527,13 +2603,22 @@ impl State {
             .entry(std::ptr::from_ref(host) as usize)
             .or_insert_with(|| (0, Ranges::new()));
         let changed = host.buffer_changes();
-        let slots = if *passes % 16 == 0 {
+        let mut slots = if *passes % 16 == 0 {
             ranges.clear();
             host.buffer_slots()
         } else {
             changed
         };
         *passes += 1;
+        // `VICTORY_HEAP_PASS_RING`: the slots the pass over copied records leaves to their draws are the draws'
+        // here too: not looked at, and what was kept for them goes (`check`: counted, and all as ever).
+        let ring = heap_pass_ring();
+        let asked = slots.len() as u64;
+        let (left, let_go) = match ring {
+            1 => host.leave_to_draws(&mut slots, ranges, frame),
+            2 => host.left_to_draws_among(&slots, ranges, frame),
+            _ => (0, 0),
+        };
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2583,8 +2668,28 @@ impl State {
             span.1 = span.1.min(*from);
             span.2 = span.2.max(*to);
         }
+        // (`check`: the spans as they would be without the views of slots left to their draws.)
+        let without = (ring == 2).then(|| {
+            let mut spans: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+            for (_, (shadow, from, to)) in ranges.iter().filter(|(index, _)| !host.left_to_its_draws(**index, frame)) {
+                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*from, *to));
+                span.0 = span.0.min(*from);
+                span.1 = span.1.max(*to);
+            }
+            (spans.len() as u64, spans.values().map(|s| s.1 - s.0).sum::<u64>())
+        });
         drop(kept);
         let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+        if ring != 0 {
+            let counts = [1, asked, left, u64::from(views), let_go, spans.len() as u64, bytes];
+            for (total, n) in HEAP_PASS_RING.iter().zip(counts) {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+            if let Some((copies, bytes)) = without {
+                HEAP_PASS_RING[7].fetch_add(copies, Ordering::Relaxed);
+                HEAP_PASS_RING[8].fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in run 11, before they were

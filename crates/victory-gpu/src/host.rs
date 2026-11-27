@@ -10714,6 +10714,7 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         crate::draw::ready_line(frames);
+        crate::draw::heap_pass_ring_line(frames);
         late_line(frames);
         let busy = card_clock_line(frames, ms);
         crate::queue2::line(frames);
