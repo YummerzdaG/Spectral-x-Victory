@@ -9325,6 +9325,19 @@ impl HostList {
         self.deferred().copies.len()
     }
 
+    /// Tests: the ranges of title memory the list's refreshes bring up to date (address, bytes), in order.
+    #[cfg(test)]
+    pub(crate) fn refreshes(&self) -> Vec<(usize, usize)> {
+        self.deferred()
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::Refresh(_, address, len) => Some((*address, *len)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Tests: the list's note of what it refreshed is emptied and `written` is NOT told: what the check of
     /// `VICTORY_READY_ONCE` is there to find.
     #[cfg(test)]

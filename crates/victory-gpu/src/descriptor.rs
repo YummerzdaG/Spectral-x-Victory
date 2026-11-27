@@ -1148,18 +1148,6 @@ pub(crate) fn views_forgotten() -> u64 {
     VIEWS_FORGOTTEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// What says which view the record at `handle` names (the key a host slot is made from,
-/// `host::HostHeap::made_from`), if it is a record of ours; nothing is looked up.
-#[cfg(windows)]
-pub(crate) fn record_key(handle: u64) -> Option<u64> {
-    if handle == 0 {
-        return None;
-    }
-    // SAFETY: as in `view`.
-    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-    (tag == VIEW_TAG).then_some(u64::from(generation) << 32 | u64::from(i))
-}
-
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1228,12 +1216,123 @@ pub(crate) fn take_forgotten() -> Option<Vec<u32>> {
     known.then_some(list)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the title writing a descriptor slot while a draw reads it ([`write_slot_after_reading`]): the slot,
+    /// the readings of it still to come before the write, and the record words written.
+    static WRITE_AFTER: std::cell::Cell<Option<(u64, u32, [u32; 3])>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: the title writes the record words `words` into the slot at `handle` right after the `reading`-th
+/// reading of that slot from now on (1: the next one), once. Readings are those of this thread by this module's
+/// readers ([`record_at`], [`view`], [`view_and_key`]), by the host heap's mirror
+/// (`host::HostHeap::mirror`) and by the fingerprint of a table made afresh (`crate::draw::State::tables`).
+#[cfg(test)]
+pub(crate) fn write_slot_after_reading(handle: u64, reading: u32, words: [u32; 3]) {
+    WRITE_AFTER.set(Some((handle, reading.max(1), words)));
+}
+
+/// Tests: whether the write [`write_slot_after_reading`] asked for is still to come (it is called off).
+#[cfg(test)]
+pub(crate) fn slot_write_pending() -> bool {
+    WRITE_AFTER.take().is_some()
+}
+
+/// A reader of the slot at `handle` has just read it: in tests the title may write it now
+/// ([`write_slot_after_reading`]). Nothing in the game's builds.
+#[inline]
+pub(crate) fn slot_read(handle: u64) {
+    #[cfg(test)]
+    if let Some((at, left, words)) = WRITE_AFTER.get()
+        && at == handle
+    {
+        if left > 1 {
+            WRITE_AFTER.set(Some((at, left - 1, words)));
+        } else {
+            WRITE_AFTER.set(None);
+            // SAFETY: a descriptor slot of a test's own heap, at least 16 bytes.
+            unsafe { (handle as *mut [u32; 3]).write_unaligned(words) };
+        }
+    }
+    #[cfg(not(test))]
+    let _ = handle;
+}
+
 /// The record at `handle` (a descriptor slot in title memory): its tag and
 /// two words, read as they are.
 pub(crate) fn record_at(handle: u64) -> [u32; 3] {
     // SAFETY: the handle is a descriptor slot in title memory, at least 16
     // bytes.
-    unsafe { (handle as *const [u32; 3]).read_unaligned() }
+    let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    slot_read(handle);
+    words
+}
+
+/// One reading of a descriptor slot: what says which record it holds (`None` if it is no record of ours) and the
+/// view that record names (as [`view`]: `None` if none, or one of a resource the title released), from the same
+/// three words. The view is looked up when it is first asked for, once: an entry's view does not change while
+/// its generation lives, and a remembered entry found made ready never needs it.
+///
+/// The title writes slots while draws read them (ck39e counted 461,036 slots written between two looks in five
+/// minutes). `crate::draw`'s memo of entries made ready (`VICTORY_READY_ONCE`) files what it made ready for a view
+/// under the record that names it, so it takes both from one reading: read apart, the work for one view was
+/// filed under the record the slot held a moment later (the game's check, ck39 and ck39e: "8, a step queued" on
+/// buffer views at ring positions, "12" on the null view).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Slot {
+    /// The three words as read.
+    words: [u32; 3],
+    /// The view they name, once asked for.
+    view: std::cell::OnceCell<Option<View>>,
+}
+
+impl Slot {
+    /// The slot at `handle`, read once.
+    pub(crate) fn read(handle: u64) -> Slot {
+        if handle == 0 {
+            return Slot::default();
+        }
+        Slot::of(record_at(handle))
+    }
+
+    /// The slot whose three words were read as `words` ([`record_at`]).
+    pub(crate) fn of(words: [u32; 3]) -> Slot {
+        Slot {
+            words,
+            view: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// A view no record names here: made ready, never remembered.
+    pub(crate) fn unnamed(view: View) -> Slot {
+        Slot {
+            words: [0; 3],
+            view: std::cell::OnceCell::from(Some(view)),
+        }
+    }
+
+    /// What says which record the slot held (the key a host slot is made from, `host::HostHeap::made_from`), if
+    /// it is a record of ours.
+    pub(crate) fn record(&self) -> Option<u64> {
+        let [tag, i, generation] = self.words;
+        (tag == VIEW_TAG).then_some(u64::from(generation) << 32 | u64::from(i))
+    }
+
+    /// The view that record names.
+    pub(crate) fn view(&self) -> Option<&View> {
+        self.view
+            .get_or_init(|| {
+                let [tag, i, generation] = self.words;
+                if tag == VIEW_TAG { view_at(i, generation) } else { None }
+            })
+            .as_ref()
+    }
+
+    /// [`Slot::view`], taken out.
+    pub(crate) fn into_view(self) -> Option<View> {
+        self.view();
+        self.view.into_inner().flatten()
+    }
 }
 
 /// The view table entry a record names, if it names one (not a view named
@@ -1265,6 +1364,7 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     }
     // SAFETY: the handle is a descriptor slot the title passes back.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    slot_read(handle);
     if tag != VIEW_TAG {
         return None;
     }
@@ -1280,6 +1380,7 @@ pub(crate) fn view_and_key(handle: u64) -> Option<(View, u64)> {
     }
     // SAFETY: as in `view`.
     let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    slot_read(handle);
     if tag != VIEW_TAG {
         return None;
     }
@@ -1532,6 +1633,134 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+/// Tests elsewhere in the crate: trials of a descriptor slot the title writes while a draw reads it, with
+/// `VICTORY_READY_ONCE` (`crate::draw`). The game's check found an entry made ready for one view filed under
+/// another's record: ck39 and ck39e, "8, a step queued" on placed buffer views at ring positions, and "12" on the
+/// null view.
+#[cfg(all(test, windows))]
+pub(crate) mod write_trials {
+    use super::*;
+    use victory_shader::{ResourceType, UsedResource};
+
+    /// Where the draw reads the slot: among the title's own slots of its table; in a table made afresh for the
+    /// draw (it holds a constant view) and found again in the list; in one made anew (other constants).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Path {
+        Own,
+        Found,
+        Made,
+    }
+
+    /// How a trial went.
+    #[derive(Debug)]
+    pub(crate) struct Trial {
+        pub(crate) path: Path,
+        /// `VICTORY_READY_ONCE`: 1, or 2 (`check`).
+        pub(crate) mode: u8,
+        /// After which reading of the slot in the second bind the title wrote it; 0: the bind read it fewer
+        /// times, and the slot was written between the second bind and the third.
+        pub(crate) reading: u32,
+        /// Nothing the memo stands on beside the list changed over the last two binds.
+        pub(crate) stable: bool,
+        /// The check's differences over the last two binds, by kind (8 to 13).
+        pub(crate) differed: [u64; 6],
+        /// Why the last "12" of those said there was nothing to remember (3: no host copy and no buffer copy).
+        pub(crate) why: u8,
+        /// The counts (`crate::draw::ready_tallied`: asked, found made ready, ...) of the second bind, during
+        /// which the title wrote the slot, and of the third.
+        pub(crate) second: [u64; 8],
+        pub(crate) last: [u64; 8],
+        /// The list's refreshes at the end: title address, bytes.
+        pub(crate) refreshes: Vec<(usize, usize)>,
+    }
+
+    /// Every trial, each in a list and a memo of its own: the slot `slot` of the title heap `h` holds the first
+    /// view (`first` writes it as the title does), and the table bound in root parameter 1 begins at `table`
+    /// (`constants(n)` writes constant view `n` there). The draw's program reads `slot` as `entry`, and in the
+    /// fresh tables the constant view too. Binds until what the memo stands on is settled; for the third path
+    /// writes the other constants; asks the title to write the record words `next` into the slot right after a
+    /// reading of it (each of the first six in turn), binds, writes it then if the bind read it fewer times, and
+    /// binds again.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run(
+        h: This,
+        table: u64,
+        slot: u64,
+        first: &dyn Fn(),
+        next: [u32; 3],
+        constants: &dyn Fn(usize),
+        entry: UsedResource,
+        compute: bool,
+    ) -> Vec<Trial> {
+        let device = crate::host::host().expect("a host GPU");
+        let cbv = UsedResource {
+            kind: ResourceType::Cbv,
+            table_offset_dwords: 0,
+            ..entry
+        };
+        let mut trials = Vec::new();
+        for path in [Path::Own, Path::Found, Path::Made] {
+            let entries: Vec<UsedResource> = if path == Path::Own { vec![entry] } else { vec![cbv, entry] };
+            for mode in [1u8, 2] {
+                for reading in 1..=6u32 {
+                    first();
+                    constants(0);
+                    let list = device.new_list().expect("a host list");
+                    crate::draw::TEST_READY_ONCE.set(Some(mode));
+                    let mut state = crate::draw::State::default();
+                    state.set_heaps(&[h]);
+                    state.set_table(compute, 1, table);
+                    let bind = |state: &mut crate::draw::State| {
+                        state.tables(&list, &entries, &[], &[], compute, &[], &mut Vec::new());
+                    };
+                    // Settled: the host copies made, the first view made ready in the list.
+                    let mut world = crate::draw::ready_world();
+                    for _ in 0..8 {
+                        bind(&mut state);
+                        let now = crate::draw::ready_world();
+                        if now == world {
+                            break;
+                        }
+                        world = now;
+                    }
+                    if path == Path::Made {
+                        constants(1);
+                    }
+                    let (world, differed) = (crate::draw::ready_world(), crate::draw::ready_differed());
+                    crate::draw::ready_why_taken();
+                    write_slot_after_reading(slot, reading, next);
+                    let started = crate::draw::ready_tallied();
+                    bind(&mut state);
+                    let second = crate::draw::ready_tallied();
+                    let fired = !slot_write_pending();
+                    if !fired {
+                        // SAFETY: a slot of the test's heap.
+                        unsafe { (slot as *mut [u32; 3]).write_unaligned(next) };
+                    }
+                    let before = crate::draw::ready_tallied();
+                    bind(&mut state);
+                    let after = crate::draw::ready_tallied();
+                    let now = crate::draw::ready_differed();
+                    trials.push(Trial {
+                        path,
+                        mode,
+                        reading: if fired { reading } else { 0 },
+                        stable: crate::draw::ready_world() == world,
+                        differed: std::array::from_fn(|i| now[i] - differed[i]),
+                        why: crate::draw::ready_why_taken(),
+                        second: std::array::from_fn(|i| second[i] - started[i]),
+                        last: std::array::from_fn(|i| after[i] - before[i]),
+                        refreshes: list.refreshes(),
+                    });
+                    crate::draw::TEST_READY_ONCE.set(None);
+                    drop(state);
+                }
+            }
+        }
+        trials
+    }
+}
 
 /// Tests elsewhere in the crate: a shader-visible view heap of `count` slots that allocates its own memory
 /// (released through its method 0x10).
@@ -2138,6 +2367,89 @@ mod tests {
         }
         crate::draw::TEST_READY_ONCE.set(None);
         drop(state);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+    }
+
+    /// The check's "8, a step queued" in the game (ck39 and ck39e, five times each, all placed buffer views at
+    /// ring positions, two of one shape 9,728 bytes apart; re-reading the counts at every hit changed nothing):
+    /// the title writes the slot a draw reads with the next ring position of a per-frame buffer view while the
+    /// draw reads it. Here a placed view of 256 bytes and the same view 128 bytes on, in one host copy, the write
+    /// right after each reading of the slot a bind makes, through the title's own slots and through tables made
+    /// afresh ([`write_trials`]). Every list refreshes each position's range once, and the check finds nothing.
+    /// With the key read apart from the view, the first position's work could be filed under the next one's
+    /// record: with `1` the next range went without its refresh in the list, with `check` the remembered
+    /// entry's whole path queued it.
+    #[cfg(windows)]
+    #[test]
+    fn a_slot_written_with_the_next_ring_position_during_a_bind_has_that_range_refreshed() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        // Both positions inside one 4 MiB window of title memory: one host copy.
+        let memory = vec![0u64; 8192];
+        let base = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let start = [base, base + 8192]
+            .into_iter()
+            .find(|&at| at >> 22 == (at + 1023) >> 22)
+            .unwrap();
+        let next_at = start + 128;
+        let placed = |address: u64, handle: u64| {
+            let resource = [1, 0, 0, 0, 512, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+            let mut words = [0u32; 16];
+            // R32_FLOAT, a buffer view of 64 elements.
+            words[..10].copy_from_slice(&[41, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+            (words[10], words[11]) = (address as u32, (address >> 32) as u32);
+            create_placed_srv(std::ptr::null(), &resource, &words, handle);
+        };
+        let h = test_view_heap(4);
+        let title = heap(h);
+        let slots: [u64; 4] = std::array::from_fn(|k| title.handle(k as u32).unwrap());
+        // The next position's record, as the title would write it.
+        placed(next_at, slots[2]);
+        let next = record_at(slots[2]);
+        let constants = [[0u8; 256]; 2];
+        let constant = |n: usize| {
+            let at = constants[n].as_ptr() as u64;
+            create_cbv(std::ptr::null(), &[at as u32, (at >> 32) as u32, 64, 0], slots[0]);
+        };
+        let entry = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let trials = write_trials::run(h, slots[0], slots[1], &|| placed(start, slots[1]), next, &constant, entry, true);
+        let wrong: Vec<String> = trials
+            .iter()
+            .filter_map(|t| {
+                let times = |at: u64| t.refreshes.iter().filter(|r| r.0 as u64 == at).count();
+                let ok = t.stable && t.differed == [0; 6] && times(start) == 1 && times(next_at) == 1;
+                (!ok).then(|| {
+                    format!(
+                        "{:?} with {}, written after reading {}: the first range refreshed {} times, the next {}; \
+                         differences {:?}; third bind {:?}; stable {}",
+                        t.path,
+                        t.mode,
+                        t.reading,
+                        times(start),
+                        times(next_at),
+                        t.differed,
+                        t.last,
+                        t.stable
+                    )
+                })
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{} of {} trials:\n{}", wrong.len(), trials.len(), wrong.join("\n"));
+        assert!(
+            trials.iter().any(|t| t.second[1] > 0),
+            "entries were found made ready in the binds during which the title wrote the slot"
+        );
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
     }
 

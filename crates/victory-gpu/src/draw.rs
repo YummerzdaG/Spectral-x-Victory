@@ -577,6 +577,9 @@ pub(crate) struct State {
     /// dynamic slot, and its slots made, one bit each (all ones: every slot; anything else only with
     /// `VICTORY_TABLE_NAMED_ONLY`, for a table of 128 slots at most).
     fresh_tables: std::collections::HashMap<(u64, u32, u64), (u32, u128)>,
+    /// The record words of the slots of the table [`State::tables`] is at, as read for its key (kept for the
+    /// next call, so as not to be made anew each time).
+    table_words: Vec<[u32; 3]>,
     /// The dynamic slots the list holds: title heap, that heap's identity
     /// (`HostHeap::id`), first, count; given back when the list has run, is
     /// reset or released.
@@ -653,7 +656,9 @@ impl State {
 ///
 /// With the switch a [`State`] remembers ([`Ready`]) the entries it made readable by their record (the eight
 /// bytes that name the view), how they are read and the depth target the draw tests, with the list's count the
-/// entry stands on: `HostList::written` for a buffer view (another number wherever the list empties its own note
+/// entry stands on. The record and the view made ready are one reading of the slot ([`crate::descriptor::Slot`]):
+/// the title writes slots while draws read them, and an entry of the title's own slots whose mirror found another
+/// view than that reading is made ready and not remembered. The count: `HostList::written` for a buffer view (another number wherever the list empties its own note
 /// of what it refreshed), `HostList::moved` for a texture (another number wherever a texture's state in the list
 /// or a depth twin's use changes). While that count is the same the entry is not made readable again; of an
 /// entry of the title's own slots the mirror and the texture queue's stamp are left too, if this list did them
@@ -821,8 +826,9 @@ struct Readied {
 /// the first time in the list, 11: left another tested-depth answer, 12: found no view or nothing to remember;
 /// 13: slots found mirrored whose mirror found no view. 14: remembered textures the title fills looked at again
 /// because a staging buffer had left the table since. 15 (with `check`): comparisons left out because a count
-/// the hit stands on moved while the whole path ran.
-static READY: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// the hit stands on moved while the whole path ran. 16: entries of the title's own slots whose slot the title
+/// wrote between their reading and the mirror's (made ready, not remembered).
+static READY: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 
 /// The differences the check found since the start (counts 8 to 13 of [`READY`]): must stay 0.
 static READY_DIFFERENCES: AtomicU64 = AtomicU64::new(0);
@@ -830,7 +836,7 @@ static READY_DIFFERENCES: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     /// This thread's counts for [`READY`] not yet added to it (8 to 13 are counted at once, not here), and its
     /// binds since they last were.
-    static READY_TALLY: std::cell::RefCell<([u64; 16], u32)> = const { std::cell::RefCell::new(([0; 16], 0)) };
+    static READY_TALLY: std::cell::RefCell<([u64; 17], u32)> = const { std::cell::RefCell::new(([0; 17], 0)) };
 }
 
 /// One more of count `at` (0 to 7, 14, 15) of [`READY`], kept by the thread until [`ready_counted`].
@@ -868,6 +874,10 @@ fn ready_differs(at: usize, record: u64, kind: u16, why: u8) {
         counts[at - 8] += 1;
         d.set(counts);
     });
+    #[cfg(test)]
+    if at == 12 {
+        READY_WHY.set(why);
+    }
     READY[at].fetch_add(1, Ordering::Relaxed);
     if READY_DIFFERENCES.fetch_add(1, Ordering::Relaxed) < 16 {
         tracing::warn!(
@@ -892,10 +902,43 @@ pub(crate) fn ready_tallied() -> [u64; 8] {
     READY_TALLY.with(|t| std::array::from_fn(|i| t.borrow().0[i]))
 }
 
+/// Whether a table made afresh is made, found again and made ready from the one reading of its slots its key is
+/// made from ([`table_slot`]): with either switch that keeps what it did by what the title's slots held,
+/// [`ready_once`] (the entries made ready, by record) and `VICTORY_TABLE_NAMED_ONLY` (the slots a table was made
+/// with, by the table's key; a slot left is made at a later draw). The title writes slots while draws read them:
+/// read apart, a table's key named one record and its slot showed another. Without the switches a slot is read
+/// again where it is made, as it always was.
+fn one_reading() -> bool {
+    ready_once() != 0 || crate::table_reads::mode() != 0
+}
+
+/// Slot `k` of a table made afresh as a bind reads it ([`crate::descriptor::Slot`]): with [`one_reading`]
+/// (`memo`) from the reading the table's key was made from (`words`), so that what the table is made from, found
+/// by and made ready for is one reading of each slot; else read now at `handle`, as without the switches.
+fn table_slot(memo: bool, words: &[[u32; 3]], k: u32, handle: u64) -> crate::descriptor::Slot {
+    match words.get(k as usize) {
+        Some(&record) if memo => crate::descriptor::Slot::of(record),
+        _ => crate::descriptor::Slot::read(handle),
+    }
+}
+
 /// Tests: the differences the check found on this thread so far, by kind (8 to 13 of [`READY`]).
 #[cfg(test)]
 pub(crate) fn ready_differed() -> [u64; 6] {
     READY_DIFFERED.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Why the check's last "12" on this thread said there was nothing to remember (`WHY_ALIAS` and the others).
+    static READY_WHY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: why the check's last "12" on this thread since the last call said there was nothing to remember (0:
+/// none since).
+#[cfg(test)]
+pub(crate) fn ready_why_taken() -> u8 {
+    READY_WHY.take()
 }
 
 /// What a memo of entries made ready stands on beside its list, now ([`Ready::world`]): the buffer tables'
@@ -928,7 +971,7 @@ pub(crate) fn ready_line(frames: f64) {
          frame, their size); differences the check found since the start: {} (must be 0), of them in this line's time: a step queued {}, a \
          count of the list changed {}, a first note {}, another tested-depth answer {}, no view or nothing to remember {}, a slot's mirror {}; \
          per frame again: {:.0} remembered textures looked at again after a staging buffer left; {:.1} comparisons a table change crossed, \
-         left out of the check",
+         left out of the check; {:.2} entries whose slot the title wrote between two readings of one bind (made ready, not remembered)",
         if mode == 2 { "check" } else { "1" },
         per(c[0]),
         per(c[1]),
@@ -949,6 +992,7 @@ pub(crate) fn ready_line(frames: f64) {
         c[13],
         per(c[14]),
         per(c[15]),
+        per(c[16]),
     );
 }
 
@@ -4646,29 +4690,19 @@ impl State {
         ready_world() == self.ready.world && gone.is_none_or(|gone| crate::texture::staging_gone() == gone)
     }
 
-    /// Makes the table entry at `handle` readable as `kind` ([`readable`]; `None`: as its view says,
-    /// [`view_kind`]): its view is `known`, or looked up here. With [`ready_once`], not again if this recording
-    /// made the same entry readable and the list's count it stands on is what it was then. False if there is
-    /// nothing to make readable (no view, or one that is neither read nor written).
-    fn ready(&mut self, list: &HostList, kind: Option<ResourceType>, handle: u64, known: Option<&View>) -> bool {
+    /// Makes a table entry readable as `kind` ([`readable`]; `None`: as its view says, [`view_kind`]): the entry
+    /// as `slot` read it, its record and the view the record names (one reading of the title's slot; nothing here
+    /// reads the slot again). With [`ready_once`], not again if this recording made the same entry readable and
+    /// the list's count it stands on is what it was then: what is made ready for the view is filed under the
+    /// record that named it. False if there is nothing to make readable (no view, or one that is neither read
+    /// nor written).
+    fn ready(&mut self, list: &HostList, kind: Option<ResourceType>, slot: &crate::descriptor::Slot) -> bool {
         let mode = ready_once();
         // (An entry written through is made ready whole every time.)
-        let record = if mode == 0 || kind == Some(ResourceType::Uav) {
-            None
-        } else {
-            crate::descriptor::record_key(handle)
-        };
-        let looked;
+        let record = if mode == 0 || kind == Some(ResourceType::Uav) { None } else { slot.record() };
         let Some(record) = record else {
-            let view = match known {
-                Some(view) => view,
-                None => {
-                    looked = crate::descriptor::view(handle);
-                    match &looked {
-                        Some(view) => view,
-                        None => return false,
-                    }
-                }
+            let Some(view) = slot.view() else {
+                return false;
             };
             let Some(kind) = kind.or_else(|| view_kind(view)) else {
                 return false;
@@ -4724,13 +4758,7 @@ impl State {
             }
             return true;
         }
-        let view = match known {
-            Some(view) => Some(view),
-            None => {
-                looked = crate::descriptor::view(handle);
-                looked.as_ref()
-            }
-        };
+        let view = slot.view();
         let kind = view.and_then(|view| kind.or_else(|| view_kind(view)));
         let (Some(view), Some(kind)) = (view, kind) else {
             if hit.is_some() {
@@ -4797,8 +4825,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         tally(19, 1);
         let mode = ready_once();
-        let record = if mode == 0 { None } else { crate::descriptor::record_key(handle) };
-        let Some(record) = record else {
+        // With the memo, one reading of the slot: the record it files under and the view that record names.
+        let read = if mode == 0 { crate::descriptor::Slot::default() } else { crate::descriptor::Slot::read(handle) };
+        let Some(record) = read.record() else {
             if let Some(view) = host.mirror(index, handle, true) {
                 readable(list, u.kind, &view);
                 // Up to date by this draw: not the texture pass's to make.
@@ -4819,8 +4848,9 @@ impl State {
         if done {
             ready_count(6);
             if mode == 1 {
-                // Only the entry's reading is left to ask about.
-                self.ready(list, Some(u.kind), handle, None);
+                // Only the entry's reading is left to ask about: the host slot is made from this record, so the
+                // view the draw reads is the one this reading names.
+                self.ready(list, Some(u.kind), &read);
                 return;
             }
         }
@@ -4835,11 +4865,24 @@ impl State {
             self.ready.slots.remove(&slot);
             return;
         };
-        self.ready(list, Some(u.kind), handle, Some(&view));
+        // The mirror reads the slot itself, and the title may have written it since this reading: the view the
+        // host slot shows now is made ready, and it is filed under this reading's record only if that record
+        // names it. If not, it is made ready and not remembered, and the slot is not noted as mirrored.
+        let named = read.view() == Some(&view);
+        if named {
+            self.ready(list, Some(u.kind), &read);
+        } else {
+            ready_count(16);
+            self.ready(list, Some(u.kind), &crate::descriptor::Slot::unnamed(view.clone()));
+        }
         // Up to date by this draw: not the texture pass's to make.
         let texture = crate::descriptor::host::is_texture_view(&view);
         if texture {
             host.texture_slot_tabled(index, true);
+        }
+        if !named {
+            self.ready.slots.remove(&slot);
+            return;
         }
         if self.ready.slots.len() >= READY_MOST {
             self.ready.slots.clear();
@@ -4892,10 +4935,14 @@ impl State {
             .collect();
         // The view shown in place of the title's at dword `at` of the table
         // in root parameter `slot`, if the shader moves halves there and
-        // the title's view is a 16-bit float or signed buffer view.
-        let halved = |state: &Self, slot: u8, at: u32| -> Option<View> {
+        // the title's view (`known`: as the table was read for its key;
+        // else read now) is a 16-bit float or signed buffer view.
+        let halved = |state: &Self, slot: u8, at: u32, known: Option<&View>| -> Option<View> {
             if !half.contains(&(slot, at)) {
                 return None;
+            }
+            if let Some(view) = known {
+                return crate::descriptor::host::half_view(view);
             }
             let Some(&Root::Table(table)) = state.roots_ref(compute).get(usize::from(slot)) else {
                 return None;
@@ -4953,6 +5000,10 @@ impl State {
         // SAFETY: null, or set by the caller for the length of this call from a translation it holds
         // ([`ReadsSet`]).
         let reads: Option<&crate::table_reads::Reads> = if named != 0 { unsafe { TABLE_READS.get().as_ref() } } else { None };
+        // (With [`one_reading`]) A table made afresh is made, found again and made ready from the one reading of
+        // its slots its key is made from ([`table_slot`]).
+        let memo = one_reading();
+        let mut words = std::mem::take(&mut self.table_words);
         let mut made = Vec::new();
         for slot in fresh {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -5025,17 +5076,18 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (record words), read once.
+            words.clear();
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 for k in 0..n {
-                    let at = table + u64::from(k) * 32;
-                    // SAFETY: a descriptor slot in title memory.
-                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                    let record = crate::descriptor::record_at(table + u64::from(k) * 32);
+                    record.hash(&mut h);
                     // (Another table than the same slots made for a shader
                     // that reads them in the title's formats.)
                     half.contains(&(slot, k * 8)).hash(&mut h);
+                    words.push(record);
                 }
                 (table, n, h.finish())
             };
@@ -5068,7 +5120,8 @@ impl State {
                     if named == 1 {
                         let title_first = heap.index(table).filter(|at| at + n <= host.count());
                         for k in (0..n.min(128)).filter(|k| missing >> k & 1 != 0) {
-                            self.fresh_slot(list, host, table, first, k, slot, &entries, &selected, &halved, title_first, &mut no_clock());
+                            let read = table_slot(memo, &words, k, table + u64::from(k) * 32);
+                            self.fresh_slot(list, host, table, first, k, read, slot, &entries, &selected, &halved, title_first, &mut no_clock());
                         }
                     }
                     if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -5088,16 +5141,17 @@ impl State {
                     .flatten();
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    let read = table_slot(memo, &words, u.table_offset_dwords / 8, handle);
                     // (With [`ready_once`] an entry made readable earlier in the list is not looked up again;
                     // not where a stage's table is an earlier stage's and the title's own slots go with it.)
                     if staged_title.is_none() {
-                        if self.ready(list, Some(u.kind), handle, None) {
+                        if self.ready(list, Some(u.kind), &read) {
                             #[cfg(feature = "diagnostics")]
                             tally(18, 1);
                         }
                         continue;
                     }
-                    if let Some(view) = crate::descriptor::view(handle) {
+                    if let Some(view) = read.into_view() {
                         readable(list, u.kind, &view);
                         if let Some(title) = staged_title
                             && crate::descriptor::host::is_texture_view(&view)
@@ -5114,8 +5168,8 @@ impl State {
                     if entries.iter().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
-                    let handle = table + u64::from(k) * 32;
-                    if self.ready(list, None, handle, None) {
+                    let read = table_slot(memo, &words, k, table + u64::from(k) * 32);
+                    if self.ready(list, None, &read) {
                         #[cfg(feature = "diagnostics")]
                         tally(18, 1);
                     }
@@ -5172,8 +5226,9 @@ impl State {
                     // (`texture_slot_tabled`): the heap passes' "left to its draws" rules go by that stamp.
                     named_count(5, 1);
                     if let Some(title) = title_first
-                        && crate::descriptor::view(table + u64::from(k) * 32)
-                            .is_some_and(|view| crate::descriptor::host::is_texture_view(&view))
+                        && table_slot(memo, &words, k, table + u64::from(k) * 32)
+                            .view()
+                            .is_some_and(crate::descriptor::host::is_texture_view)
                     {
                         host.texture_slot_tabled(title + k, false);
                     }
@@ -5181,7 +5236,8 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 let began = (!wanted && clock.0.is_some()).then(std::time::Instant::now);
-                let what = self.fresh_slot(list, host, table, first, k, slot, &entries, &selected, &halved, title_first, &mut clock);
+                let read = table_slot(memo, &words, k, table + u64::from(k) * 32);
+                let what = self.fresh_slot(list, host, table, first, k, read, slot, &entries, &selected, &halved, title_first, &mut clock);
                 if !wanted {
                     // (`check`) A slot `1` would have left.
                     named_count(5, 1);
@@ -5206,6 +5262,7 @@ impl State {
             }
             made.push((slot, first * 32));
         }
+        self.table_words = words;
         if named != 0 {
             named_counted();
         }
@@ -5244,10 +5301,10 @@ impl State {
     }
 
     /// Makes slot `k` of the fresh table at dynamic slot `first` from the record the title has at descriptor `k`
-    /// of `table` (root parameter `slot`), and makes what the draw reads of it readable: an entry of the
-    /// program's (`entries`) or a slot picked by a root constant or read in halves (`selected`; `halved` gives
-    /// the view shown in place of the title's there). Returns what was there: 0 a constant view, 1 a texture
-    /// view, 2 another view, 3 nothing.
+    /// of `table` (root parameter `slot`), as `read` read it ([`table_slot`]), and makes what the draw reads of it
+    /// readable: an entry of the program's (`entries`) or a slot picked by a root constant or read in halves
+    /// (`selected`; `halved` gives the view shown in place of the title's there). Returns what was there: 0 a
+    /// constant view, 1 a texture view, 2 another view, 3 nothing.
     #[allow(clippy::too_many_arguments)]
     fn fresh_slot(
         &mut self,
@@ -5256,17 +5313,19 @@ impl State {
         table: u64,
         first: u32,
         k: u32,
+        read: crate::descriptor::Slot,
         slot: u8,
         entries: &[&UsedResource],
         selected: &[u32],
-        halved: &impl Fn(&Self, u8, u32) -> Option<View>,
+        halved: &impl Fn(&Self, u8, u32, Option<&View>) -> Option<View>,
         title_first: Option<u32>,
         #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] clock: &mut Lap,
     ) -> u8 {
         let index = first + k;
         let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
-        match crate::descriptor::view(table + u64::from(k) * 32) {
-            Some(View::Constant(address, size)) => {
+        let memo = one_reading();
+        match read.view() {
+            Some(&View::Constant(address, size)) => {
                 if let Some(gpu) = card_constant(list, address, size) {
                     host.constant_at(index, gpu, size);
                     return 0;
@@ -5285,21 +5344,21 @@ impl State {
                 0
             }
             Some(view) => {
-                match halved(self, slot, k * 8) {
+                match halved(self, slot, k * 8, memo.then_some(view)) {
                     Some(shown) => host.make_at(index, &shown),
-                    None => host.make_at(index, &view),
+                    None => host.make_at(index, view),
                 }
-                let texture = crate::descriptor::host::is_texture_view(&view);
+                let texture = crate::descriptor::host::is_texture_view(view);
                 #[cfg(feature = "diagnostics")]
                 {
                     tally(if texture { 14 } else { 15 }, 1);
                     clock.lap(22);
                 }
                 let kind = used.map(|u| u.kind).or_else(|| {
-                    selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                    selected.binary_search(&k).ok().and_then(|_| view_kind(view))
                 });
                 if let Some(kind) = kind {
-                    self.ready(list, Some(kind), table + u64::from(k) * 32, Some(&view));
+                    self.ready(list, Some(kind), &read);
                     #[cfg(feature = "diagnostics")]
                     {
                         tally(17, 1);

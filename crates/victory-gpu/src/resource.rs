@@ -4686,4 +4686,70 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(resource_release(image), 0);
         slot::<Release>(h, 0x10)(h);
     }
+
+    /// The check's "12, no host copy and no buffer copy" in the game (ck39 three times, ck39e once, always
+    /// record 0x100000004: entry 4 of the views' table in its first life, by every sign the title's null view,
+    /// which is never remembered): the title writes the slot of a texture a draw reads with the null view while
+    /// the draw reads it. Here a texture the title fills and a null shader resource view, the write right after
+    /// each reading of the slot a bind makes, through the title's own slots and through tables made afresh
+    /// (`crate::descriptor::write_trials`). The null view's entry is never found made ready, and the check finds
+    /// nothing. With the key read apart from the view, the texture's work could be filed under the null view's
+    /// record, and the check's whole path then found nothing to remember for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_slot_written_with_the_null_view_during_a_bind_files_nothing_under_it() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        if crate::host::host().is_none() {
+            return; // no host GPU here
+        }
+        let null = std::ptr::null();
+        let mut image = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &texture(4, 4, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        let h = crate::descriptor::test_view_heap(4);
+        let title = crate::descriptor::heap(h);
+        let slots: [u64; 4] = std::array::from_fn(|k| title.handle(k as u32).unwrap());
+        // The null view as titles fill a slot with it: no resource, a 2D texture's description.
+        let desc = [28u32, 4, 5768, 0, 1, 0, 0, 0, 0, 0];
+        crate::descriptor::create_srv(null, null, &desc, slots[2]);
+        let next = crate::descriptor::record_at(slots[2]);
+        let constants = [[0u8; 256]; 2];
+        let constant = |n: usize| {
+            let at = constants[n].as_ptr() as u64;
+            crate::descriptor::create_cbv(null, &[at as u32, (at >> 32) as u32, 64, 0], slots[0]);
+        };
+        let entry = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let first = || crate::descriptor::create_srv(null, image, null.cast(), slots[1]);
+        let trials = crate::descriptor::write_trials::run(h, slots[0], slots[1], &first, next, &constant, entry, false);
+        let wrong: Vec<String> = trials
+            .iter()
+            .filter(|t| !(t.stable && t.differed == [0; 6] && t.last[1] == 0))
+            .map(|t| {
+                format!(
+                    "{:?} with {}, written after reading {}: differences {:?} (a 12's why: {}); third bind (asked, found \
+                     made ready, ...) {:?}; stable {}",
+                    t.path, t.mode, t.reading, t.differed, t.why, t.last, t.stable
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{} of {} trials:\n{}", wrong.len(), trials.len(), wrong.join("\n"));
+        assert!(
+            trials.iter().any(|t| t.second[1] > 0),
+            "entries were found made ready in the binds during which the title wrote the slot"
+        );
+        assert!(crate::texture::is_staged(image), "the texture is one the title fills");
+        assert_eq!(resource_release(image), 0);
+        slot::<Release>(h, 0x10)(h);
+    }
 }
