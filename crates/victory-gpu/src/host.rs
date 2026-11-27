@@ -5043,6 +5043,7 @@ fn late_line(frames: f64) {
             "the card's time by owner per frame (timing run): the title's lists {title:.1} ms; ours: preludes {prelude:.1} ms, copies sent up and hashed {up:.1} ms, compare of copies after the last list {compare:.1} ms (each waited for alone)"
         );
     }
+    crate::texture::after_copy_line();
     if !late() {
         return;
     }
@@ -9021,6 +9022,36 @@ impl HostList {
         let at = s.used;
         s.used += len;
         Some((gpu + at, (data + at as usize) as *mut u8))
+    }
+
+    /// As [`HostList::scratch`], for a command that names its memory by
+    /// buffer and offset (a predicate): the chunk's buffer, the place in
+    /// it and the CPU pointer, for up to [`SCRATCH_CHUNK`] bytes. The
+    /// place is 256-byte aligned and the list's until it is reset.
+    pub(crate) fn scratch_in(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let host = host()?;
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let len = len.max(1).next_multiple_of(256);
+        if len > SCRATCH_CHUNK {
+            return None;
+        }
+        while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
+            (s.current, s.used) = (s.current + 1, 0);
+        }
+        if s.current == s.chunks.len() {
+            let size = if scratch_pool() && s.chunks.is_empty() && len <= SCRATCH_FIRST {
+                SCRATCH_FIRST
+            } else {
+                SCRATCH_CHUNK
+            };
+            let chunk = take_chunk(host, size)?;
+            s.chunks.push((chunk, size));
+            s.used = 0;
+        }
+        let (buffer, data) = (s.chunks[s.current].0._buffer.clone(), s.chunks[s.current].0.data);
+        let at = s.used;
+        s.used += len;
+        Some((buffer, at, (data + at as usize) as *mut u8))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

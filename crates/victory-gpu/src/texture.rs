@@ -697,6 +697,135 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
         .is_some_and(|set| set.contains(&resource))
 }
 
+/// What `VICTORY_UPLOAD_AFTER_COPY` asks for an upload from title memory
+/// that goes to the card after a copy the card itself made into the same
+/// texture: 0 nothing (unset: it runs, as before), 1 it is left out on the
+/// card, 2 `check` (found, counted and said; it runs), 3 `always`
+/// (diagnostics builds: that order is made on purpose,
+/// [`upload_once_more`]).
+///
+/// The title bakes a character's textures on the card and copies each
+/// level of the result into a block-compressed texture. On the console the
+/// copy writes that texture's memory; here it writes the host copy, and
+/// title memory at that address never holds the bake. The texture's views
+/// sit in slots shaders pick by index, so every texture pass of the frame
+/// uploads it from title memory until the copy is recorded
+/// ([`host_written`]). An upload recorded before that, in a list that is
+/// submitted after the list with the copy, runs after the copy on the card
+/// and puts what title memory holds over every level of the bake: zeros,
+/// or the bytes of the textures that lived there before, detiled as this
+/// one (the mosaic of coloured blocks on a shirt, a mouth, a chin). It
+/// stays for good: the texture counts as written by the card and is never
+/// uploaded again, its memory never changes, the title bakes once.
+/// Capture HW0, begun frame 2600: six bake results (256x256, f71, f78,
+/// f99) each uploaded 8 to 10 times by a list that was sixth in the
+/// submission whose third list held their copies.
+///
+/// [`upload_from`] says "a texture the host copied into keeps the host's
+/// contents" and goes by the order of recording; the card goes by the
+/// order of submission. With the switch the rule goes by that order too.
+pub(crate) fn upload_after_copy() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_UPLOAD_AFTER_COPY.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_UPLOAD_AFTER_COPY").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            #[cfg(feature = "diagnostics")]
+            Ok("always") => 3,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "an upload from title memory that goes to the card after the card's own copy into the same texture is left out \
+                 there (VICTORY_UPLOAD_AFTER_COPY=1)"
+            ),
+            2 => tracing::info!(
+                "uploads from title memory that go to the card after the card's own copy into the same texture are counted \
+                 and said, and run as before (VICTORY_UPLOAD_AFTER_COPY=check)"
+            ),
+            3 => tracing::warn!(
+                "every whole level the card copies into a texture the title could fill is uploaded from title memory once \
+                 more, after the copy: the picture is wrong on purpose (VICTORY_UPLOAD_AFTER_COPY=always)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_UPLOAD_AFTER_COPY` (0 off, 1 on, 2 check, 3 always), for its thread only.
+    pub(crate) static TEST_UPLOAD_AFTER_COPY: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// With `VICTORY_UPLOAD_AFTER_COPY`: the textures a copy or resolve of the
+/// card's wrote in a list that has gone to the card
+/// ([`host_written_in`]). Always among those of [`HOST_WRITTEN`].
+static COPY_RAN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+/// Since the start, with `VICTORY_UPLOAD_AFTER_COPY`: uploads from title
+/// memory found going to the card after the card's own copy into their
+/// texture; those of them left out on the card (`=1`); those that ran all
+/// the same because the list had no memory for the word that leaves one
+/// out (`=1`; must be 0); and uploads made on purpose after a copy
+/// (`=always`).
+pub(crate) static AFTER_COPY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// A copy or resolve recorded into `list` writes `resource`
+/// ([`host_written`]). With `VICTORY_UPLOAD_AFTER_COPY` the texture also
+/// counts as written by the card from the moment that list goes to the
+/// card: a step of the list's, in the order of its other steps, so an
+/// upload earlier in the same list, or in a list submitted before it,
+/// does not see it ([`upload_from`]).
+pub(crate) fn host_written_in(list: &HostList, resource: This) {
+    host_written(resource);
+    if upload_after_copy() == 0 {
+        return;
+    }
+    let key = resource as usize;
+    // Once a list and texture (a bake's copies come a level at a time); an
+    // odd key is no texture's.
+    if !list.first_use(key | 1) {
+        return;
+    }
+    list.defer_host(move || {
+        COPY_RAN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key);
+    });
+}
+
+/// Whether a list holding a copy or resolve of the card's into `resource`
+/// has gone to the card ([`host_written_in`]).
+fn copy_ran(resource: usize) -> bool {
+    COPY_RAN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
+}
+
+/// With the texture queue's lines, if `VICTORY_UPLOAD_AFTER_COPY` is set:
+/// what [`AFTER_COPY`] holds.
+pub(crate) fn after_copy_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = upload_after_copy();
+    if mode == 0 {
+        return;
+    }
+    let [found, left_out, ran, provoked] = [0, 1, 2, 3].map(|i| AFTER_COPY[i].load(Relaxed));
+    tracing::info!(
+        "uploads from title memory that went to the card after the card's own copy into the same texture \
+         (VICTORY_UPLOAD_AFTER_COPY={}), since the start: {found} found, {left_out} left out on the card, {ran} run all the \
+         same for want of memory for the word that leaves one out (must be 0); {provoked} made on purpose after a copy \
+         (=always)",
+        match mode {
+            1 => "1",
+            2 => "check",
+            _ => "always",
+        }
+    );
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -705,6 +834,9 @@ pub(crate) fn forget(resource: usize) {
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
+        set.remove(&resource);
+    }
+    if let Some(set) = COPY_RAN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&resource);
     }
     // Its memory may be given to other textures now (run 177: most of the
@@ -792,6 +924,73 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     crate::framelog::add(crate::framelog::T::Uploads, 1);
     const COPY_DEST: u32 = 0x400;
     crate::list::ensure_state(list, resource, COPY_DEST);
+    // `VICTORY_UPLOAD_AFTER_COPY` ([`upload_after_copy`]): whether this
+    // upload goes to the card after a copy the card made into the texture
+    // is known when this list is submitted, by a step that runs before the
+    // upload's other steps. With `=1` the copies below are recorded under a
+    // predicate, eight bytes of the list's own upload memory that hold 0:
+    // the step writes 1 there and the card leaves the copies out.
+    let after_copy = upload_after_copy();
+    let left_out = (after_copy == 1).then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let word = if after_copy == 1 { list.scratch_in(8) } else { None };
+    if let Some((buffer, at, data)) = &word {
+        // SAFETY: eight bytes of upload memory the list holds until it is
+        // reset; an open list (a direct one: predication is its to set, and
+        // the layer sets none for the title).
+        unsafe {
+            data.cast::<u64>().write_unaligned(0);
+            list.list.SetPredication(buffer, *at, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+        }
+    }
+    if matches!(after_copy, 1 | 2) {
+        let key = resource as usize;
+        let word = word.as_ref().map(|w| w.2 as usize);
+        let left_out = left_out.clone();
+        let (memory, size) = staging.memory();
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        let (width, height, format, levels) = (d.Width, d.Height, d.Format.0, d.MipLevels);
+        list.defer_host(move || {
+            if !copy_ran(key) {
+                return;
+            }
+            let found = AFTER_COPY[0].fetch_add(1, Relaxed);
+            match word {
+                Some(word) => {
+                    // SAFETY: the eight bytes taken above: the list holds
+                    // them until it is reset, and it has not run yet.
+                    unsafe { (word as *mut u64).write_unaligned(1) };
+                    AFTER_COPY[1].fetch_add(1, Relaxed);
+                    if let Some(left_out) = &left_out {
+                        left_out.store(true, Relaxed);
+                    }
+                }
+                None if after_copy == 1 => {
+                    AFTER_COPY[2].fetch_add(1, Relaxed);
+                }
+                None => {}
+            }
+            if found < 64 {
+                // What the upload carries: zeros leave a bake bare, anything
+                // else is the picture of what lay in that memory before.
+                let zeros = with_title(memory as *const u8, size, |bytes| bytes.iter().all(|&b| b == 0));
+                tracing::warn!(
+                    frame = crate::frame::current(),
+                    width,
+                    height,
+                    format,
+                    levels,
+                    address = format_args!("{memory:#x}"),
+                    bytes = size,
+                    title_memory_all_zero = zeros,
+                    left_out = word.is_some(),
+                    so_far = found + 1,
+                    "an upload from title memory goes to the card after the card's own copy into the same texture \
+                     (VICTORY_UPLOAD_AFTER_COPY)"
+                );
+            }
+        });
+    }
     // The staging buffer lives as long as `staging`, which the deferred
     // refresh below holds until the list is reset.
     for (i, footprint) in staging.footprints.iter().enumerate() {
@@ -841,12 +1040,21 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         // SAFETY: an open list; both locations name live resources.
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
+    if word.is_some() {
+        // SAFETY: an open list; what follows is the title's own again.
+        unsafe { list.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+    }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
     // again if it detiles (the next list then uploads once more).
     {
         let staging = staging.clone();
+        let left_out = left_out.clone();
         list.defer_host(move || {
+            // (Left out on the card: the host texture did not take it.)
+            if left_out.as_ref().is_some_and(|left_out| left_out.load(Relaxed)) {
+                return;
+            }
             staging.uploaded.store(true, Relaxed);
             staging.dirty.store(false, Relaxed);
         });
@@ -865,6 +1073,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
     };
     list.defer_texture(staging.clone());
     list.defer_host(move || {
+        // Left out on the card (`VICTORY_UPLOAD_AFTER_COPY`): no level is
+        // written by this list, so none is given tiles here (tiles hold
+        // what their last owner left); the card's own copy gave its levels
+        // theirs ([`card_writes`]).
+        if left_out.as_ref().is_some_and(|left_out| left_out.load(Relaxed)) {
+            return;
+        }
         let waiting = on_demand.uploaded(staging.detiled.load(Relaxed), staging.memory as u64);
         staging.waiting.store(if waiting { crate::host::moment().max(1) } else { 0 }, Relaxed);
         // A texture picked by index has no staging buffer after this
@@ -873,6 +1088,58 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
             crate::descriptor::host::levels_waiting(staging.memory as u64);
         }
     });
+}
+
+/// `VICTORY_UPLOAD_AFTER_COPY=always` (diagnostics builds): the card has
+/// just copied a whole level into subresource `level` of `resource`, a
+/// block-compressed texture the title could fill; that level is uploaded
+/// from title memory once more, after the copy, in the same list. What an
+/// upload that goes to the card after the copy leaves there
+/// ([`upload_after_copy`]), made at every such copy: every bake result
+/// shows what title memory holds at its address, in every run. To tell,
+/// in one run, which surfaces are bake results and what the fault looks
+/// like on them. Leaves the texture in the copy destination state, as
+/// the copy did.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn upload_once_more(list: &HostList, resource: This, texture: &ID3D12Resource, level: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: a live resource.
+    let format = unsafe { texture.GetDesc() }.Format.0;
+    // BC1 to BC5, BC6H and BC7: what a bake's result is copied into.
+    if !title_written(texture) || !matches!(format, 70..=84 | 94..=99) {
+        return;
+    }
+    let Some(staging) = staging(resource, texture, 0) else {
+        return;
+    };
+    staging.used.store(crate::host::moment(), Relaxed);
+    let Some((i, footprint)) =
+        staging.footprints.iter().enumerate().find(|&(i, _)| staging.subresource(i) == level)
+    else {
+        return;
+    };
+    // Detiled anew at this list's submission, whatever was known of it.
+    staging.forget();
+    const COPY_DEST: u32 = 0x400;
+    crate::list::ensure_state(list, resource, COPY_DEST);
+    list.note_op(|| format!("texture upload once more of {resource:?} sub {} (VICTORY_UPLOAD_AFTER_COPY=always)", staging.subresource(i)));
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
+    };
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above; the step below holds the staging buffer until
+        // the list is reset.
+        pResource: unsafe { std::mem::transmute_copy(&staging.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+    };
+    // SAFETY: an open list; both locations name live resources.
+    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    AFTER_COPY[3].fetch_add(1, Relaxed);
+    list.defer_texture(staging);
 }
 
 /// Levels on demand: the levels a list claimed for its zeros

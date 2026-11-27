@@ -3753,6 +3753,278 @@ mod tests {
         resource_release(view);
     }
 
+    /// The first four bytes of level 0 of title texture `this`, read back
+    /// from its host copy.
+    #[cfg(windows)]
+    fn first_bytes(this: This) -> u32 {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().unwrap();
+        let texture = host_resource(this).unwrap();
+        let mut rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0;
+        // SAFETY: a live texture; outputs for one subresource.
+        unsafe {
+            host.device.GetCopyableFootprints(&texture.GetDesc(), 0, 1, 0, Some(&mut rows), None, None, Some(&mut total));
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a readback buffer.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+                .unwrap();
+        }
+        let readback = readback.unwrap();
+        let back = host.new_list().unwrap();
+        crate::list::ensure_state(&back, this, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        // SAFETY: an open list; both locations name live resources, and
+        // the buffer holds the subresource's rows.
+        unsafe {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&readback),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            back.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        back.close();
+        host.execute(&[&back]);
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the copy finished (execute waits); the buffer holds the rows.
+        unsafe {
+            readback.Map(0, None, Some(&mut mapped)).unwrap();
+            let bytes = mapped.cast::<u8>().add(rows.Offset as usize).cast::<u32>().read_unaligned();
+            readback.Unmap(0, None);
+            bytes
+        }
+    }
+
+    /// No host GPU here: the test has nothing to run on. Not so where the
+    /// software adapter was asked for (`VICTORY_D3D12_WARP=1`, as the suites
+    /// are run): there a test that ends here has tested nothing.
+    #[cfg(windows)]
+    fn no_host() {
+        assert!(
+            std::env::var_os("VICTORY_D3D12_WARP").is_none_or(|v| v != "1"),
+            "the software adapter was asked for and there is no host"
+        );
+    }
+
+    /// How the two lists of [`upload_and_copy`] go to the card.
+    #[cfg(windows)]
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Order {
+        /// The copy's list, then the upload's, as two submissions.
+        CopyThenUpload,
+        /// Both in one submission, the copy's list first.
+        CopyThenUploadTogether,
+        /// The upload's list, then the copy's.
+        UploadThenCopy,
+        /// The upload and then the copy in one list.
+        OneList,
+    }
+
+    /// A title texture of format `format` whose memory holds `0x11` bytes
+    /// has its upload from title memory recorded; then a copy the card
+    /// makes into it, from a texture of `0x77` bytes, is recorded (as the
+    /// title's bake copies its result into a block-compressed texture).
+    /// The lists go to the card as `order` says. Returns the first four
+    /// bytes the texture holds afterwards, and how the counts of
+    /// `VICTORY_UPLOAD_AFTER_COPY` moved (found, left out, not left out).
+    #[cfg(windows)]
+    fn upload_and_copy(mode: u8, order: Order, format: u32) -> Option<(u32, [u64; 3])> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host()?;
+        crate::texture::TEST_UPLOAD_AFTER_COPY.set(Some(mode));
+        let counts = || [0, 1, 2].map(|i| crate::texture::AFTER_COPY[i].load(Relaxed));
+        let before = counts();
+        let null = std::ptr::null();
+        let desc = texture(4, 4, format, 1);
+        let (mut filled, mut source) = (null, null);
+        for (out, byte) in [(&mut filled, 0x11u8), (&mut source, 0x77)] {
+            assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut *out), S_OK);
+            let bytes = footprint(&desc).unwrap().size as usize;
+            // SAFETY: the texture's own title memory, `bytes` long.
+            unsafe { resource(*out).data().write_bytes(byte, bytes) };
+        }
+        let (to, from) = (host_resource(filled).unwrap(), host_resource(source).unwrap());
+        let (copy_dest, copy_source) = (D3D12_RESOURCE_STATE_COPY_DEST.0 as u32, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let (uploads, copies) = (host.new_list().unwrap(), host.new_list().unwrap());
+        // The upload from title memory is recorded first: the texture is
+        // not yet one the card wrote.
+        crate::texture::upload(if order == Order::OneList { &copies } else { &uploads }, filled, to);
+        crate::texture::upload(&copies, source, from);
+        crate::list::ensure_state(&copies, source, copy_source);
+        crate::list::ensure_state(&copies, filled, copy_dest);
+        // SAFETY: an open list; both locations name live textures of one
+        // size and format.
+        unsafe {
+            let part = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            copies.list.CopyTextureRegion(&part(to), 0, 0, 0, &part(from), None);
+        }
+        crate::texture::host_written_in(&copies, filled);
+        #[cfg(feature = "diagnostics")]
+        if mode == 3 {
+            crate::texture::upload_once_more(&copies, filled, to, 0);
+        }
+        uploads.close();
+        copies.close();
+        match order {
+            Order::CopyThenUpload => {
+                host.execute(&[&copies]);
+                host.execute(&[&uploads]);
+            }
+            Order::CopyThenUploadTogether => host.execute(&[&copies, &uploads]),
+            Order::UploadThenCopy => {
+                host.execute(&[&uploads]);
+                host.execute(&[&copies]);
+            }
+            Order::OneList => host.execute(&[&copies]),
+        }
+        let held = first_bytes(filled);
+        let after = counts();
+        drop((uploads, copies));
+        resource_release(filled);
+        resource_release(source);
+        crate::texture::TEST_UPLOAD_AFTER_COPY.set(None);
+        Some((held, [0, 1, 2].map(|i| after[i] - before[i])))
+    }
+
+    /// The fault behind the mosaic on baked textures, and
+    /// `VICTORY_UPLOAD_AFTER_COPY`: an upload from title memory recorded
+    /// before a copy of the card's into the same texture, in a list that
+    /// goes to the card after the copy's, puts title memory over the copy.
+    /// `check` finds it and changes nothing; `1` leaves the upload out on
+    /// the card.
+    #[cfg(windows)]
+    #[test]
+    fn an_upload_that_goes_to_the_card_after_the_cards_copy_is_left_out() {
+        const TITLE: u32 = 0x1111_1111;
+        const CARD: u32 = 0x7777_7777;
+        const RGBA: u32 = 28;
+        let Some(off) = upload_and_copy(0, Order::CopyThenUpload, RGBA) else {
+            return no_host();
+        };
+        assert_eq!(off, (TITLE, [0, 0, 0]), "without the switch the late upload wins: the fault");
+        assert_eq!(
+            upload_and_copy(2, Order::CopyThenUpload, RGBA).unwrap(),
+            (TITLE, [1, 0, 0]),
+            "check: found, and run as before"
+        );
+        assert_eq!(
+            upload_and_copy(1, Order::CopyThenUpload, RGBA).unwrap(),
+            (CARD, [1, 1, 0]),
+            "the upload is left out: the card's copy stays"
+        );
+        assert_eq!(
+            upload_and_copy(1, Order::CopyThenUploadTogether, RGBA).unwrap(),
+            (CARD, [1, 1, 0]),
+            "also when both lists go in one submission"
+        );
+        assert_eq!(
+            upload_and_copy(0, Order::CopyThenUploadTogether, RGBA).unwrap(),
+            (TITLE, [0, 0, 0]),
+            "which without the switch is the fault again"
+        );
+    }
+
+    /// With `VICTORY_UPLOAD_AFTER_COPY=1` an upload that goes to the card
+    /// before the card's copy runs as ever, in a list of its own or
+    /// earlier in the copy's list: nothing is found, nothing left out, and
+    /// the copy is what the texture holds.
+    #[cfg(windows)]
+    #[test]
+    fn an_upload_that_goes_to_the_card_before_the_copy_runs_as_ever() {
+        const CARD: u32 = 0x7777_7777;
+        for format in [28, 71] {
+            for order in [Order::UploadThenCopy, Order::OneList] {
+                for mode in [0, 1, 2] {
+                    let Some(held) = upload_and_copy(mode, order, format) else {
+                        return no_host();
+                    };
+                    assert_eq!(held, (CARD, [0, 0, 0]), "mode {mode}, {order:?}, format {format}");
+                }
+            }
+        }
+        // A block-compressed texture, as a bake's result is, in the order
+        // of the fault.
+        assert_eq!(upload_and_copy(1, Order::CopyThenUpload, 71).unwrap(), (CARD, [1, 1, 0]));
+    }
+
+    /// A list's scratch memory handed out with its buffer
+    /// (`HostList::scratch_in`): 256 bytes apart in one chunk, written
+    /// through the pointer given.
+    #[cfg(windows)]
+    #[test]
+    fn scratch_memory_is_handed_out_with_its_buffer() {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return no_host();
+        };
+        let list = host.new_list().unwrap();
+        let (buffer, at, data) = list.scratch_in(8).unwrap();
+        let (again, next, more) = list.scratch_in(8).unwrap();
+        assert_eq!(buffer.as_raw(), again.as_raw(), "one chunk");
+        assert_eq!((at % 8, next), (0, at + 256));
+        assert_eq!(more as usize, data as usize + 256);
+        // SAFETY: two places of 256 bytes in the chunk's mapping.
+        unsafe {
+            data.cast::<u64>().write_unaligned(1);
+            more.cast::<u64>().write_unaligned(2);
+            assert_eq!((data.cast::<u64>().read_unaligned(), more.cast::<u64>().read_unaligned()), (1, 2));
+        }
+        // And it is the memory `scratch` hands out next.
+        let (gpu, after) = list.scratch(8).unwrap();
+        // SAFETY: a live buffer.
+        assert_eq!(gpu, unsafe { buffer.GetGPUVirtualAddress() } + next + 256);
+        assert_eq!(after as usize, more as usize + 256);
+        assert!(list.scratch_in(u64::MAX / 2).is_none(), "nothing larger than a chunk");
+    }
+
+    /// `VICTORY_UPLOAD_AFTER_COPY=always` (diagnostics builds): after a
+    /// whole level the card copies into a block-compressed texture, that
+    /// level is uploaded from title memory once more, in the same list:
+    /// the texture holds title memory, as after the fault.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    fn always_puts_title_memory_over_the_cards_copy() {
+        use std::sync::atomic::Ordering::Relaxed;
+        const TITLE: u32 = 0x1111_1111;
+        const CARD: u32 = 0x7777_7777;
+        if crate::host::host().is_none() {
+            return no_host();
+        }
+        let provoked = crate::texture::AFTER_COPY[3].load(Relaxed);
+        assert_eq!(upload_and_copy(3, Order::OneList, 71).unwrap().0, TITLE);
+        assert_eq!(crate::texture::AFTER_COPY[3].load(Relaxed), provoked + 1);
+        // Only block-compressed textures: another one keeps the copy.
+        assert_eq!(upload_and_copy(3, Order::OneList, 28).unwrap().0, CARD);
+        assert_eq!(crate::texture::AFTER_COPY[3].load(Relaxed), provoked + 1);
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin
