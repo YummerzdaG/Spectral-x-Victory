@@ -139,24 +139,38 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     if this.is_null() || planes == 0 {
         return false;
     }
+    let mut waited = false;
     if PRESENTS_HELD.load(Ordering::Relaxed) != 0 {
-        if !present_waits_prev() {
+        let mode = present_wait_mode();
+        if mode != 1 {
             REFUSED_HELD.fetch_add(1, Ordering::Relaxed);
+            if mode == 2 {
+                // `=check`: the old way, watched ([`present_wait_checked`]).
+                CHECK_SHOWN.store(0, Ordering::Relaxed);
+                CHECK_ARRIVED.store(now_us(), Ordering::Release);
+                CHECK_HERE.set(true);
+            }
             return false;
         }
         // Nothing of ours is locked here: our thread is free to run the
         // line and show the frame before. The texture's state is read
         // after this, so it is the state at the moment the present is sent.
         let began = std::time::Instant::now();
-        let shown = wait_for_none(&PREV_SHOWN, &PRESENTS_HELD, PREV_WAIT);
-        let waited = began.elapsed().as_micros() as u64;
+        let shown = wait_for_none(&PREV_SHOWN, &PRESENTS_HELD, &PASSING);
+        let us = began.elapsed().as_micros() as u64;
         PREV_WAITS.fetch_add(1, Ordering::Relaxed);
-        PREV_WAIT_US.fetch_add(waited, Ordering::Relaxed);
-        PREV_WAIT_MAX_US.fetch_max(waited, Ordering::Relaxed);
+        PREV_WAIT_US.fetch_add(us, Ordering::Relaxed);
+        PREV_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+        PRESENT_WAIT[0].fetch_add(1, Ordering::Relaxed);
+        PRESENT_WAIT[1].fetch_add(us, Ordering::Relaxed);
         if !shown {
-            REFUSED_TIMED_OUT.fetch_add(1, Ordering::Relaxed);
+            // Nobody runs the lines and the present before is still in one:
+            // they stand at a wait. The old way, which forces it, as before.
+            REFUSED_STOOD.fetch_add(1, Ordering::Relaxed);
+            PRESENT_WAIT[2].fetch_add(1, Ordering::Relaxed);
             return false;
         }
+        waited = true;
     }
     let frame = FRAMES.load(Ordering::Relaxed) + 1;
     // A frame that is saved or listed is read back at once.
@@ -184,7 +198,10 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
     crate::resource::host_transition(resource, state);
     let texture = texture.clone();
     let sent = hold(this, || {
-        PRESENTS_HELD.fetch_add(1, Ordering::Relaxed);
+        if PRESENTS_HELD.fetch_add(1, Ordering::Relaxed) != 0 {
+            // One frame ahead at most: counted, never expected ([`present_wait_line`]).
+            HELD_TWICE.fetch_add(1, Ordering::Relaxed);
+        }
         Held::Present(texture, state, frame)
     });
     if sent {
@@ -192,12 +209,15 @@ fn send_behind(this: This, planes: u32, plane_parameters: *const Plane) -> bool 
         wake();
     } else {
         REFUSED_EMPTY.fetch_add(1, Ordering::Relaxed);
+        if waited {
+            PRESENT_WAIT[3].fetch_add(1, Ordering::Relaxed);
+        }
     }
     sent
 }
 
 /// Presents [`send_behind`] refused because the present before was still
-/// in a line (with [`present_waits_prev`]: none, they wait instead).
+/// in a line (with `VICTORY_PRESENT_WAIT_PREV=1`: none, they wait instead).
 #[cfg(windows)]
 static REFUSED_HELD: AtomicU64 = AtomicU64::new(0);
 
@@ -210,13 +230,14 @@ static REFUSED_EMPTY: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static REFUSED_CAPTURED: AtomicU64 = AtomicU64::new(0);
 
-/// With [`present_waits_prev`]: presents refused because the present
-/// before was not shown within [`PREV_WAIT`].
+/// With `VICTORY_PRESENT_WAIT_PREV=1`: presents refused because nobody was
+/// running the lines while the present before was still in one (the lines
+/// stand at a wait, which the old way forces).
 #[cfg(windows)]
-static REFUSED_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
+static REFUSED_STOOD: AtomicU64 = AtomicU64::new(0);
 
-/// With [`present_waits_prev`]: the waits for the present before, those
-/// that timed out too.
+/// With `VICTORY_PRESENT_WAIT_PREV=1`: the waits for the present before,
+/// those that ended with the lines standing too.
 #[cfg(windows)]
 static PREV_WAITS: AtomicU64 = AtomicU64::new(0);
 
@@ -228,56 +249,173 @@ static PREV_WAIT_US: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static PREV_WAIT_MAX_US: AtomicU64 = AtomicU64::new(0);
 
-/// Told when our thread has shown a held present ([`present_waits_prev`]).
+/// Told when a held present has been shown, and when a pass over the
+/// queues' lines ends (`VICTORY_PRESENT_WAIT_PREV=1`).
 #[cfg(windows)]
 static PREV_SHOWN: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
 
-/// The longest a present waits for the one before it
-/// ([`present_waits_prev`]); then it runs the old way.
+/// Whether a pass over the queues' lines is under way: a thread has its
+/// turn in [`release_held_now`] (one at a time).
 #[cfg(windows)]
-const PREV_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+static PASSING: AtomicBool = AtomicBool::new(false);
 
-/// Whether a present that finds the one before it still in a line waits
-/// until our thread has shown that one, and then goes behind the line
-/// itself (`VICTORY_PRESENT_WAIT_PREV=1`; off by default; means something
-/// with [`present_behind`] only).
-///
-/// Without it such a present runs the old way: the lines first, on the
-/// title's thread, then itself. With it the title's thread stands until
-/// the frame before is shown, [`PREV_WAIT`] at most, and after that time
-/// runs the old way as before, so a line that does not move is still
-/// forced.
+/// With `VICTORY_PRESENT_WAIT_PREV` set, since the last line
+/// ([`present_wait_line`]). With `=1`: 0 the waits for the present before,
+/// 1 their microseconds, 2 those that found nobody running the lines (the
+/// old way then), 3 presents whose queue's line was empty after the wait.
+/// With `=check`: 4 presents that found the one before still in a line, 5
+/// those of them for which another thread showed that one while the
+/// title's thread stood for the lines, 6 the microseconds the title's
+/// thread stood on after it was shown, 7 those of 5 whose queue's line was
+/// empty by then, 8 the microseconds the title's thread stood in all.
 #[cfg(windows)]
-fn present_waits_prev() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("VICTORY_PRESENT_WAIT_PREV").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("a present waits for the one before it to be shown, 250 ms at most, instead of running the old way (VICTORY_PRESENT_WAIT_PREV=1)");
+static PRESENT_WAIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+/// Presents put behind a line while another was still in one, since the
+/// start: the title is one frame ahead at most, so 0 ([`present_wait_line`]).
+#[cfg(windows)]
+static HELD_TWICE: AtomicU64 = AtomicU64::new(0);
+
+/// With `=check`: when ([`now_us`]) the title's thread found the present
+/// before still in a line (0: no such present under way), when another
+/// thread showed that one (0: none did), and whether the present's queue
+/// held nothing more by then.
+#[cfg(windows)]
+static CHECK_ARRIVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static CHECK_SHOWN: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static CHECK_EMPTY: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+thread_local! {
+    /// With `=check`: this thread's present found the one before still in
+    /// a line and is running the old way ([`present_wait_checked`]).
+    static CHECK_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Microseconds since this was first asked, never 0.
+#[cfg(windows)]
+fn now_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// `VICTORY_PRESENT_WAIT_PREV`: 0 off, 1 on, 2 check (off by default; means
+/// something with [`present_behind`] only).
+///
+/// A present that finds the one before it still in a line cannot go behind
+/// the line (the title is one frame ahead at most) and runs the old way: it
+/// takes its turn at the lines, which our thread has for its whole pass,
+/// every submission it prepares and sends for as long as anything is free
+/// to run, the frame just submitted included. The title's thread stands
+/// there (38 ms a frame in the opening's cafe, 8 in play: cut35w), and when
+/// it comes back our thread has nothing to prepare until the next frame is
+/// recorded: the two take turns where they could overlap.
+///
+/// `=1`: such a present stands only until the one before it has been
+/// shown, and then goes behind the line as any other does. If no pass over
+/// the lines is under way while that present is still held, the lines stand
+/// at a wait: the old way, at once, which forces it as before. The wait
+/// ends when the pass ends at the latest, which is when the old way's wait
+/// ends: it is never the longer one, and needs no time limit. (After
+/// 0fb3f236, which waited 250 ms at most; timed once on c28 in play, where
+/// the card was the limit: no gain. `PORTPort/face/DESIGN_present_waits.md`.)
+///
+/// `=check`: the old way as ever; counted what the switch would have done
+/// ([`present_wait_checked`], [`present_wait_line`]).
+#[cfg(windows)]
+fn present_wait_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_PRESENT_WAIT_PREV").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "a present that finds the one before it still in a line stands until that one is shown, or nobody runs the lines,                  and goes behind the line (VICTORY_PRESENT_WAIT_PREV=1)"
+            ),
+            2 => tracing::info!(
+                "presents that find the one before them still in a line run the old way as ever, and what the switch would have                  spared them is counted (VICTORY_PRESENT_WAIT_PREV=check)"
+            ),
+            _ => {}
         }
-        on
+        mode
     })
 }
 
-/// Stands until `held` is zero, `limit` at most: whether it is zero.
-/// Whoever lowers `held` tells `told` after it ([`tell_none`]).
+/// Stands until `held` is zero (true), or until no pass is under way with
+/// `held` still not zero (false). Whoever lowers `held`, or ends a pass
+/// (`passing`), tells `told` after it ([`tell_none`]).
 #[cfg(windows)]
-fn wait_for_none(told: &(std::sync::Mutex<()>, std::sync::Condvar), held: &AtomicU64, limit: std::time::Duration) -> bool {
-    let began = std::time::Instant::now();
+fn wait_for_none(told: &(std::sync::Mutex<()>, std::sync::Condvar), held: &AtomicU64, passing: &AtomicBool) -> bool {
     let mut guard = lock(&told.0);
     loop {
-        if held.load(Ordering::Relaxed) == 0 {
+        if held.load(Ordering::Acquire) == 0 {
             return true;
         }
-        let Some(left) = limit.checked_sub(began.elapsed()) else {
+        if !passing.load(Ordering::Acquire) {
             return false;
-        };
-        guard = told.1.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        guard = told.1.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// `VICTORY_PRESENT_WAIT_PREV=check`, when a present that found the one
+/// before it still in a line has run the old way: what the switch would
+/// have spared the title's thread ([`PRESENT_WAIT`]).
+#[cfg(windows)]
+fn present_wait_checked() {
+    if !CHECK_HERE.replace(false) {
+        return;
+    }
+    let (arrived, shown, now) = (CHECK_ARRIVED.swap(0, Ordering::AcqRel), CHECK_SHOWN.swap(0, Ordering::AcqRel), now_us());
+    PRESENT_WAIT[4].fetch_add(1, Ordering::Relaxed);
+    PRESENT_WAIT[8].fetch_add(now.saturating_sub(arrived), Ordering::Relaxed);
+    if shown != 0 {
+        PRESENT_WAIT[5].fetch_add(1, Ordering::Relaxed);
+        PRESENT_WAIT[6].fetch_add(now.saturating_sub(shown), Ordering::Relaxed);
+        if CHECK_EMPTY.load(Ordering::Relaxed) {
+            PRESENT_WAIT[7].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// With the frame-rate lines: what `VICTORY_PRESENT_WAIT_PREV` did per
+/// frame over `frames`, or with `=check` what it would have done.
+#[cfg(windows)]
+pub(crate) fn present_wait_line(frames: f64) {
+    let mode = present_wait_mode();
+    if mode == 0 {
+        return;
+    }
+    let n: Vec<f64> = PRESENT_WAIT.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if mode == 2 {
+        tracing::info!(
+            "presents that found the one before still in a line (VICTORY_PRESENT_WAIT_PREV=check: run the old way as ever), per              frame: {:.2}, the title's thread standing {:.1} ms for the lines; for {:.2} of them a thread of ours showed the one              before meanwhile: with the switch the title's thread would have gone on then, {:.1} ms a frame earlier ({:.2} would              have found their queue's line empty); the other {:.2} ran the lines themselves or found the one before shown as              they came",
+            n[4],
+            n[8] / 1e3,
+            n[5],
+            n[6] / 1e3,
+            n[7],
+            n[4] - n[5]
+        );
+    } else {
+        tracing::info!(
+            "presents that found the one before still in a line (VICTORY_PRESENT_WAIT_PREV=1), per frame: {:.2} stood {:.1} ms              for it to be shown; {:.2} of them found nobody running the lines and ran the old way, {:.2} found their queue's              line empty after the wait; presents put behind a line that still held one, since the start: {} (must be 0)",
+            n[0],
+            n[1] / 1e3,
+            n[2],
+            n[3],
+            HELD_TWICE.load(Ordering::Relaxed)
+        );
     }
 }
 
 /// Wakes who stands in [`wait_for_none`]. Its lock is taken and given back
-/// first, so a waiter that has just looked at the count is asleep by now.
+/// first, so a waiter that has just looked at the counts is asleep by now.
 #[cfg(windows)]
 fn tell_none(told: &(std::sync::Mutex<()>, std::sync::Condvar)) {
     drop(lock(&told.0));
@@ -854,10 +992,19 @@ fn release_held_now(all: bool) {
     }
     let _one = lock(&RELEASING);
     let was_here = RELEASING_HERE.replace(true);
+    // A pass over the lines is under way from here until `_leave` goes,
+    // which is before the turn is given back ([`PASSING`]).
+    PASSING.store(true, Ordering::Release);
     struct Leave(bool);
     impl Drop for Leave {
         fn drop(&mut self) {
             RELEASING_HERE.set(self.0);
+            // The pass is over: a present that stands for the one before
+            // it looks again ([`wait_for_none`]).
+            PASSING.store(false, Ordering::Release);
+            if present_wait_mode() == 1 {
+                tell_none(&PREV_SHOWN);
+            }
         }
     }
     let _leave = Leave(was_here);
@@ -1021,8 +1168,17 @@ fn release_held_now(all: bool) {
                             }
                         }
                         PRESENTS_HELD.fetch_sub(1, Ordering::Relaxed);
-                        if present_waits_prev() {
-                            tell_none(&PREV_SHOWN);
+                        match present_wait_mode() {
+                            1 => tell_none(&PREV_SHOWN),
+                            // `=check`: shown by another thread than the
+                            // one whose present stands for the lines
+                            // ([`present_wait_checked`]); `held` is the
+                            // line that present would go behind.
+                            2 if CHECK_ARRIVED.load(Ordering::Acquire) != 0 && !CHECK_HERE.get() => {
+                                CHECK_EMPTY.store(held.is_empty(), Ordering::Relaxed);
+                                CHECK_SHOWN.store(now_us(), Ordering::Release);
+                            }
+                            _ => {}
                         }
                     }
                     // Behind what was sent to the card and not waited
@@ -1458,6 +1614,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     #[cfg(windows)]
     if !sent_behind {
         release_held(forces());
+        present_wait_checked();
     }
     #[cfg(windows)]
     crate::framelog::add(crate::framelog::T::PresentLineUs, presenting.elapsed().as_micros() as u64);
@@ -1483,7 +1640,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             earlier_still_held = REFUSED_HELD.load(Ordering::Relaxed),
             line_empty = REFUSED_EMPTY.load(Ordering::Relaxed),
             saved_or_listed = REFUSED_CAPTURED.load(Ordering::Relaxed),
-            wait_timed_out = REFUSED_TIMED_OUT.load(Ordering::Relaxed),
+            lines_stood = REFUSED_STOOD.load(Ordering::Relaxed),
             waits,
             wait_mean_us = PREV_WAIT_US.load(Ordering::Relaxed).checked_div(waits).unwrap_or(0),
             wait_max_us = PREV_WAIT_MAX_US.load(Ordering::Relaxed),
@@ -1735,25 +1892,48 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
 
+    /// `VICTORY_PRESENT_WAIT_PREV=1`: the wait for the present before ends
+    /// when that one is shown (the present goes behind the line) or when no
+    /// pass over the lines is under way with it still held (the lines stand:
+    /// the old way), and at nothing else.
     #[cfg(windows)]
     #[test]
-    fn a_wait_for_no_held_present_ends_when_told_or_at_its_limit() {
-        use std::time::Duration;
+    fn a_wait_for_the_present_before_ends_when_it_is_shown_or_the_lines_stand() {
+        use std::time::{Duration, Instant};
         static TOLD: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
         static HELD: AtomicU64 = AtomicU64::new(0);
-        assert!(wait_for_none(&TOLD, &HELD, Duration::ZERO), "nothing held: no wait");
+        static PASS: AtomicBool = AtomicBool::new(true);
+        assert!(wait_for_none(&TOLD, &HELD, &PASS), "nothing held: no wait");
+        // Held, and nobody runs the lines: no wait either.
         HELD.store(1, Ordering::Relaxed);
-        let began = std::time::Instant::now();
-        assert!(!wait_for_none(&TOLD, &HELD, Duration::from_millis(30)), "still held at the limit");
-        assert!(began.elapsed() >= Duration::from_millis(30));
+        PASS.store(false, Ordering::Relaxed);
+        let began = Instant::now();
+        assert!(!wait_for_none(&TOLD, &HELD, &PASS), "the lines stand");
+        assert!(began.elapsed() < Duration::from_secs(5));
+        // Held, a pass under way: until the pass ends with it still held.
+        PASS.store(true, Ordering::Relaxed);
+        let ends = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(30));
+            // (Told with nothing changed: the waiter looks and stands on.)
+            tell_none(&TOLD);
+            std::thread::sleep(Duration::from_millis(30));
+            PASS.store(false, Ordering::Relaxed);
+            tell_none(&TOLD);
+        });
+        let began = Instant::now();
+        assert!(!wait_for_none(&TOLD, &HELD, &PASS), "the pass ended with the present before still held");
+        assert!(began.elapsed() >= Duration::from_millis(60), "not before the pass ended");
+        ends.join().unwrap();
+        // Held, a pass under way: until it is shown.
+        PASS.store(true, Ordering::Relaxed);
         let shows = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(30));
             HELD.fetch_sub(1, Ordering::Relaxed);
             tell_none(&TOLD);
         });
-        let began = std::time::Instant::now();
-        assert!(wait_for_none(&TOLD, &HELD, Duration::from_secs(20)), "shown: the wait ends");
-        assert!(began.elapsed() < Duration::from_secs(10), "and at once, not at the limit");
+        let began = Instant::now();
+        assert!(wait_for_none(&TOLD, &HELD, &PASS), "shown: the present goes behind the line");
+        assert!(began.elapsed() >= Duration::from_millis(30), "not before it was shown");
         shows.join().unwrap();
     }
 
