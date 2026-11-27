@@ -35,6 +35,20 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// With [`refresh_parts`]: for a page the refreshes hold only in part while `copied` has it as stale (never
+    /// taken whole, or taken before its last write), what was taken of it since: the asking that is current as
+    /// of, and the title addresses `[from, to)` taken, in order, no two touching ([`Shadow::take_part`]). Locked
+    /// inside `copied`'s lock where both are held.
+    parts: Mutex<BTreeMap<usize, (u64, Vec<(usize, usize)>)>>,
+    /// How many entries `parts` holds, read without its lock.
+    parts_held: std::sync::atomic::AtomicUsize,
+    /// With `VICTORY_MERGE_PARTS`: for a page a range shaders are writing holds only in part, what the look for the
+    /// title's bytes under those writes took of it ([`Shadow::merge_under_writes`]): the asking that is current
+    /// as of, and the title addresses looked at, as `parts` keeps a refresh's. A note of its own: what a refresh
+    /// holds of a page and what the look merged under shader writes are not the same claim about the copy.
+    looked: Mutex<BTreeMap<usize, (u64, Vec<(usize, usize)>)>>,
+    /// How many entries `looked` holds, read without its lock.
+    looked_held: std::sync::atomic::AtomicUsize,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -572,7 +586,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 };
                 let ranges = shadow.card.as_ref().map(|c| take_dirty(c, fetched, sent_as)).unwrap_or_default();
                 if !ranges.is_empty() {
-                    out.push((shadow, joined(ranges)));
+                    let ranges = joined(ranges);
+                    #[cfg(feature = "diagnostics")]
+                    census_add(shadow.id, 3, ranges.iter().map(|&(a, b)| (b - a) as u64).sum());
+                    out.push((shadow, ranges));
                 }
             }
             return out;
@@ -586,7 +603,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         };
         let ranges = shadow.card.as_ref().map(|c| take_dirty(c, fetched, sent_as)).unwrap_or_default();
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            let ranges = joined(ranges);
+            #[cfg(feature = "diagnostics")]
+            census_add(shadow.id, 3, ranges.iter().map(|&(a, b)| (b - a) as u64).sum());
+            out.push((shadow, ranges));
         }
         true
     });
@@ -2925,6 +2945,10 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            parts: Mutex::default(),
+            parts_held: std::sync::atomic::AtomicUsize::new(0),
+            looked: Mutex::default(),
+            looked_held: std::sync::atomic::AtomicUsize::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2999,6 +3023,11 @@ impl Shadow {
         // Dispatches declare the same ranges thousands of times.
         if pending.contains(&range) {
             return;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 4, 1);
+            census_add(self.id, 5, len as u64);
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
@@ -3110,6 +3139,11 @@ impl Shadow {
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let mut written = 0;
         let (from, to) = self.inside(address, len);
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 6, 1);
+            census_add(self.id, 7, to.saturating_sub(from) as u64);
+        }
         let start = self.start as usize;
         self.compared(from, to);
         if let Some(before) = &*snapshot
@@ -3373,6 +3407,21 @@ impl Shadow {
                     }
                 }
             }
+        }
+        // With `VICTORY_REFRESH_PARTS`: the same for the parts of the page the copy holds ([`Shadow::take_part`]).
+        // Parts that were current before the store hold what went into both, and are current as of the store.
+        if self.parts_held.load(Ordering::Relaxed) != 0
+            && let Some(note) = self.parts.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&page)
+            && note.0 >= before
+        {
+            note.0 = note.0.max(now);
+        }
+        // (And with `VICTORY_MERGE_PARTS` for what the look under flights noted of it: [`Shadow::looked`].)
+        if self.looked_held.load(Ordering::Relaxed) != 0
+            && let Some(note) = self.looked.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&page)
+            && note.0 >= before
+        {
+            note.0 = note.0.max(now);
         }
         if !others.is_empty() {
             OWN_WRITES[7].fetch_add(1, Ordering::Relaxed);
@@ -3762,6 +3811,35 @@ impl Shadow {
                 if named.is_some() {
                     MERGE_CHECK[0].fetch_add(1, Ordering::Relaxed);
                 }
+                // With `VICTORY_MERGE_PARTS`: a page the range holds only in part is never noted taken below. What
+                // the look took of it since its last write is noted instead ([`Shadow::looked`]), and only the rest
+                // is looked at; with `=check` all of it, and what is found in the noted part is held against the
+                // note. (`spans`: the stretches of title memory looked at.)
+                let whole = (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e;
+                let parts_mode = if whole || pieces.is_some() { 0 } else { merge_parts_mode() };
+                let (mut spans, mut spans_n) = ([(0usize, 0usize); 8], 0);
+                let (mut noted, mut noted_parts, mut write) = (0, Vec::new(), 0);
+                if parts_mode != 0 {
+                    write = written.binary_search_by_key(&page, |&(p, _)| p).map_or(0, |i| written[i].1);
+                    (noted, noted_parts) = self.looked_of(page, write);
+                    let (missing, kept) = parts_missing(&noted_parts, page_lo, page_hi, &mut spans);
+                    MERGE_PARTS[0].fetch_add(1, Ordering::Relaxed);
+                    MERGE_PARTS[if missing == 0 { 1 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+                    MERGE_PARTS[2].fetch_add(kept as u64, Ordering::Relaxed);
+                    MERGE_PARTS[4].fetch_add((page_hi - page_lo - kept) as u64, Ordering::Relaxed);
+                    if parts_mode == 1 {
+                        if missing == 0 {
+                            continue;
+                        }
+                        spans_n = missing;
+                    }
+                }
+                if spans_n == 0 {
+                    for &(first, past) in &stretches[..count] {
+                        spans[spans_n] = ((page * PAGE + first * KERNEL_PAGE).max(page_lo), (page * PAGE + past * KERNEL_PAGE).min(page_hi));
+                        spans_n += 1;
+                    }
+                }
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
                 // title memory is read until the title's bytes are in: with
@@ -3772,9 +3850,7 @@ impl Shadow {
                 // bytes for the title's. (Once a page, also by pieces.)
                 let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
                 let mut all_read = true;
-                for &(first, past) in &stretches[..count] {
-                    let lo = (page * PAGE + first * KERNEL_PAGE).max(page_lo);
-                    let hi = (page * PAGE + past * KERNEL_PAGE).min(page_hi);
+                for &(lo, hi) in &spans[..spans_n] {
                     if lo >= hi {
                         continue;
                     }
@@ -3796,6 +3872,9 @@ impl Shadow {
                         if let Some(mask) = named {
                             check_named(page, lo, &changed, mask, taken);
                         }
+                        if parts_mode == 2 && !noted_parts.is_empty() {
+                            self.check_looked(page, lo, &changed, &noted_parts, write);
+                        }
                         let runs = joined_over(changed, merge_gap());
                         if runs.len() > *runs_left {
                             MERGE_GAVE_UP[2].fetch_add(1, Ordering::Relaxed);
@@ -3807,6 +3886,8 @@ impl Shadow {
                             self.card_changed(at + r, at + r + m);
                             MERGED[1].fetch_add(1, Ordering::Relaxed);
                             MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            census_add(self.id, 2, m as u64);
                         }
                     } else {
                         let Some(snapshot) = before.as_mut() else {
@@ -3821,6 +3902,9 @@ impl Shadow {
                         if let Some(mask) = named {
                             check_named(page, lo, &changed, mask, taken);
                         }
+                        if parts_mode == 2 && !noted_parts.is_empty() {
+                            self.check_looked(page, lo, &changed, &noted_parts, write);
+                        }
                         for (r, m) in changed {
                             // SAFETY: inside the copy's mapping. The card may be
                             // writing the copy beside these bytes; they are
@@ -3829,11 +3913,19 @@ impl Shadow {
                             held[r..r + m].copy_from_slice(&title[r..r + m]);
                             MERGED[1].fetch_add(1, Ordering::Relaxed);
                             MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            census_add(self.id, 2, m as u64);
                         }
                     }
                 }
                 drop(before);
                 if !all_read {
+                    continue;
+                }
+                if parts_mode != 0 {
+                    // All of the range's part of the page is in the copy as of this asking, or of the page's last
+                    // write if that one is later (the rule of [`Shadow::take_part`]).
+                    self.looked_now(page, (page_lo, page_hi), noted.max(now).max(write), noted_parts);
                     continue;
                 }
                 // Taken, if the range holds all of the page that is in the
@@ -3852,6 +3944,76 @@ impl Shadow {
         false
     }
 
+    /// With `VICTORY_MERGE_PARTS`: the note of what the look under flights took of page `page`: its asking, and
+    /// the stretches it holds if the journal's last write of the page (`write`) is no later than that asking;
+    /// none if the page was found written since, or has no note.
+    fn looked_of(&self, page: usize, write: u64) -> (u64, Vec<(usize, usize)>) {
+        if self.looked_held.load(Ordering::Relaxed) == 0 {
+            return (0, Vec::new());
+        }
+        match self.looked.lock().unwrap_or_else(|e| e.into_inner()).get(&page) {
+            Some((noted, parts)) if write <= *noted => (*noted, parts.clone()),
+            Some((noted, _)) => (*noted, Vec::new()),
+            None => (0, Vec::new()),
+        }
+    }
+
+    /// With `VICTORY_MERGE_PARTS`: the look took `[a, b)` of page `page`, beside the stretches `parts` its note
+    /// held ([`Shadow::looked_of`]); all of them are current as of asking `through`.
+    fn looked_now(&self, page: usize, (a, b): (usize, usize), through: u64, mut parts: Vec<(usize, usize)>) {
+        parts_join(&mut parts, a, b);
+        if self.looked.lock().unwrap_or_else(|e| e.into_inner()).insert(page, (through, parts)).is_none() {
+            self.looked_held.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `VICTORY_MERGE_PARTS=check`: a look at title memory from `lo` on found the runs `changed` (offset, bytes)
+    /// to differ from what the copy held, and `noted` are the stretches of page `page` the switch would not have
+    /// looked at. A run that reaches into one of them is a write the title made since the note: explained if the
+    /// watch has yet to tell of it (the kernel holds one of its 4 KiB pages as written since it was last asked;
+    /// or the memory is a view and the guards do not hold its block clean; or the journal has noted the page
+    /// again since the look's list was read, `write` being what the list said), asked again a millisecond on as
+    /// [`Shadow::part_check`] does. Otherwise the switch would have left those bytes out of the copy: counted and
+    /// said.
+    fn check_looked(&self, page: usize, lo: usize, changed: &[(usize, usize)], noted: &[(usize, usize)], write: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const KERNEL_PAGE: usize = 4096;
+        MERGE_PARTS[5].fetch_add(1, Relaxed);
+        for &(r, m) in changed {
+            for &(pa, pb) in noted {
+                let (x, y) = ((lo + r).max(pa), (lo + r + m).min(pb));
+                if x >= y {
+                    continue;
+                }
+                let told = || {
+                    let kernel: Vec<Option<bool>> =
+                        (x / KERNEL_PAGE..y.div_ceil(KERNEL_PAGE)).map(|k| crate::watch::written_since(k * KERNEL_PAGE)).collect();
+                    kernel.contains(&Some(true)) || (kernel.contains(&None) && !crate::watch::clean(page)) || crate::watch::last_write(page) > write
+                };
+                let under_way = told() || {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    told()
+                };
+                if under_way {
+                    MERGE_PARTS[7].fetch_add(1, Relaxed);
+                    continue;
+                }
+                let n = MERGE_PARTS[6].fetch_add(1, Relaxed) + 1;
+                if n <= 8 || n.is_multiple_of(256) {
+                    tracing::warn!(
+                        "VICTORY_MERGE_PARTS=check: title bytes changed in a part of a page the switch would not have looked \
+                         at, and the watch has no write to tell of: copy {:#x}+{:#x}, {} bytes at {x:#x} in the noted part \
+                         {pa:#x}..{pb:#x} of page {:#x}; the journal's last write of the page {write}; {n} such so far",
+                        self.start,
+                        self.len,
+                        y - x,
+                        page * PAGE
+                    );
+                }
+            }
+        }
+    }
+
     /// At submission: copies what changed of `[address, address + len)`
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
@@ -3864,6 +4026,11 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 0, 1);
+            census_add(self.id, 1, (to - from) as u64);
         }
         let mut busy: Vec<(usize, usize)> = self
             .pending
@@ -3997,7 +4164,54 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        crate::watch::nothing_new(from, to, self.start as usize / PAGE, &copied)
+        let base = self.start as usize / PAGE;
+        if crate::watch::nothing_new(from, to, base, &copied) {
+            return true;
+        }
+        if !refresh_parts() || self.parts_held.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        // With `VICTORY_REFRESH_PARTS`: the range's first and last page, where the range holds only a part of them
+        // and that part is noted ([`Shadow::take_part`]), are asked about by the note's asking, as a page is by
+        // its own; the pages between by their own, as ever.
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (first, last) = (from / PAGE, (to - 1) / PAGE);
+        let (mut a, mut b) = (from, to);
+        {
+            let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            for page in [first, last] {
+                let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+                let (pa, pb) = (lo.max(from), hi.min(to));
+                // All of the page, or out of the question already (one page is both ends).
+                if (pa, pb) == (lo, hi) || pa < a || pb > b {
+                    continue;
+                }
+                let Some((noted, held)) = parts.get(&page) else {
+                    continue;
+                };
+                if !held.iter().any(|&(ha, hb)| ha <= pa && pb <= hb) {
+                    continue;
+                }
+                if !crate::watch::nothing_new(page * PAGE, (page + 1) * PAGE, page, &[*noted]) {
+                    return false;
+                }
+                // Held and current: out of the question about the pages' own notes.
+                if page == first {
+                    a = (page + 1) * PAGE;
+                }
+                if page == last {
+                    b = page * PAGE;
+                }
+            }
+        }
+        if (a, b) == (from, to) {
+            return false;
+        }
+        let same = a >= b || crate::watch::nothing_new(a, b, base, &copied);
+        if same {
+            REFRESH_PARTS[6].fetch_add(1, Ordering::Relaxed);
+        }
+        same
     }
 
     /// Diagnostic (`VICTORY_REFRESH_CHECK=1`; off by default): after a
@@ -4068,6 +4282,7 @@ impl Shadow {
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)], subs: &[(usize, u64, u64, u16)]) -> usize {
         const KERNEL_PAGE: usize = 4096;
         let narrow = !subs.is_empty() && crate::watch::dirty4k();
+        let parts = refresh_parts_mode();
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -4094,14 +4309,32 @@ impl Shadow {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-                if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
-                }
+                let (lo, hi) = ((page * PAGE).max(start), ((page + 1) * PAGE).min(end));
+                let whole = lo >= from && hi <= to;
                 // Only the 4 KiB pages written since the copy took the page: the asking before the last one that
                 // found it written came no later than the copy's taking.
                 let found = sub.filter(|&(before, _)| taken != 0 && before <= taken).map(|(_, bits)| bits);
                 if crate::watch::dirty4k_kept() {
                     crate::watch::dirty4k_count(found, narrow && found.is_some());
+                }
+                // With `VICTORY_REFRESH_PARTS`: the part is noted, and not taken again with nothing new
+                // ([`Shadow::take_part`]). Such a page is the range's first or its last.
+                if parts != 0 && !whole && !(narrow && found.is_some()) {
+                    if let Some(first) = run.take() {
+                        bytes += self.copy((first * PAGE).max(from), (page * PAGE).min(to));
+                    }
+                    bytes += self.take_part(page, (lo.max(from), hi.min(to)), (lo, hi), write, now, at, parts == 2);
+                    continue;
+                }
+                #[cfg(feature = "diagnostics")]
+                if taken != 0 && census() {
+                    self.census_again(page, from, to);
+                }
+                if whole {
+                    *at = now;
+                    if parts != 0 {
+                        self.part_done(page);
+                    }
                 }
                 if narrow && let Some(bits) = found {
                     if let Some(first) = run.take() {
@@ -4136,12 +4369,181 @@ impl Shadow {
         bytes
     }
 
+    /// With [`refresh_parts`], for [`Shadow::copy_stale`]: page `page` is stale and the refresh holds only `[a, b)`
+    /// of it, where `[lo, hi)` is the page within the copy. `write` is the journal's last write of the page (0:
+    /// none), `now` the refresh's asking, `stamp` the page's note in `copied` (whose lock the caller holds).
+    /// Returns the bytes copied.
+    ///
+    /// The page's note of parts ([`Shadow::parts`]) stands if the journal's last write of the page is no later
+    /// than the note's asking; else nothing of it does. What of `[a, b)` lies in a part noted is not copied, the
+    /// rest is, and `[a, b)` joins the parts (with those it touches, as one). All of them are then current as of
+    /// this asking, or of the page's last write if that one is later: it is in the journal, so whoever found it
+    /// had asked before these bytes are read, and the parts noted before have had nothing found written since.
+    /// When the parts are all of the page in the copy, the page is noted taken as of that asking.
+    ///
+    /// `check` (`VICTORY_REFRESH_PARTS=check`): all of `[a, b)` is copied as without the switch and the page is
+    /// never noted; what the switch would have left alone is held against title memory first
+    /// ([`Shadow::part_check`]).
+    #[allow(clippy::too_many_arguments)]
+    fn take_part(&self, page: usize, (a, b): (usize, usize), (lo, hi): (usize, usize), write: u64, now: u64, stamp: &mut u64, check: bool) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        if a >= b {
+            return 0;
+        }
+        REFRESH_PARTS[0].fetch_add(1, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let again = *stamp & !ECHO_BIT != 0 && census();
+        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let (noted, mut held) = match parts.get_mut(&page) {
+            Some(note) => {
+                let mut held = std::mem::take(&mut note.1);
+                // Found written since the note's asking: nothing of it stands.
+                if write > note.0 {
+                    held.clear();
+                }
+                (note.0, held)
+            }
+            None => (0, Vec::new()),
+        };
+        // What the note holds of `[a, b)` is left alone, what lies between is copied.
+        let (mut bytes, mut kept, mut at) = (0, 0, a);
+        let missing = |from: usize, to: usize, bytes: &mut usize| {
+            if from < to && !check {
+                #[cfg(feature = "diagnostics")]
+                if again {
+                    self.census_again(page, from, to);
+                }
+                *bytes += self.copy(from, to);
+            }
+        };
+        for &(pa, pb) in &held {
+            if pb <= at {
+                continue;
+            }
+            if pa >= b {
+                break;
+            }
+            missing(at, pa, &mut bytes);
+            let (ka, kb) = (pa.max(at), pb.min(b));
+            kept += kb - ka;
+            if check {
+                self.part_check(page, ka, kb, write, noted);
+            }
+            at = kb;
+        }
+        missing(at, b, &mut bytes);
+        if check {
+            bytes += self.copy(a, b);
+        }
+        // (With `check` the counts are of what the switch would have done.)
+        let fresh = (b - a) - kept;
+        REFRESH_PARTS[if fresh == 0 { 1 } else { 3 }].fetch_add(1, Relaxed);
+        REFRESH_PARTS[2].fetch_add(kept as u64, Relaxed);
+        REFRESH_PARTS[4].fetch_add(fresh as u64, Relaxed);
+        // `[a, b)` joins the parts: one with those it touches.
+        let (mut na, mut nb) = (a, b);
+        held.retain(|&(pa, pb)| {
+            let touches = pa <= b && a <= pb;
+            if touches {
+                (na, nb) = (na.min(pa), nb.max(pb));
+            }
+            !touches
+        });
+        if held.len() >= PARTS_MOST {
+            held.clear();
+        }
+        held.insert(held.partition_point(|&(pa, _)| pa < na), (na, nb));
+        let through = noted.max(now).max(write);
+        if !check && held[..] == [(lo, hi)] {
+            // All of the page that is in the copy: taken, as a refresh of the whole page notes it.
+            *stamp = through;
+            if parts.remove(&page).is_some() {
+                self.parts_held.fetch_sub(1, Relaxed);
+            }
+            REFRESH_PARTS[5].fetch_add(1, Relaxed);
+        } else if parts.insert(page, (through, held)).is_none() {
+            self.parts_held.fetch_add(1, Relaxed);
+        }
+        bytes
+    }
+
+    /// A refresh took page `page` whole: its note of parts, if it has one, goes ([`Shadow::take_part`]). Under
+    /// the lock of `copied`.
+    fn part_done(&self, page: usize) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.parts_held.load(Relaxed) != 0 && self.parts.lock().unwrap_or_else(|e| e.into_inner()).remove(&page).is_some() {
+            self.parts_held.fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// `VICTORY_REFRESH_PARTS=check`: `[a, b)` of page `page` is held by the page's note of parts (current as of
+    /// asking `noted`), and with the switch on the refresh would not copy it. Title memory there is read and held
+    /// against the copy. If they differ, a write the watch has yet to tell of explains it: the kernel holds one of
+    /// the part's 4 KiB pages as written since it was last asked, or the memory is a view and the guards do not
+    /// hold its block clean, or the journal has noted the page again since the refresh's list was read (`write`
+    /// is what the list said). That write makes the part stale at the asking that finds it, with the switch too.
+    /// A difference with none of those, a millisecond on too, is a part the switch would have left stale: counted
+    /// and said.
+    ///
+    /// Not read: a copy in a GPU upload heap or in place (no CPU side to read at speed).
+    fn part_check(&self, page: usize, a: usize, b: usize, write: u64, noted: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        const KERNEL_PAGE: usize = 4096;
+        if self.uploaded != 0 || self.place.is_some() {
+            return;
+        }
+        let start = self.start as usize;
+        let mut title = vec![0u8; b - a];
+        if !crate::host::read_into(a as *const u8, &mut title) {
+            return;
+        }
+        REFRESH_PARTS[7].fetch_add(1, Relaxed);
+        // SAFETY: inside the copy's mapping, read only; a refresh's range is free of shader writes.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(a - start).cast_const(), b - a) };
+        if title[..] == *held {
+            return;
+        }
+        let told = || {
+            let kernel: Vec<Option<bool>> =
+                (a / KERNEL_PAGE..b.div_ceil(KERNEL_PAGE)).map(|k| crate::watch::written_since(k * KERNEL_PAGE)).collect();
+            kernel.contains(&Some(true)) || (kernel.contains(&None) && !crate::watch::clean(page)) || crate::watch::last_write(page) > write
+        };
+        // Asked once more a millisecond on before it counts: a store of ours through a view of our own (another
+        // copy's shader writes landing in this memory) is in title memory a moment before the journal hears of it
+        // (`Shadow::put_back_own`: the store, then `crate::watch::wrote_own`).
+        let under_way = told() || {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            told()
+        };
+        if under_way {
+            REFRESH_PARTS[9].fetch_add(1, Relaxed);
+            return;
+        }
+        let n = REFRESH_PARTS[8].fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n.is_multiple_of(256) {
+            let differing = title.iter().zip(held).filter(|(t, h)| t != h).count();
+            let first = title.iter().zip(held).position(|(t, h)| t != h).unwrap_or(0);
+            tracing::warn!(
+                "VICTORY_REFRESH_PARTS=check: a part the switch would not have copied again is not what title memory holds, \
+                 and the watch has no write to tell of: copy {:#x}+{:#x}, part {a:#x}..{b:#x} of page {:#x}, {differing} bytes \
+                 differ, the first at {:#x}; the journal's last write of the page {write}, the part's note {noted}; {n} such \
+                 so far",
+                self.start,
+                self.len,
+                page * PAGE,
+                a + first
+            );
+        }
+    }
+
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
         #[cfg(feature = "diagnostics")]
         let _reads_as = crate::backreads::reading_as(crate::backreads::REFRESH, self.id);
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        #[cfg(feature = "diagnostics")]
+        census_add(self.id, 2, to.saturating_sub(from) as u64);
         if self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
             return to - from;
         }
@@ -4352,6 +4754,11 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 6, 1);
+            census_add(self.id, 7, gpu.len() as u64);
+        }
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -4420,6 +4827,11 @@ impl Shadow {
         };
         if at + gpu.len() > self.len as usize {
             return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            census_add(self.id, 6, 1);
+            census_add(self.id, 7, gpu.len() as u64);
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
@@ -4551,6 +4963,247 @@ impl Shadow {
     }
 }
 
+/// `VICTORY_MERGE_PARTS=1` (off by default): the look for the title's bytes under flights' shader writes
+/// ([`Shadow::merge_under_writes`]) notes what it took of a page its range holds only in part, and does not look
+/// at that again while the journal has nothing newer of the page.
+///
+/// The look notes a page taken only if the range shaders are writing holds all of the page that is in the copy;
+/// "else the rest of it is the refresh's ... and the page is looked at again". Ranges shaders write begin and end
+/// anywhere, so their first and last page are mostly held in part, and such a page, once the title wrote it, was
+/// read and compared again at every submission for as long as the range stayed with the shaders: 8 submissions a
+/// frame in the cell, where the title writes a place once a frame at most. skp has the look at 6.35 ms a frame of
+/// the submitting thread for about 150 pages.
+///
+/// With the switch the copy notes what the look took of such a page and the asking that is current as of
+/// (`Shadow::looked`, kept as [`refresh_parts`] keeps a refresh's parts and by the same rule): the next look
+/// reads only what is not noted, and nothing if the journal's last write of the page is no later than the note's
+/// asking. Whole pages go as before, and so does a page `VICTORY_MERGE_PIECES` names 4 KiB pages for.
+///
+/// `VICTORY_MERGE_PARTS=check` looks at everything as without the switch and keeps the same notes: a byte the
+/// look finds changed in a part the switch would not have looked at, with no write the watch has yet to tell of,
+/// is a write the switch would have left out of the copy: counted and said ([`Shadow::check_looked`]).
+///
+/// 0 off, 1 on, 2 check.
+fn merge_parts_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MERGE_PARTS.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_MERGE_PARTS").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "the look for title bytes under flights' shader writes notes what it took of a page it holds in part and \
+                 does not look at it again with nothing new (VICTORY_MERGE_PARTS=1)"
+            ),
+            2 => tracing::info!(
+                "the look for title bytes under flights' shader writes looks at everything as ever and checks that it finds \
+                 nothing changed where it would not have looked (VICTORY_MERGE_PARTS=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_MERGE_PARTS` (0 off, 1 on, 2 check), for its thread only.
+    pub(crate) static TEST_MERGE_PARTS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_MERGE_PARTS`, since the last line (0 to 4) or since the start (5 to 7): 0 stale pages the look held
+/// only in part; 1 those it did not look at at all (all noted); 2 the bytes noted and left alone (of 1 and 3); 3
+/// those it looked at; 4 the bytes it looked at; 5 with `=check`, looks over a part that was noted; 6 runs of
+/// bytes those found changed inside what was noted with no write the watch had yet to tell of; 7 with such a
+/// write.
+static MERGE_PARTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// With the frame-rate lines: what `VICTORY_MERGE_PARTS` did per frame over `frames`, and what `=check` found.
+pub(crate) fn merge_parts_line(frames: f64) {
+    let mode = merge_parts_mode();
+    if mode == 0 {
+        return;
+    }
+    let [met, skipped, kept, looked, read] = [0, 1, 2, 3, 4].map(|i| MERGE_PARTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [checked, missed, racing] = [5, 6, 7].map(|i| MERGE_PARTS[i].load(Ordering::Relaxed));
+    if mode == 2 {
+        tracing::info!(
+            "the look under flights' parts of stale pages per frame (VICTORY_MERGE_PARTS=check: all looked at as ever): \
+             {met:.0} stale pages held only in part; {skipped:.0} of them the switch would not have looked at, {looked:.0} it \
+             would ({:.2} MB), {:.2} MB in all left alone; since the start: {checked} looks over a noted part, {missed} \
+             runs of bytes found changed in one with no write the watch had yet to tell of (must be 0), {racing} with \
+             such a write",
+            read / 1e6,
+            kept / 1e6
+        );
+    } else {
+        tracing::info!(
+            "the look under flights' parts of stale pages per frame (VICTORY_MERGE_PARTS=1): {met:.0} stale pages held \
+             only in part; {skipped:.0} of them not looked at, {looked:.0} looked at ({:.2} MB), {:.2} MB in all noted and \
+             left alone",
+            read / 1e6,
+            kept / 1e6
+        );
+    }
+}
+
+/// The stretches of `[a, b)` that none of `held` holds (`held`: in order, none touching, [`PARTS_MOST`] at most),
+/// put into `out`: how many, and the bytes of `[a, b)` that `held` does hold.
+fn parts_missing(held: &[(usize, usize)], a: usize, b: usize, out: &mut [(usize, usize); 8]) -> (usize, usize) {
+    let (mut n, mut kept, mut at) = (0, 0, a);
+    for &(pa, pb) in held {
+        if pb <= at {
+            continue;
+        }
+        if pa >= b {
+            break;
+        }
+        if pa > at {
+            out[n] = (at, pa);
+            n += 1;
+        }
+        kept += pb.min(b) - pa.max(at);
+        at = pb.min(b);
+    }
+    if at < b {
+        out[n] = (at, b);
+        n += 1;
+    }
+    (n, kept)
+}
+
+/// `[a, b)` joins `held`: one stretch with those it touches, the others as they were, in order. With one more
+/// than [`PARTS_MOST`] it alone stays.
+fn parts_join(held: &mut Vec<(usize, usize)>, a: usize, b: usize) {
+    let (mut na, mut nb) = (a, b);
+    held.retain(|&(pa, pb)| {
+        let touches = pa <= b && a <= pb;
+        if touches {
+            (na, nb) = (na.min(pa), nb.max(pb));
+        }
+        !touches
+    });
+    if held.len() >= PARTS_MOST {
+        held.clear();
+    }
+    held.insert(held.partition_point(|&(pa, _)| pa < na), (na, nb));
+}
+
+/// Whether a refresh notes the part it takes of a stale page, and does not take that part again while the journal
+/// has nothing newer of the page (`VICTORY_REFRESH_PARTS=1`; off by default).
+///
+/// A copy notes when it took each 64 KiB page, and a refresh notes a page only if its range holds all of the page
+/// that is in the copy. A submission's refresh of a copy is one range, from the lowest address its lists read to
+/// the highest, and around ranges shaders are writing it is the gaps between them: its first and last page are
+/// mostly held in part. Such a page, once written (or never taken whole), stayed stale, and its part was copied
+/// in again at every refresh, sent up to the card and hashed there, with nothing new in it. The census of the
+/// cell (fxnext\cen, c35 with the stack, 2,712 frames): of 1,710 pages a frame brought in that their copy had
+/// taken before, 1,170 (45 of the 89 MB brought in) held just what the copy already had; outside four buffers
+/// that read their own shader writes back, those pages were 29 KiB each on average, parts of pages. A page never
+/// taken whole is not even in that count.
+///
+/// With the switch the copy notes, for such a page, what it took of it and the asking that is current as of
+/// (`Shadow::parts`). The next refresh of the part copies nothing if the journal's last write of the page is no
+/// later than that asking; a refresh of more of the page copies what is missing; when the parts are all of the
+/// page in the copy, the page is noted taken and the entry goes. The rule is the pages' own ([`page_stale`]):
+/// bytes read after an asking are current until a later asking finds the page written.
+///
+/// `VICTORY_REFRESH_PARTS=check` copies every part as without the switch and keeps the same notes. Where the
+/// switch would have copied nothing, title memory is read and held against the copy first. A difference with no
+/// write the watch has yet to tell of (the kernel holds none of its 4 KiB pages as written, the guards hold its
+/// block clean, and the journal has noted nothing since) is a part the switch would have left stale: counted and
+/// said ([`Shadow::part_check`]). For a run of the title before `=1` is trusted.
+pub(crate) fn refresh_parts() -> bool {
+    refresh_parts_mode() == 1
+}
+
+/// Whether the parts are noted at all (`=1` or `=check`): the journal's list for a refresh then names the pages
+/// the copy never took whole too (`crate::watch::newer`), for their parts' notes to be held against.
+pub(crate) fn refresh_parts_kept() -> bool {
+    refresh_parts_mode() != 0
+}
+
+/// `VICTORY_REFRESH_PARTS`: 0 off, 1 on, 2 check ([`refresh_parts`]).
+fn refresh_parts_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_REFRESH_PARTS.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_REFRESH_PARTS").as_deref() {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "a refresh notes the part it takes of a stale page and does not take it again with nothing new (VICTORY_REFRESH_PARTS=1)"
+            ),
+            2 => tracing::info!(
+                "refreshes copy the parts of stale pages as ever and check that the parts they would not have copied again \
+                 are what title memory holds (VICTORY_REFRESH_PARTS=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_REFRESH_PARTS` (0 off, 1 on, 2 check), for its thread only.
+    pub(crate) static TEST_REFRESH_PARTS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`refresh_parts`], since the last line (0 to 6) or since the start (7 to 9): 0 stale pages a refresh held only
+/// in part; 1 those whose part was held already, nothing copied; 2 the bytes held already (of 1 and 3); 3 those
+/// that had bytes copied; 4 the bytes copied; 5 pages whose parts came to all of the page (noted taken); 6
+/// refreshes that copied nothing, known before asking only by a part's note; 7 parts held against title memory
+/// (`=check`); 8 of them not what title memory held, with no write the watch had yet to tell of; 9 with such a
+/// write.
+static REFRESH_PARTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+/// The most parts noted of one page ([`Shadow::take_part`]); one more and the page's note starts again.
+const PARTS_MOST: usize = 6;
+
+/// With the frame-rate lines: what [`refresh_parts`] did per frame over `frames`.
+pub(crate) fn refresh_parts_line(frames: f64) {
+    let mode = refresh_parts_mode();
+    if mode == 0 {
+        return;
+    }
+    let [met, held, held_bytes, taken, taken_bytes, whole, quick] =
+        [0, 1, 2, 3, 4, 5, 6].map(|i| REFRESH_PARTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [checked, stale, racing] = [7, 8, 9].map(|i| REFRESH_PARTS[i].load(Ordering::Relaxed));
+    if mode == 2 {
+        tracing::info!(
+            "refreshes' parts of stale pages per frame (VICTORY_REFRESH_PARTS=check: all copied as ever): {met:.0} stale \
+             pages held only in part; of {held:.0} the switch would have copied nothing and of {taken:.0} it would have \
+             copied {:.2} MB, {:.2} MB in all left alone; since the start: {checked} parts held against title memory, \
+             {stale} of them not what it held with no write the watch had yet to tell of (must be 0), {racing} more with \
+             such a write",
+            taken_bytes / 1e6,
+            held_bytes / 1e6
+        );
+    } else {
+        tracing::info!(
+            "refreshes' parts of stale pages per frame (VICTORY_REFRESH_PARTS=1): {met:.0} stale pages held only in part; \
+             of {held:.0} nothing was copied and of {taken:.0} {:.2} MB, {:.2} MB in all held already and left alone; \
+             {whole:.0} came to all of their page and were noted taken; {quick:.0} refreshes copied nothing, known before \
+             asking by a part's note",
+            taken_bytes / 1e6,
+            held_bytes / 1e6
+        );
+    }
+}
+
 /// In a page's stamp (`Shadow::copied`): the page is current as long as the
 /// journal's last write of it is exactly the asking in the other bits
 /// ([`Shadow::write_back_quiet`]).
@@ -4646,6 +5299,10 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    #[cfg(feature = "diagnostics")]
+    if census() {
+        CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
+    }
     let mut map = buffers();
     tables_changed();
     map.remove(&(start, resource));
@@ -4914,6 +5571,299 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
 /// `address`, the nearest whose end reaches `end`.
 fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Option<(u64, usize)> {
     map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
+}
+
+/// `VICTORY_COPY_CENSUS=1` (diagnostics; off by default): each host copy's traffic is counted and said with the
+/// frame-rate lines ([`census_line`]): how often it is refreshed and for how much title memory, the bytes those
+/// refreshes bring in, the bytes sent to its card side, the shader writes declared on it and the pieces fetched
+/// back. To see which copies the cost of keeping copies in step with title memory is for, and how much of it is in
+/// copies shaders never write (`PORTPort/face/DESIGN_memory_layer.md`, stage 0). Counts only: nothing a refresh, a
+/// send or a copy-back does changes; each count takes one lock of its own, so not for a timed run.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CENSUS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    /// A test's choice for [`census`], for its thread only.
+    static TEST_CENSUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// The census's counts by copy ([`Shadow::id`]) since the last line: 0 refreshes; 1 the bytes of title memory they
+/// asked about; 2 the bytes they (and the merge under flights) brought into the copy, whole 64 KiB pages for a
+/// refresh; 3 bytes sent to the card's side; 4 ranges declared as written by shaders; 5 their bytes; 6 pieces
+/// fetched back from the card (or ranges compared on the CPU); 7 their bytes; 8 pages a refresh brought in that the
+/// copy had taken before; 9 those of them where title memory held just what the copy already had; 10 those of 9 with
+/// a 4 KiB page of zeros; 11 the bytes of 9 ([`Shadow::census_again`]).
+#[cfg(feature = "diagnostics")]
+static CENSUS: Mutex<BTreeMap<u64, [u64; 12]>> = Mutex::new(BTreeMap::new());
+
+/// For the census: title buffers by (start, resource) that the title made with unordered access (true) or without,
+/// told by `crate::resource` when it registers one.
+#[cfg(feature = "diagnostics")]
+static CENSUS_MADE: Mutex<BTreeMap<(u64, usize), bool>> = Mutex::new(BTreeMap::new());
+
+#[cfg(feature = "diagnostics")]
+impl Shadow {
+    /// The census ([`census`]): a refresh of `[from, to)` brings in page `page`, which the copy had taken before.
+    /// Counted, with whether title memory there holds just what the copy already has (the page is then copied for
+    /// nothing), and if so whether one of its 4 KiB pages is all zeros. That is what a page made by the refresh's
+    /// own read looks like: a 4 KiB page nothing ever touched is created by the first read of it, and the kernel's
+    /// write watch then has it as written at the next asking, which brings its 64 KiB page in once more.
+    ///
+    /// Read without the lock of the copy's CPU side (the caller holds the lock of the copy's notes): a landing may
+    /// write the copy meanwhile, and such a page then counts as changed. A copy in a GPU upload heap is not read
+    /// (that runs at tens of MB a second): its pages are only counted.
+    fn census_again(&self, page: usize, from: usize, to: usize) {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (a, b) = ((page * PAGE).max(from).max(start), ((page + 1) * PAGE).min(to).min(end));
+        if a >= b {
+            return;
+        }
+        census_add(self.id, 8, 1);
+        if self.uploaded != 0 || self.place.is_some() {
+            return;
+        }
+        let mut title = vec![0u8; b - a];
+        if !crate::host::read_into(a as *const u8, &mut title) {
+            return;
+        }
+        // SAFETY: inside the copy's mapping, read only.
+        let held = unsafe { std::slice::from_raw_parts(self.data.add(a - start), b - a) };
+        if title[..] != *held {
+            return;
+        }
+        census_add(self.id, 9, 1);
+        census_add(self.id, 11, (b - a) as u64);
+        if title.chunks(4096).any(|piece| piece.iter().all(|&byte| byte == 0)) {
+            census_add(self.id, 10, 1);
+        }
+    }
+}
+
+/// `n` more of count `what` of [`CENSUS`] for the copy numbered `id`.
+#[cfg(feature = "diagnostics")]
+fn census_add(id: u64, what: usize, n: u64) {
+    if census() {
+        CENSUS.lock().unwrap_or_else(|e| e.into_inner()).entry(id).or_default()[what] += n;
+    }
+}
+
+/// For the census: the title buffer registered as (`start`, `resource`) was made with unordered access, or not.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_made(resource: usize, start: u64, unordered: bool) {
+    if census() {
+        CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).insert((start, resource), unordered);
+    }
+}
+
+/// The census's rows, the counts taken: for each live copy its start, its length, what it is (1 a window outside
+/// buffers, 2 in the card's memory, 4 in a GPU upload heap, 8 in place, 16 a buffer made with unordered access, 32
+/// one made without) and its counts ([`CENSUS`]).
+#[cfg(feature = "diagnostics")]
+fn census_rows() -> Vec<(u64, u64, u32, [u64; 12])> {
+    let counts = std::mem::take(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    let made = CENSUS_MADE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let row = |shadow: &Arc<Shadow>, unordered: Option<bool>| {
+        let kind = u32::from(shadow.window)
+            | u32::from(shadow.card.is_some()) << 1
+            | u32::from(shadow.uploaded != 0) << 2
+            | u32::from(shadow.place.is_some()) << 3
+            | match unordered {
+                Some(true) => 16,
+                Some(false) => 32,
+                None => 0,
+            };
+        (shadow.start, shadow.len, kind, counts.get(&shadow.id).copied().unwrap_or_default())
+    };
+    let mut rows: Vec<_> = buffers_read()
+        .iter()
+        .filter_map(|(key, entry)| entry.shadow.as_ref().map(|shadow| row(shadow, made.get(key).copied())))
+        .collect();
+    rows.extend(LOOSE.lock().unwrap_or_else(|e| e.into_inner()).values().map(|shadow| row(shadow, None)));
+    rows
+}
+
+/// With the frame-rate lines and [`census`]: the copies' traffic per frame over `frames`, all of them together and
+/// the thirty that brought in most.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn census_line(frames: f64) {
+    if !census() {
+        return;
+    }
+    let mut rows = census_rows();
+    let mb = |n: u64| n as f64 / (1 << 20) as f64 / frames;
+    let per = |n: u64| n as f64 / frames;
+    let mut all = [0u64; 12];
+    for row in &rows {
+        for (sum, n) in all.iter_mut().zip(row.3) {
+            *sum += n;
+        }
+    }
+    // The bytes brought in, by what their copy is.
+    let brought = |of: &dyn Fn(u32, &[u64; 12]) -> bool| rows.iter().filter(|r| of(r.2, &r.3)).map(|r| r.3[2]).sum::<u64>();
+    let share = |n: u64| if all[2] > 0 { 100.0 * n as f64 / all[2] as f64 } else { 0.0 };
+    let unwritten = brought(&|_, c| c[4] == 0 && c[6] == 0);
+    let without = brought(&|kind, _| kind & 32 != 0);
+    let with = brought(&|kind, _| kind & 16 != 0);
+    let windows = brought(&|kind, _| kind & 1 != 0);
+    tracing::info!(
+        "the copy census per frame (VICTORY_COPY_CENSUS=1, {frames:.0} frames): {} copies, {} of them in the card's memory, {} \
+         windows; {:.0} refreshes asked about {:.0} MB and brought in {:.1} MB (whole 64 KiB pages), {:.1} MB sent up; shader \
+         writes declared {:.0} times, {:.0} pieces fetched back ({:.1} MB). Of the bytes brought in: {:.1} MB ({:.0} %) in copies \
+         with no shader write declared and nothing fetched in these frames; by how the title made the buffer, {:.1} MB ({:.0} %) \
+         without unordered access, {:.1} MB ({:.0} %) with it, {:.1} MB ({:.0} %) in windows outside buffers. Pages \
+         brought in that their copy had taken before: {:.0} a frame; {:.0} of them ({:.2} MB) held just what the copy \
+         already had, {:.0} of those with a 4 KiB page of zeros (what a page made by the refresh's own read looks like)",
+        rows.len(),
+        rows.iter().filter(|r| r.2 & 2 != 0).count(),
+        rows.iter().filter(|r| r.2 & 1 != 0).count(),
+        per(all[0]),
+        mb(all[1]),
+        mb(all[2]),
+        mb(all[3]),
+        per(all[4]),
+        per(all[6]),
+        mb(all[7]),
+        mb(unwritten),
+        share(unwritten),
+        mb(without),
+        share(without),
+        mb(with),
+        share(with),
+        mb(windows),
+        share(windows),
+        per(all[8]),
+        per(all[9]),
+        mb(all[11]),
+        per(all[10]),
+    );
+    rows.sort_by(|a, b| b.3[2].cmp(&a.3[2]).then(b.3[3].cmp(&a.3[3])).then(a.0.cmp(&b.0)));
+    for (start, len, kind, c) in rows.iter().take(30).filter(|r| r.3.iter().any(|&n| n != 0)) {
+        tracing::info!(
+            "  census {start:#x}+{len:#x} ({}{}{}): brought in {:.2} MB in {:.1} refreshes of {:.0} MB, sent up {:.2} MB; shader \
+             writes declared {:.1} times ({:.0} MB), {:.1} pieces fetched back ({:.2} MB); {:.1} pages brought in again, \
+             {:.1} of them with nothing new ({:.1} with a 4 KiB page of zeros)",
+            if kind & 1 != 0 { "a window" } else { "a buffer" },
+            if kind & 8 != 0 {
+                ", in place"
+            } else if kind & 4 != 0 {
+                ", in a GPU upload heap"
+            } else if kind & 2 != 0 {
+                ", in the card's memory"
+            } else {
+                ", in the PC's memory"
+            },
+            if kind & 16 != 0 {
+                ", made with unordered access"
+            } else if kind & 32 != 0 {
+                ", made without unordered access"
+            } else {
+                ""
+            },
+            mb(c[2]),
+            per(c[0]),
+            mb(c[1]),
+            mb(c[3]),
+            per(c[4]),
+            mb(c[5]),
+            per(c[6]),
+            mb(c[7]),
+            per(c[8]),
+            per(c[9]),
+            per(c[10]),
+        );
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod census_tests {
+    use super::{PAGE, TEST_CENSUS, census_made, census_rows, find, register, take_snapshots, unregister};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// `VICTORY_COPY_CENSUS`: a copy's refreshes, the bytes they bring in and the shader writes declared on it are
+    /// counted for that copy, with how the title made its buffer, and the counts are taken by the line.
+    #[test]
+    fn a_copys_traffic_is_counted_for_it() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        TEST_CENSUS.set(Some(true));
+        let len = 4 * PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        // (Every byte written first, as title memory in use is: a 4 KiB page nothing ever touched is made by the
+        // refresh's own read, and the kernel's write watch then has it as written at the next asking, so its 64
+        // KiB page would be brought in a second time.)
+        // SAFETY: committed memory of ours, `len` bytes.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 7, len) };
+        register(p, p as u64, len as u64);
+        census_made(p, p as u64, false);
+        let shadow = find(p as u64, len as u64).expect("a host copy");
+        let mine = |rows: Vec<(u64, u64, u32, [u64; 12])>| rows.into_iter().find(|r| r.0 == p as u64).expect("the copy's row");
+        // (Whatever other tests' copies counted before is taken here.)
+        census_rows();
+        assert_eq!(shadow.update(p, len), len);
+        // SAFETY: committed memory of ours.
+        unsafe { ((p + PAGE + 9) as *mut u8).write(1) };
+        assert_eq!(shadow.update(p, len), PAGE);
+        assert_eq!(shadow.update(p + PAGE, PAGE), 0);
+        shadow.writing(p + 2 * PAGE, PAGE);
+        shadow.writing(p + 2 * PAGE, PAGE);
+        // (The snapshot the declaration asked for is taken now: none is left pointing at this copy.)
+        take_snapshots();
+        let row = mine(census_rows());
+        assert_eq!((row.1, row.2 & 1, row.2 & 48), (len as u64, 0, 32), "a buffer, made without unordered access");
+        assert_eq!(row.3[0], 3, "refreshes");
+        assert_eq!(row.3[1], (2 * len + PAGE) as u64, "bytes asked about");
+        assert_eq!(row.3[2], (len + PAGE) as u64, "bytes brought in");
+        assert_eq!((row.3[4], row.3[5]), (1, PAGE as u64), "a range declared once, however often it is named");
+        assert_eq!((row.3[8], row.3[9], row.3[10]), (1, 0, 0), "one page brought in again, with new bytes");
+        assert_eq!(mine(census_rows()).3, [0; 12], "taken by the line before");
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        // The case the last three counts are for: memory of which only one byte in each 64 KiB page was ever
+        // written. The first refresh's read makes the other 4 KiB pages, the write watch then has them as written,
+        // and the next refresh brings every page in again, with nothing new in any.
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        for page in 0..4 {
+            // SAFETY: committed memory of ours.
+            unsafe { ((p + page * PAGE) as *mut u8).write(7) };
+        }
+        register(p, p as u64, len as u64);
+        let shadow = find(p as u64, len as u64).expect("a host copy");
+        let mine = |rows: Vec<(u64, u64, u32, [u64; 12])>| rows.into_iter().find(|r| r.0 == p as u64).expect("the copy's row");
+        assert_eq!(shadow.update(p, len), len);
+        assert_eq!(mine(census_rows()).3[8], 0, "the first taking is not a second one");
+        let again = shadow.update(p, len);
+        let row = mine(census_rows());
+        // (Counted as it is found: if a Windows to come no longer has such pages as written, nothing is brought in.)
+        assert_eq!(row.3[8] as usize * PAGE, again, "every page brought in again is counted");
+        assert_eq!((row.3[9], row.3[10], row.3[11] as usize), (row.3[8], row.3[8], again), "all with nothing new, and zeros in each");
+        eprintln!("pages made by the refresh's own read and brought in again: {} of 4", row.3[8]);
+        assert_eq!(shadow.update(p, len), 0, "once only");
+        TEST_CENSUS.set(None);
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -5931,4 +6881,369 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(all(test, windows))]
+mod parts_tests {
+    use super::{PAGE, REFRESH_PARTS, Shadow, TEST_REFRESH_PARTS, find, register, unregister};
+    use crate::watch::{TEST_JOURNAL_TABLES, TEST_LIGHT};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const LEN: usize = 4 * PAGE;
+
+    /// Four write-watched pages of title memory, every byte written (a page nothing ever touched is made by the
+    /// first read of it and then counts as written), and their host copy.
+    fn title() -> (usize, Arc<Shadow>) {
+        // SAFETY: a fresh write-watched allocation, freed by `done`.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: committed memory of ours, `LEN` bytes.
+        unsafe { std::ptr::write_bytes(p as *mut u8, 7, LEN) };
+        register(p, p as u64, LEN as u64);
+        (p, find(p as u64, LEN as u64).expect("a host copy"))
+    }
+
+    fn done(p: usize, shadow: Arc<Shadow>) {
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    fn write(at: usize, byte: u8) {
+        // SAFETY: committed memory of a test's allocation.
+        unsafe { (at as *mut u8).write(byte) };
+    }
+
+    /// The copy's byte for title address `at`.
+    fn held(shadow: &Shadow, p: usize, at: usize) -> u8 {
+        // SAFETY: inside the copy's mapping.
+        unsafe { *shadow.data.add(at - p) }
+    }
+
+    /// Without the switch a stale page held in part is copied in again at every refresh; with it once, then what
+    /// is missing of a wider part, then again after a write; parts join, and those that come to all of a page
+    /// note it taken. The same by the journal's tree, by its tables, and with the tables held against the tree.
+    #[test]
+    fn a_part_taken_of_a_stale_page_is_not_taken_again() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let differing = || [3, 4, 5].map(|i| crate::watch::JOURNAL_TABLES[i].load(Relaxed));
+        let before = differing();
+        for tables in [0, 1, 2] {
+            TEST_JOURNAL_TABLES.set(Some(tables));
+            // As ever.
+            TEST_REFRESH_PARTS.set(Some(0));
+            let (p, shadow) = title();
+            assert_eq!(shadow.update(p, LEN), LEN);
+            write(p + PAGE + 200, 1);
+            for _ in 0..3 {
+                assert_eq!(shadow.update(p + PAGE + 100, 1000), 1000, "without the switch: at every refresh");
+            }
+            done(p, shadow);
+            // With the switch.
+            TEST_REFRESH_PARTS.set(Some(1));
+            let (p, shadow) = title();
+            let p1 = p + PAGE;
+            assert_eq!(shadow.update(p, LEN), LEN);
+            write(p1 + 200, 1);
+            assert_eq!(shadow.update(p1 + 100, 1000), 1000, "the first refresh after the write");
+            assert_eq!(held(&shadow, p, p1 + 200), 1);
+            assert_eq!(shadow.update(p1 + 100, 1000), 0, "held already");
+            assert_eq!(shadow.update(p1 + 50, 2000), 50 + 950, "what is missing on both sides");
+            assert_eq!(shadow.update(p1 + 50, 2000), 0);
+            assert_eq!(shadow.update(p1 + 500, 100), 0, "inside the part");
+            write(p1 + 300, 2);
+            assert_eq!(shadow.update(p1 + 50, 2000), 2000, "written since: nothing of the note stands");
+            assert_eq!(held(&shadow, p, p1 + 300), 2);
+            assert_eq!(shadow.update(p1 + 50, 2000), 0);
+            // A second part of the page, apart from the first.
+            assert_eq!(shadow.update(p1 + 0x8000, 0x100), 0x100);
+            assert_eq!(shadow.update(p1 + 0x8000, 0x100), 0);
+            assert_eq!(shadow.update(p1 + 50, 2000), 0, "the first part is still noted");
+            assert_eq!(shadow.parts_held.load(Relaxed), 1);
+            // The page whole: noted taken, its note of parts gone.
+            assert_eq!(shadow.update(p1, PAGE), PAGE);
+            assert_eq!(shadow.parts_held.load(Relaxed), 0);
+            assert_eq!(shadow.update(p1 + 50, 2000), 0);
+            // Two parts that come to all of a page.
+            let p2 = p + 2 * PAGE;
+            write(p2 + 10, 3);
+            assert_eq!(shadow.update(p2, 100), 100);
+            assert_eq!(shadow.update(p2 + 100, PAGE - 100), PAGE - 100);
+            assert_eq!(shadow.parts_held.load(Relaxed), 0, "the page is noted taken");
+            assert_eq!(shadow.update(p2, PAGE), 0);
+            assert_eq!(held(&shadow, p, p2 + 10), 3);
+            // A write to a page whose parts were noted taken is found as for any page.
+            write(p2 + 10, 4);
+            assert_eq!(shadow.update(p, LEN), PAGE);
+            assert_eq!(held(&shadow, p, p2 + 10), 4);
+            done(p, shadow);
+        }
+        assert_eq!(differing(), before, "the tables' lists and answers are the tree's");
+        TEST_JOURNAL_TABLES.set(None);
+        TEST_REFRESH_PARTS.set(None);
+    }
+
+    /// A page the copy never took whole: its part is copied once, not at every refresh (the journal's list names
+    /// such a page too, for the part's note to be held against its last write).
+    #[test]
+    fn a_part_of_a_page_never_taken_whole_is_taken_once() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        for tables in [0, 1, 2] {
+            TEST_JOURNAL_TABLES.set(Some(tables));
+            TEST_REFRESH_PARTS.set(Some(0));
+            let (p, shadow) = title();
+            assert_eq!(shadow.update(p + 100, 1000), 1000);
+            assert_eq!(shadow.update(p + 100, 1000), 1000, "without the switch: at every refresh");
+            done(p, shadow);
+            TEST_REFRESH_PARTS.set(Some(1));
+            let (p, shadow) = title();
+            assert_eq!(shadow.update(p + 100, 1000), 1000);
+            assert_eq!(shadow.update(p + 100, 1000), 0);
+            // On into the next page: the rest of this one, and the first bytes of that one.
+            assert_eq!(shadow.update(p + 100, PAGE), (PAGE - 1100) + 100);
+            assert_eq!(shadow.update(p + 100, PAGE), 0);
+            assert_eq!(shadow.parts_held.load(Relaxed), 2);
+            write(p + 150, 9);
+            assert_eq!(shadow.update(p + 100, PAGE), PAGE - 100, "the page written, not the one after it");
+            assert_eq!(held(&shadow, p, p + 150), 9);
+            done(p, shadow);
+        }
+        TEST_JOURNAL_TABLES.set(None);
+        TEST_REFRESH_PARTS.set(None);
+    }
+
+    /// `=check` copies as without the switch, keeps the notes, and holds what the switch would have left alone
+    /// against title memory: a copy that is not what title memory holds, with no write to explain it, is counted.
+    #[test]
+    fn check_copies_as_ever_and_counts_a_part_that_is_not_title_memory() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        TEST_REFRESH_PARTS.set(Some(2));
+        let (p, shadow) = title();
+        let p1 = p + PAGE;
+        assert_eq!(shadow.update(p, LEN), LEN);
+        write(p1 + 200, 1);
+        let counts = || [7, 8, 9].map(|i| REFRESH_PARTS[i].load(Relaxed));
+        let before = counts();
+        assert_eq!(shadow.update(p1 + 100, 1000), 1000);
+        assert_eq!(counts(), before, "nothing held yet: nothing to hold against title memory");
+        assert_eq!(shadow.update(p1 + 100, 1000), 1000, "copied as ever");
+        assert_eq!(counts(), [before[0] + 1, before[1], before[2]], "held, and what title memory holds");
+        assert!(shadow.copied.lock().unwrap()[1] < crate::watch::last_write(p1 / PAGE), "the page is never noted taken");
+        // The copy is made wrong by hand: the switch would have left it so.
+        // SAFETY: inside the copy's mapping; nothing else has the copy.
+        unsafe { *shadow.data.add(PAGE + 150) ^= 0xff };
+        assert_eq!(shadow.update(p1 + 100, 1000), 1000);
+        assert_eq!(counts(), [before[0] + 2, before[1] + 1, before[2]], "counted: a part that is not title memory");
+        assert_eq!(held(&shadow, p, p1 + 150), 7, "and copied over, as without the switch");
+        // The notes it kept are the switch's own.
+        TEST_REFRESH_PARTS.set(Some(1));
+        assert_eq!(shadow.update(p1 + 100, 1000), 0);
+        done(p, shadow);
+        TEST_REFRESH_PARTS.set(None);
+    }
+
+    /// Before asking (the light refresh, here inside a submission's standing asking): a range whose first page is
+    /// held in part by a note that is current is known to have nothing new, the pages after it by their own notes.
+    #[test]
+    fn nothing_new_is_known_by_a_parts_note() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        TEST_REFRESH_PARTS.set(Some(1));
+        TEST_LIGHT.set(Some(true));
+        let (p, shadow) = title();
+        let (p1, p2, p3) = (p + PAGE, p + 2 * PAGE, p + 3 * PAGE);
+        assert_eq!(shadow.update(p, LEN), LEN);
+        write(p1 + 200, 1);
+        crate::watch::ask_once(&[(p, p + LEN)]);
+        assert!(!shadow.nothing_new(p1 + 100, p3), "the page was found written");
+        let quick = REFRESH_PARTS[6].load(Relaxed);
+        assert_eq!(shadow.update(p1 + 100, p3 - (p1 + 100)), PAGE - 100, "the first page's part; the next page is current");
+        assert!(shadow.nothing_new(p1 + 100, p3), "by the part's note, and the next page's own");
+        assert!(shadow.nothing_new(p1 + 300, p2), "inside the part");
+        assert!(!shadow.nothing_new(p1 + 50, p3), "more of the page than the part holds");
+        assert_eq!(REFRESH_PARTS[6].load(Relaxed), quick + 2);
+        assert_eq!(shadow.update(p1 + 100, p3 - (p1 + 100)), 0);
+        // The next submission's asking finds a write: the note no longer says so.
+        write(p1 + 400, 2);
+        crate::watch::ask_once(&[(p, p + LEN)]);
+        assert!(!shadow.nothing_new(p1 + 100, p3));
+        assert_eq!(shadow.update(p1 + 100, p3 - (p1 + 100)), PAGE - 100);
+        assert_eq!(held(&shadow, p, p1 + 400), 2);
+        assert!(shadow.nothing_new(p1 + 100, p3));
+        crate::watch::ask_once_end();
+        done(p, shadow);
+        TEST_LIGHT.set(None);
+        TEST_REFRESH_PARTS.set(None);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod merge_parts_tests {
+    use super::{MERGE_PARTS, MERGED, PAGE, PARTS_MOST, Shadow, TEST_MERGE_PARTS, find, parts_join, parts_missing, register, take_snapshots, unregister};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    const LEN: usize = 3 * PAGE;
+
+    /// What is missing of a range beside stretches held, and a range joined to them.
+    #[test]
+    fn stretches_held_missing_and_joined() {
+        let missing = |held: &[(usize, usize)], a: usize, b: usize| {
+            let mut out = [(0, 0); 8];
+            let (n, kept) = parts_missing(held, a, b, &mut out);
+            (out[..n].to_vec(), kept)
+        };
+        assert_eq!(missing(&[], 10, 20), (vec![(10, 20)], 0));
+        assert_eq!(missing(&[(0, 30)], 10, 20), (vec![], 10));
+        assert_eq!(missing(&[(12, 15)], 10, 20), (vec![(10, 12), (15, 20)], 3));
+        assert_eq!(missing(&[(0, 12), (15, 17), (19, 40)], 10, 20), (vec![(12, 15), (17, 19)], 5));
+        assert_eq!(missing(&[(0, 10), (20, 30)], 10, 20), (vec![(10, 20)], 0), "touching is not holding");
+        assert_eq!(missing(&[(0, 5), (30, 40)], 10, 20), (vec![(10, 20)], 0));
+        let joined = |held: &[(usize, usize)], a: usize, b: usize| {
+            let mut held = held.to_vec();
+            parts_join(&mut held, a, b);
+            held
+        };
+        assert_eq!(joined(&[], 10, 20), [(10, 20)]);
+        assert_eq!(joined(&[(0, 5), (30, 40)], 10, 20), [(0, 5), (10, 20), (30, 40)]);
+        assert_eq!(joined(&[(0, 10), (20, 30), (50, 60)], 10, 20), [(0, 30), (50, 60)], "one with those it touches");
+        assert_eq!(joined(&[(12, 15)], 10, 20), [(10, 20)]);
+        let many: Vec<(usize, usize)> = (0..PARTS_MOST).map(|i| (i * 100, i * 100 + 10)).collect();
+        assert_eq!(joined(&many, 5000, 5010), [(5000, 5010)], "one more than the most: it alone stays");
+        // What is missing never needs more room than there is.
+        let mut out = [(0, 0); 8];
+        assert_eq!(parts_missing(&many, 5, PARTS_MOST * 100, &mut out).0, PARTS_MOST);
+    }
+
+    /// Three write-watched pages of title memory, every byte written, their host copy taken whole, and shaders
+    /// given the second half of the first page and the first half of the second.
+    fn given() -> (usize, Arc<Shadow>, &'static mut [u8]) {
+        // SAFETY: a fresh write-watched allocation, freed by `done`.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: committed memory of ours, `LEN` bytes, until `done`.
+        let title = unsafe { std::slice::from_raw_parts_mut(p as *mut u8, LEN) };
+        for (i, b) in title.iter_mut().enumerate() {
+            *b = (i * 7 + i / 251) as u8;
+        }
+        register(p, p as u64, LEN as u64);
+        let shadow = find(p as u64, LEN as u64).expect("a host copy");
+        shadow.update(p, LEN);
+        shadow.writing(p + PAGE / 2, PAGE);
+        take_snapshots();
+        (p, shadow, title)
+    }
+
+    fn done(p: usize, shadow: Arc<Shadow>) {
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The copy's bytes of the range given to shaders are the title's.
+    fn merged(shadow: &Shadow, title: &[u8]) -> bool {
+        // SAFETY: the copy's mapping holds `LEN` bytes.
+        let copy = unsafe { std::slice::from_raw_parts(shadow.data, LEN) };
+        copy[PAGE / 2..PAGE + PAGE / 2] == title[PAGE / 2..PAGE + PAGE / 2]
+    }
+
+    /// Without the switch a page the range holds in part is looked at again at every look; with it once, and
+    /// again only after the title wrote it; a second range beside the first is looked at for what is new of it.
+    #[test]
+    fn a_part_the_look_took_is_not_looked_at_again() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let looks = || MERGED[0].load(Relaxed);
+        let mut runs_left = 4096;
+        // As ever.
+        TEST_MERGE_PARTS.set(Some(0));
+        let (p, shadow, title) = given();
+        title[PAGE / 2 + 0x1000] ^= 0x5A;
+        title[PAGE + 0x100] ^= 0x5A;
+        for _ in 0..3 {
+            let was = looks();
+            assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+            assert_eq!(looks() - was, 2, "without the switch: both pages at every look");
+        }
+        assert!(merged(&shadow, title));
+        done(p, shadow);
+        // With the switch.
+        TEST_MERGE_PARTS.set(Some(1));
+        let (p, shadow, title) = given();
+        title[PAGE / 2 + 0x1000] ^= 0x5A;
+        title[PAGE + 0x100] ^= 0x5A;
+        // (A byte of the first page outside the range: the page is written, the range's part of it is as it was.)
+        title[0x100] ^= 0x5A;
+        let was = looks();
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(looks() - was, 2, "the first look after the writes");
+        assert!(merged(&shadow, title));
+        let (was, skipped) = (looks(), MERGE_PARTS[1].load(Relaxed));
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(looks(), was, "noted: not looked at again");
+        assert_eq!(MERGE_PARTS[1].load(Relaxed) - skipped, 4);
+        // The title writes the first page's part again: that page is looked at, the other is not.
+        title[PAGE / 2 + 0x2000] ^= 0x33;
+        let was = looks();
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(looks() - was, 1);
+        assert!(merged(&shadow, title));
+        // Shaders are given more of the second page: only that is new to the look.
+        shadow.writing(p + PAGE + PAGE / 2, 0x4000);
+        take_snapshots();
+        let was = looks();
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert!(looks() - was <= 1, "at most the new stretch");
+        let was = looks();
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(looks(), was);
+        done(p, shadow);
+        TEST_MERGE_PARTS.set(None);
+    }
+
+    /// `=check` looks at everything as without the switch and finds nothing changed where the switch would not
+    /// have looked; a reference made to differ there by hand, with no write to explain it, is counted.
+    #[test]
+    fn check_looks_as_ever_and_counts_a_change_in_a_noted_part() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        TEST_MERGE_PARTS.set(Some(2));
+        let (p, shadow, title) = given();
+        title[PAGE / 2 + 0x1000] ^= 0x5A;
+        title[PAGE + 0x100] ^= 0x5A;
+        let mut runs_left = 4096;
+        let counts = || [5, 6, 7].map(|i| MERGE_PARTS[i].load(Relaxed));
+        let (before, was) = (counts(), MERGED[0].load(Relaxed));
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(counts(), before, "nothing noted yet");
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(MERGED[0].load(Relaxed) - was, 4, "looked at as ever, both times");
+        assert_eq!(counts(), [before[0] + 2, before[1], before[2]], "two looks over noted parts, nothing changed in them");
+        // The reference is made to differ from title memory inside the first page's noted part.
+        {
+            let mut reference = shadow.before.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: the snapshot's allocation holds the copy's `LEN` bytes (`writing`).
+            unsafe { *reference.as_mut().expect("the snapshot").as_mut_ptr().add(PAGE / 2 + 0x3000) ^= 0x44 };
+        }
+        assert!(!shadow.merge_under_writes(p, LEN, &mut runs_left));
+        assert_eq!(counts(), [before[0] + 4, before[1] + 1, before[2]], "counted: bytes the switch would have left out");
+        assert!(merged(&shadow, title));
+        done(p, shadow);
+        TEST_MERGE_PARTS.set(None);
+    }
 }

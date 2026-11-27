@@ -5051,6 +5051,12 @@ fn late_line(frames: f64) {
     fill_check::line();
     fill_ahead::line(frames);
     crate::watch::journal_tables_line(frames);
+    crate::shadow::refresh_parts_line(frames);
+    crate::shadow::merge_parts_line(frames);
+    crate::texture::hash_fast_line(frames);
+    crate::watch::guard_open_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::shadow::census_line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -9391,7 +9397,8 @@ impl HostList {
                 batch.add(shadow, *address, *len);
                 continue;
             }
-            let started = std::time::Instant::now();
+            // (`crate::ticks`: the processor's tick counter with `VICTORY_TICK_CLOCK`, else the clock as ever.)
+            let started = crate::ticks::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
                     #[cfg(feature = "diagnostics")]
@@ -9447,7 +9454,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, started.micros());
                     }
                     continue;
                 }
@@ -9468,7 +9475,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, started.elapsed().as_micros() as u64);
+                        add(C::RunUs, started.micros());
                     }
                     continue;
                 }
@@ -9480,12 +9487,12 @@ impl HostList {
                     // askings a frame).
                     batch.flush_one(shadow);
                     #[cfg(feature = "diagnostics")]
-                    let snapshot = std::time::Instant::now();
+                    let snapshot = crate::ticks::now();
                     shadow.writing(*address, *len);
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::GpuWrites, 1);
-                        add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
+                        add(C::SnapshotUs, snapshot.micros());
                     }
                     continue;
                 }
@@ -9510,7 +9517,7 @@ impl HostList {
                     continue;
                 }
             };
-            preparing(0, started.elapsed().as_micros() as u64);
+            preparing(0, started.micros());
             preparing(1, copied as u64);
         }
     }
@@ -9707,9 +9714,9 @@ impl Batch {
 
     /// Brings `[from, to)` of a copy up to date, timed.
     fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
-        let started = std::time::Instant::now();
+        let started = crate::ticks::now();
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let us = started.micros();
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         preparing(0, us);
@@ -10198,12 +10205,12 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         crate::watch::writing(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
-    let moved = std::time::Instant::now();
+    let moved = crate::ticks::now();
     // Into host memory: in place first, if asked for (`crate::plaincopy`);
     // through the kernel if that is off or met a page that was not there.
     let whole = (!title_dst && crate::plaincopy::copy(dst, src, len)) || read(src, dst, len);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    crate::copystat::add(crate::copystat::C::MoveUs, moved.micros());
     if whole {
         return;
     }

@@ -213,11 +213,32 @@ pub(crate) fn sync_heaps() {
         let asking = std::time::Instant::now();
         let ranges = written.take(start as usize, looked_end);
         SYNC_PARTS[0].fetch_add(asking.elapsed().as_micros() as u64, Relaxed);
+        // With `VICTORY_HEAP_SYNC_RING` (`host::sync_ring`; the walk a page at a time only).
+        let ring = if page_at_once() { self::host::sync_ring() } else { 0 };
         for (range_from, range_end) in ranges {
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 let from = page.max(range_from);
                 let to = (page + crate::watch::PAGE).min(range_end);
+                page += crate::watch::PAGE;
+                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                if ring != 0 {
+                    // A page nothing of which would be looked at is not read: none of its slots has a host
+                    // slot, or every block of them is the ring of per-draw tables, each slot of which is left
+                    // to its draws whatever its record says. (`check` reads and walks them, and counts.)
+                    if slots.is_empty() {
+                        self::host::SYNC_RING[2].fetch_add(1, Relaxed);
+                        if ring == 1 {
+                            pages += 1;
+                            continue;
+                        }
+                    } else if ring == 1 && host.ring_only(&slots, crate::frame::current()) {
+                        self::host::SYNC_RING[0].fetch_add(1, Relaxed);
+                        self::host::SYNC_RING[1].fetch_add(slots.end - slots.start, Relaxed);
+                        pages += 1;
+                        continue;
+                    }
+                }
                 // The page's records are read through the kernel, into a
                 // copy: a page the title unmaps meanwhile fails the read
                 // where 2,048 reads in place would fault.
@@ -227,7 +248,6 @@ pub(crate) fn sync_heaps() {
                 SYNC_PARTS[1].fetch_add(reading.elapsed().as_micros() as u64, Relaxed);
                 if read {
                     pages += 1;
-                    let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                     // The page's records in one go, under one lock
                     // (`HostHeap::mirror_copied_page`); one by one below
                     // with `VICTORY_HEAP_SYNC_PAGE=0`.
@@ -257,7 +277,6 @@ pub(crate) fn sync_heaps() {
                         }
                     }
                 }
-                page += crate::watch::PAGE;
             }
         }
     }
@@ -475,6 +494,40 @@ pub(crate) fn sync_line(frames: f64) {
         parts[2],
         parts[3]
     );
+    let ring = host::sync_ring();
+    if ring != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [whole, whole_slots, none, slots] = [0, 1, 2, 3].map(|i| host::SYNC_RING[i].swap(0, Relaxed) as f64 / frames);
+        let (unread, left_out) = if ring == 1 { ("not read", "left out") } else { ("that it would not have read", "that it would have left out") };
+        let checked = if ring == 2 {
+            format!(
+                "; records of such blocks that the walk mirrored, since the start: {} (must be 0), and {} more whose block stopped being the ring's while it was walked",
+                host::SYNC_RING[4].load(Relaxed),
+                host::SYNC_RING[5].load(Relaxed)
+            )
+        } else {
+            String::new()
+        };
+        tracing::info!(
+            "the view-heap pass and the ring of per-draw tables (VICTORY_HEAP_SYNC_RING={}), per frame: changed pages {unread}: {whole:.1} every block of which is the ring's ({whole_slots:.0} slots) and {none:.1} none of whose slots has a host slot; slots of the ring's blocks {left_out} on the pages walked: {slots:.0}{checked}",
+            if ring == 1 { "1" } else { "check" }
+        );
+    }
+    let noting = host::table_slots();
+    if noting != 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let [ran, dropped, ran_other, ran_view, dropped_other, dropped_view, unknown] =
+            [0, 1, 2, 3, 4, 5, 6].map(|i| host::TABLE_SLOTS[i].swap(0, Relaxed) as f64 / frames);
+        tracing::info!(
+            "tables' slots (VICTORY_TABLE_SLOTS={}), per frame: {ran:.0} slots noted as entries of tables of draws that ran and {dropped:.0} of draws that were dropped ({unknown:.1} dropped draws whose programs' entries were not known yet); of the {:.0} records the view-heap pass {}, {} {:.0} in a slot noted for a draw that ran ({ran_view:.0} of them views) and {:.0} in one noted for a dropped draw ({dropped_view:.0} views)",
+            if noting == 1 { "1" } else { "check" },
+            mirrored as f64 / frames + if noting == 1 { ran_other + ran_view + dropped_other + dropped_view } else { 0.0 },
+            if noting == 1 { "would have mirrored without the switch" } else { "mirrored" },
+            if noting == 1 { "it left to their draws" } else { "the switch would leave to their draws" },
+            ran_other + ran_view,
+            dropped_other + dropped_view
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         use std::sync::atomic::Ordering::Relaxed;
@@ -1674,6 +1727,63 @@ mod tests {
         slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
         // SAFETY: this allocation belongs to the test.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+    }
+
+    /// With `VICTORY_HEAP_SYNC_RING=1` the pass does not read a changed page every block of which is the ring of
+    /// per-draw tables, and what it makes of the heap's records is what it makes without the switch: a record
+    /// copied into a slot of its own is made, one copied into the ring is left to its draws either way.
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_page_of_the_ring_is_not_read_and_the_rest_is_made_as_ever() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        // Two pages of 2,048 slots: the first of slots of their own, the second the ring.
+        const SLOTS: u32 = 2 * (crate::watch::PAGE / 32) as u32;
+        let _one = host::sync_ring_tests::LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let null = std::ptr::null();
+        let mut record = [0u64; 4];
+        create_srv(null, null, std::ptr::null(), record.as_mut_ptr() as u64);
+        // What the pass makes of slot `own` and of slot `ringed`, and the pages it did not read, by the switch.
+        let run = |mode: u8| -> Option<([bool; 2], u64)> {
+            host::TEST_SYNC_RING.set(Some(mode));
+            // SAFETY: fresh memory of the test's own, watched for writes.
+            let memory = unsafe { VirtualAlloc(std::ptr::null(), 2 * crate::watch::PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+            assert!(!memory.is_null());
+            let desc = HeapDesc { kind: VIEWS_KIND, count: SLOTS, flags: SHADER_VISIBLE, nodes: 1 };
+            let placement = Placement { address: memory as u64, size: u64::from(SLOTS) * 32 };
+            let mut h: This = std::ptr::null();
+            assert_eq!(create(desc, placement, &mut h), S_OK);
+            let out = heap(h).host().map(|host| {
+                let (own, ringed) = (5u32, SLOTS / 2 + 100);
+                // Tables made of late in three quarters of every block of the second page.
+                for block in SLOTS / 2 / 64..SLOTS / 64 {
+                    for i in 0..48 {
+                        host.texture_slot_tabled(block * 64 + i, false);
+                    }
+                }
+                for index in [own, ringed] {
+                    // SAFETY: a slot of the heap's memory; the record is 32 bytes.
+                    unsafe { std::ptr::copy_nonoverlapping(record.as_ptr().cast::<u8>(), memory.cast::<u8>().add(index as usize * 32), 32) };
+                }
+                let before = host::SYNC_RING[0].load(Relaxed);
+                sync_heaps();
+                ([host.made(own), host.made(ringed)], host::SYNC_RING[0].load(Relaxed) - before)
+            });
+            slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+            // SAFETY: this allocation belongs to the test.
+            unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
+            host::TEST_SYNC_RING.set(None);
+            out
+        };
+        let (Some(without), Some(with), Some(check)) = (run(0), run(1), run(2)) else {
+            return; // no host GPU
+        };
+        assert_eq!(without, ([true, false], 0));
+        assert_eq!(with, ([true, false], 1), "the ring's page is not read; the same slots are made");
+        assert_eq!(check, ([true, false], 1), "check reads it, and counts it as one the switch would not");
     }
 
     #[test]

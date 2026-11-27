@@ -83,6 +83,7 @@ mod shadow;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
+mod ticks;
 #[cfg(windows)]
 mod texture;
 #[cfg(windows)]

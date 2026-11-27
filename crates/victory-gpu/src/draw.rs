@@ -3562,6 +3562,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.tables_dropped(true);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3575,6 +3576,7 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.tables_dropped(true);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -3920,6 +3922,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.tables_dropped(false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4001,6 +4004,42 @@ impl State {
         }
     }
 
+    /// With `VICTORY_TABLE_SLOTS` (`crate::descriptor::host::table_slots`): the title's slots of the table entries
+    /// `entries` (root parameter, dwords into its table) of the tables bound now are tables' slots for this frame;
+    /// `dropped`: of a draw the layer does not run.
+    fn table_slots_now(&self, entries: impl Iterator<Item = (u8, u32)>, compute: bool, dropped: bool) {
+        let frame = crate::frame::current();
+        let roots = self.roots_ref(compute);
+        for (slot, dwords) in entries {
+            let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(dwords) * 4;
+            let Some(heap) = self.heap_of(handle) else {
+                continue;
+            };
+            if let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) {
+                host.table_slot_now(index, dropped, frame);
+            }
+        }
+    }
+
+    /// A draw or dispatch with the pipeline bound now is dropped: with `VICTORY_TABLE_SLOTS` the title's slots of
+    /// the table entries its programs read are noted all the same (`crate::pipeline::table_entries`: by the
+    /// programs' own account, no host pipeline is needed), so that the pass over records copied in as bytes does
+    /// not take the records of its tables for slots shaders pick by index.
+    fn tables_dropped(&self, compute: bool) {
+        if crate::descriptor::host::table_slots() == 0 {
+            return;
+        }
+        match crate::pipeline::table_entries(self.pipeline as This) {
+            Some(entries) => self.table_slots_now(entries.iter().copied(), compute, true),
+            None => {
+                crate::descriptor::host::TABLE_SLOTS[6].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -4053,6 +4092,9 @@ impl State {
         staged: &mut Vec<(u64, u32)>,
     ) -> Vec<(u8, u32)> {
         let tables = |u: &&UsedResource| u.root == RootType::Table;
+        if crate::descriptor::host::table_slots() != 0 {
+            self.table_slots_now(used.iter().filter(tables).map(|u| (u.slot, u.table_offset_dwords)), compute, false);
+        }
         let mut fresh: Vec<u8> = used
             .iter()
             .filter(tables)
@@ -4449,6 +4491,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.tables_dropped(false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4551,6 +4594,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            self.tables_dropped(false);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -4578,6 +4622,8 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            // (kind 2: a dispatch, whose tables are the compute roots'.)
+            self.tables_dropped(kind == 2);
             return false;
         }
         // A program that walks ray-tracing structures nothing has built:
@@ -4596,6 +4642,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            self.tables_dropped(kind == DISPATCH);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;

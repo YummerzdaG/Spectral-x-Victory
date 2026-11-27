@@ -163,6 +163,10 @@ pub(crate) struct HostHeap {
     /// shaders pick by index holds a few at most (after Neptune VE).
     tabled_blocks: Vec<std::sync::atomic::AtomicU32>,
     tabled_ever: Vec<std::sync::atomic::AtomicU8>,
+    /// With `VICTORY_TABLE_SLOTS` ([`table_slots`]), made at its first use: per title slot, the frame (plus one;
+    /// 0: never) in which it was last an entry of a table bound for a draw or a dispatch, with [`TABLE_DROPPED`]
+    /// set if that one was not run.
+    table_slots: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU32]>>,
     stale_line: Mutex<std::collections::VecDeque<(u32, u32, u64)>>,
     /// The title memory each placed texture view of this heap describes,
     /// by slot and by address ([`Spans`]): which slots a newer view of
@@ -755,9 +759,104 @@ const TABLED_BLOCK: u32 = 64;
 /// blocks where tables were made lately (`VICTORY_HEAP_SYNC_BLOCKS=1`; off by default here, on in
 /// Neptune VE): see [`HostHeap::left_to_draws`].
 fn heap_sync_blocks() -> bool {
+    #[cfg(test)]
+    if TEST_SYNC_RING.get().is_some() {
+        return true;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_BLOCKS").is_some_and(|v| v == "1"))
 }
+
+/// Whether the pass over records copied in as bytes leaves out, unread, what it would look at for nothing
+/// (`VICTORY_HEAP_SYNC_RING=1`; `check`: it reads and walks everything as ever and counts what the switch would
+/// have left out, and the records among them that the walk mirrored, which must be 0; off by default). 0 off,
+/// 1 on, 2 check.
+///
+/// What is left out: a block every slot of which the pass leaves to its draws whatever its record says
+/// ([`HostHeap::ring_block`]: with `VICTORY_HEAP_SYNC_BLOCKS=1`, a block of the ring of per-draw tables), and a
+/// changed page none of whose slots has a host slot (the title's heap past the host's).
+///
+/// Why: the pass read the ring's blocks all the same, took the fingerprint of each of their records and asked,
+/// once a record, the question whose answer the block already gives. In the prologue's cell (run skp, steady play)
+/// 131,000 to 136,000 of the 184,000 to 194,000 records it looked at a frame were left to their draws, for 1,300
+/// to 1,500 mirrored: the walk 1.3 ms a frame of the submitting thread and the reading 0.35, and about half of
+/// the 180 changed pages a frame lay past the host's slots and were read to look at nothing.
+///
+/// What is the same: the records mirrored. A block is left out by the block's rule alone, which holds for every
+/// slot of it; and for a record left to its draws nothing is kept or changed, with the switch or without.
+pub(crate) fn sync_ring() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_SYNC_RING.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HEAP_SYNC_RING").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`sync_ring`], for its thread only; with one, `VICTORY_HEAP_SYNC_BLOCKS` counts as on.
+    pub(crate) static TEST_SYNC_RING: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`table_slots`], for its thread only.
+    pub(crate) static TEST_TABLE_SLOTS: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the title's slot of every entry of a table bound for a draw or a dispatch counts as a table's for the
+/// frames after, whatever it views and whether or not the draw was run (`VICTORY_TABLE_SLOTS=1`; `check`: the
+/// slots are noted and the pass over records copied in as bytes counts the records it mirrors in them, changing
+/// nothing; off by default). 0 off, 1 on, 2 check.
+///
+/// Why: only the texture views a draw read through a table were noted as a table's slots
+/// ([`HostHeap::texture_slot_tabled`]: the note was made for the queue of textures picked by index). The pass over
+/// records copied in as bytes goes by the same note ([`HostHeap::left_to_draws`]), so the title's slot of a buffer
+/// view or a constant view in a table, and every slot of the tables of a draw the layer does not run (a stage of
+/// the ray-tracing structure builder while it is off, a program left out or refused), is to it a slot shaders
+/// pick by index: it mirrors the record (a null view made, the slot noted as a buffer view of the heap), and the
+/// pass over the heap's buffer views then makes that view and brings its memory up to date, for a slot no draw
+/// reads. Such slots are let be only once their block counts as the ring of per-draw tables, which goes by the
+/// texture notes too and takes a minute after a scene's start. In the opening's flashback the pass mirrors 15,000
+/// to 36,000 records a begun frame for 6,000 to 36,000 left to their draws, and 1,400 for 131,000 in play (run
+/// lw0; 18 to 46 ms a frame of the submitting thread against 1 to 2, and 13,000 to 27,000 buffer slots a frame for
+/// the pass over the heap's buffer views against 7,000 to 8,700).
+///
+/// What is noted: the title's slot of each table entry the bound programs read, by their own account of what they
+/// read (`crate::pipeline::table_entries`), at the draw's preparing or where it is dropped. A note stands for
+/// [`TABLE_SLOT_FRAMES`] frames: the ring is written anew every frame.
+pub(crate) fn table_slots() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_TABLE_SLOTS.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_TABLE_SLOTS").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("check") => 2,
+        _ => 0,
+    })
+}
+
+/// In [`HostHeap::table_slots`]: the draw the table was bound for was not run.
+const TABLE_DROPPED: u32 = 1 << 31;
+
+/// Frames a note of [`HostHeap::table_slots`] stands (as `crate::frame::current` counts them: two or three to a
+/// frame shown in the opening). The submitting thread's pass comes a frame or two after the recording.
+const TABLE_SLOT_FRAMES: u64 = TABLED_GRACE;
+
+/// Of [`table_slots`], since the line last took them: slots noted for draws that ran and for draws that did not;
+/// records the pass over records copied in as bytes mirrored (`check`) or left to their draws (`1`) in a slot
+/// noted for a draw that ran (not a view, a view) and for one that did not (not a view, a view); and draws
+/// dropped whose programs' table entries were not known yet.
+pub(crate) static TABLE_SLOTS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// Of [`sync_ring`], since the line last took them: changed pages every block of which is the ring's (left
+/// unread), their slots, changed pages none of whose slots has a host slot (left unread), and the slots of the
+/// ring's blocks on the pages that were walked. With `check`, since the start: records of such blocks that the
+/// walk mirrored (must be 0), and those whose block stopped being the ring's while it was walked.
+pub(crate) static SYNC_RING: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the start: writes of texture views into slots that count as a
 /// table's (due later), and slots that left the queue because a draw read
@@ -1291,6 +1390,7 @@ impl HostHeap {
             tabled_ever: (0..if sampler { 0 } else { count / TABLED_BLOCK + 1 })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect(),
+            table_slots: std::sync::OnceLock::new(),
             placed: {
                 let spans = std::sync::Arc::<Mutex<Spans>>::default();
                 if !sampler {
@@ -2233,6 +2333,38 @@ impl HostHeap {
     /// [`TABLED_FRAMES`] frames before `frame` (never, if such slots are
     /// to be queued as any other).
     fn left_to_draws(&self, index: u32, frame: u64) -> bool {
+        self.left_by_tables(index, frame) || (table_slots() == 1 && self.table_slot_lately(index, frame).is_some())
+    }
+
+    /// With `VICTORY_TABLE_SLOTS` ([`table_slots`]): title slot `index` is an entry of a table bound for a draw or
+    /// a dispatch in frame `frame`; `dropped`: one the layer does not run.
+    pub(crate) fn table_slot_now(&self, index: u32, dropped: bool, frame: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (As many as `tabled`: none for a sampler heap.)
+        let stamps = self.table_slots.get_or_init(|| (0..self.tabled.len()).map(|_| std::sync::atomic::AtomicU32::new(0)).collect());
+        let Some(stamp) = stamps.get(index as usize) else {
+            return;
+        };
+        let now = (frame as u32).wrapping_add(1) & !TABLE_DROPPED;
+        let old = stamp.load(Relaxed);
+        // Once a slot and frame; a draw that ran is not written over by one that did not.
+        if old & !TABLE_DROPPED == now && (dropped || old & TABLE_DROPPED == 0) {
+            return;
+        }
+        stamp.store(if dropped { now | TABLE_DROPPED } else { now }, Relaxed);
+        TABLE_SLOTS[usize::from(dropped)].fetch_add(1, Relaxed);
+    }
+
+    /// Whether title slot `index` was an entry of a table bound for a draw within [`TABLE_SLOT_FRAMES`] frames
+    /// before `frame` ([`HostHeap::table_slot_now`]), and if so whether that draw was not run.
+    fn table_slot_lately(&self, index: u32, frame: u64) -> Option<bool> {
+        let stamp = self.table_slots.get()?.get(index as usize)?.load(std::sync::atomic::Ordering::Relaxed);
+        let (at, now) = (stamp & !TABLE_DROPPED, (frame as u32).wrapping_add(1) & !TABLE_DROPPED);
+        (at != 0 && u64::from(now.wrapping_sub(at)) <= TABLE_SLOT_FRAMES).then_some(stamp & TABLE_DROPPED != 0)
+    }
+
+    /// [`HostHeap::left_to_draws`] by the notes of texture views read through tables and by the blocks' rule.
+    fn left_by_tables(&self, index: u32, frame: u64) -> bool {
         // Whether the pass over records copied in as bytes leaves title slot `index` to its
         // draws: a table's slot lately ([`HostHeap::tabled_lately`]), or, with
         // `VICTORY_HEAP_SYNC_BLOCKS=1`, a slot in a block of [`TABLED_BLOCK`] slots where tables
@@ -2260,6 +2392,29 @@ impl HostHeap {
         }
         self.tabled_stamp(index) != 0
             || self.tabled_ever.get(block).is_some_and(|e| u32::from(e.load(Relaxed)) >= TABLED_BLOCK * 3 / 4)
+    }
+
+    /// Whether every slot of block `block` (of [`TABLED_BLOCK`] title slots) is left to its draws in frame
+    /// `frame` whatever its record says: the block's rule of [`HostHeap::left_to_draws`] alone, tables made in it
+    /// within [`TABLED_FRAMES`] frames and three quarters of its slots a table's at some time. (For one value of
+    /// `frame` a block that is the ring's stays so: its stamp is only ever set to a frame's, its count only grows.)
+    fn ring_block(&self, block: usize, frame: u64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !tabled_out() || !heap_sync_blocks() || sync_tables() {
+            return false;
+        }
+        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
+        let stamp = self.tabled_blocks.get(block).map_or(0, |b| b.load(Relaxed));
+        stamp != 0
+            && u64::from(now.wrapping_sub(stamp)) <= TABLED_FRAMES
+            && self.tabled_ever.get(block).is_some_and(|e| u32::from(e.load(Relaxed)) >= TABLED_BLOCK * 3 / 4)
+    }
+
+    /// Whether every block that holds one of the title slots `slots` is the ring's ([`HostHeap::ring_block`]):
+    /// the pass over records copied in as bytes would leave each of them to its draws ([`sync_ring`]).
+    pub(crate) fn ring_only(&self, slots: &std::ops::Range<u64>, frame: u64) -> bool {
+        let block = u64::from(TABLED_BLOCK);
+        !slots.is_empty() && (slots.start / block..=(slots.end - 1) / block).all(|b| self.ring_block(b as usize, frame))
     }
 
     fn tabled_lately(&self, index: u32, frame: u64) -> bool {
@@ -2743,7 +2898,12 @@ impl HostHeap {
         page: &[u8],
     ) -> (u64, u64) {
         let (frame, tables) = (crate::frame::current(), sync_tables());
+        let ring = sync_ring();
+        let noting = table_slots();
+        let block = u64::from(TABLED_BLOCK);
         let mut looked = 0u64;
+        // The slots of the ring's blocks ([`sync_ring`]): left out, or with `check` those that would be.
+        let mut ringed_slots = 0u64;
         let mut due: Vec<(u32, u64)> = Vec::new();
         let walking = std::time::Instant::now();
         {
@@ -2751,36 +2911,76 @@ impl HostHeap {
             if copied.is_empty() {
                 copied.resize(self.count as usize, 0);
             }
-            for index in slots {
-                let handle = start + index * step;
-                // A record that straddles the range's ends is left to the
-                // range that holds its first byte.
-                let Some(at) = (handle as usize).checked_sub(from) else {
-                    continue;
-                };
-                let Some(record) = page.get(at..at + step as usize) else {
-                    continue;
-                };
-                looked += 1;
-                // None past the host heap's slots, as `mirror_copied`.
-                let Some(last) = copied.get_mut(index as usize) else {
-                    continue;
-                };
-                // Never 0, which is "never looked at".
-                let print = record_print(record) | 1;
-                // The record last seen, or a slot never looked at that
-                // holds nothing: as it was.
-                if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
-                    continue;
+            let mut next = slots.start;
+            while next < slots.end {
+                // The slots of one block at a time: the block's rule is asked once for all of them.
+                let end = ((next / block + 1) * block).min(slots.end);
+                let ringed = ring != 0 && self.ring_block((next / block) as usize, frame);
+                if ringed {
+                    ringed_slots += end - next;
+                    if ring == 1 {
+                        next = end;
+                        continue;
+                    }
                 }
-                // A table's slot lately: left to its draws, and looked at
-                // again next time.
-                if !tables && self.left_to_draws(index as u32, frame) {
-                    COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    continue;
+                for index in next..end {
+                    let handle = start + index * step;
+                    // A record that straddles the range's ends is left to the
+                    // range that holds its first byte.
+                    let Some(at) = (handle as usize).checked_sub(from) else {
+                        continue;
+                    };
+                    let Some(record) = page.get(at..at + step as usize) else {
+                        continue;
+                    };
+                    looked += 1;
+                    // None past the host heap's slots, as `mirror_copied`.
+                    let Some(last) = copied.get_mut(index as usize) else {
+                        continue;
+                    };
+                    // Never 0, which is "never looked at".
+                    let print = record_print(record) | 1;
+                    // The record last seen, or a slot never looked at that
+                    // holds nothing: as it was.
+                    if *last == print || (*last == 0 && record.iter().all(|&b| b == 0)) {
+                        continue;
+                    }
+                    // A table's slot lately: left to its draws, and looked at
+                    // again next time.
+                    if !tables {
+                        let left = self.left_by_tables(index as u32, frame);
+                        // (`table_slots`) Not a table's by those notes, but an entry of a table bound for a
+                        // draw of late: counted by what it is, and with the switch left to its draws too.
+                        let noted = if noting != 0 && !left { self.table_slot_lately(index as u32, frame) } else { None };
+                        if let Some(dropped) = noted {
+                            let view = record.get(..4) == Some(&VIEW_TAG.to_le_bytes()[..]);
+                            TABLE_SLOTS[2 + usize::from(dropped) * 2 + usize::from(view)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if left || (noting == 1 && noted.is_some()) {
+                            COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        }
+                    }
+                    if ringed {
+                        // `check`: the walk mirrors a record the switch would have left to its draws. Counted
+                        // apart if the block is the ring's no more (its stamp was set from a later frame meanwhile).
+                        let still = self.ring_block((index / block) as usize, frame);
+                        SYNC_RING[if still { 4 } else { 5 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    *last = print;
+                    due.push((index as u32, handle));
                 }
-                *last = print;
-                due.push((index as u32, handle));
+                next = end;
+            }
+        }
+        if ringed_slots != 0 {
+            use std::sync::atomic::Ordering::Relaxed;
+            // With `check` a page all of the ring's blocks is one the switch would not have read.
+            if ring == 2 && ringed_slots == slots.end - slots.start {
+                SYNC_RING[0].fetch_add(1, Relaxed);
+                SYNC_RING[1].fetch_add(ringed_slots, Relaxed);
+            } else {
+                SYNC_RING[3].fetch_add(ringed_slots, Relaxed);
             }
         }
         let making = std::time::Instant::now();
@@ -6057,5 +6257,228 @@ mod own_copy_tests {
         assert_eq!(own_bytes_if(true, 8, base, 2, 0, 32, 32, true), None);
         assert_eq!(own_bytes_if(true, 8, base, 2, 4, 0, 0, false), None);
         assert_eq!(own_bytes_if(false, 8, base, 2, 4, 32, 32, true), None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod sync_ring_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    /// One at a time: [`SYNC_RING`]'s counts are the process's.
+    pub(crate) static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Tables made in frame `frame` over the first `n` slots of block `block`.
+    fn tables(heap: &HostHeap, block: u32, n: u32, frame: u64) {
+        for i in 0..n {
+            heap.tabled_in(block * TABLED_BLOCK + i, false, frame);
+        }
+    }
+
+    /// A block is the ring's exactly when the block's rule alone leaves each of its slots to its draws: tables
+    /// made in it of late, and three quarters of its slots a table's at some time.
+    #[test]
+    fn a_ring_block_is_one_whose_every_slot_is_left_to_its_draws() {
+        let Some(heap) = HostHeap::new(false, 8 * TABLED_BLOCK) else {
+            return; // no host GPU
+        };
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_SYNC_RING.set(Some(1));
+        let frame = 1000u64;
+        let never = TABLED_BLOCK + 60; // a slot of block 1 that is never a table's
+        tables(&heap, 1, TABLED_BLOCK * 3 / 4 - 1, frame);
+        assert!(!heap.ring_block(1, frame));
+        assert!(!heap.left_to_draws(never, frame));
+        tables(&heap, 1, TABLED_BLOCK * 3 / 4, frame);
+        assert!(heap.ring_block(1, frame));
+        for index in TABLED_BLOCK..2 * TABLED_BLOCK {
+            assert!(heap.left_to_draws(index, frame), "slot {index}");
+        }
+        // For as long as the block's tables are of late, and no longer.
+        assert!(heap.ring_block(1, frame + TABLED_FRAMES) && heap.left_to_draws(never, frame + TABLED_FRAMES));
+        assert!(!heap.ring_block(1, frame + TABLED_FRAMES + 1) && !heap.left_to_draws(never, frame + TABLED_FRAMES + 1));
+        // The blocks beside it are not the ring's, and a range is only if every block it touches is.
+        assert!(!heap.ring_block(0, frame) && !heap.ring_block(2, frame));
+        let b = u64::from(TABLED_BLOCK);
+        assert!(heap.ring_only(&(b..2 * b), frame));
+        assert!(heap.ring_only(&(b + 5..b + 9), frame));
+        assert!(!heap.ring_only(&(b - 1..2 * b), frame));
+        assert!(!heap.ring_only(&(b..2 * b + 1), frame));
+        assert!(!heap.ring_only(&(b..b), frame));
+        assert!(!heap.ring_only(&(b..2 * b), frame + TABLED_FRAMES + 1));
+        TEST_SYNC_RING.set(None);
+    }
+
+    /// The walk over a changed page with the switch looks at the blocks that are not the ring's alone, and
+    /// mirrors and remembers exactly what the walk without it does; `check` walks everything, counts what the
+    /// switch would leave out, and finds no record of the ring's blocks mirrored.
+    #[test]
+    fn the_walk_leaves_the_rings_blocks_out_and_mirrors_the_same_records() {
+        const PART: u32 = 4 * TABLED_BLOCK; // four blocks: the second and third the ring's
+        let Some(heap) = HostHeap::new(false, 3 * PART) else {
+            return; // no host GPU
+        };
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // The title's records: three parts with the same bytes, none of them a view's (nothing is made of them).
+        let mut title = vec![0u8; 3 * PART as usize * 32];
+        for (i, record) in title.chunks_exact_mut(32).enumerate() {
+            let slot = (i as u32 % PART) as u8;
+            record.fill(slot ^ 0x5a);
+            record[..4].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+            record[4] = (i as u32 % PART / 256) as u8;
+        }
+        // Slot 7 of each part holds nothing: never looked at, it stays so.
+        for part in 0..3 {
+            let at = (part * PART as usize + 7) * 32;
+            title[at..at + 32].fill(0);
+        }
+        let frame = crate::frame::current();
+        for part in 0..3 {
+            tables(&heap, part * 4 + 1, TABLED_BLOCK * 3 / 4, frame);
+            tables(&heap, part * 4 + 2, TABLED_BLOCK, frame);
+        }
+        let start = title.as_ptr() as u64;
+        let walk = |mode: u8, part: u32| {
+            TEST_SYNC_RING.set(Some(mode));
+            let slots = u64::from(part * PART)..u64::from((part + 1) * PART);
+            let from = start as usize + (part * PART) as usize * 32;
+            let page = &title[(part * PART) as usize * 32..((part + 1) * PART) as usize * 32];
+            let before = [0, 1, 2, 3, 4, 5].map(|i| SYNC_RING[i].load(Relaxed));
+            let out = heap.mirror_copied_page(slots, (start, 32), from, page);
+            let counts = [0, 1, 2, 3, 4, 5].map(|i| SYNC_RING[i].load(Relaxed) - before[i]);
+            TEST_SYNC_RING.set(Some(0));
+            (out, counts)
+        };
+        let own = u64::from(2 * TABLED_BLOCK); // the slots of the two blocks that are not the ring's
+        let ring = u64::from(2 * TABLED_BLOCK);
+        // Without the switch: every slot looked at, the records outside the ring mirrored (all but the empty one).
+        assert_eq!(walk(0, 0), ((own + ring, own - 1), [0; 6]));
+        // With it: the ring's blocks are not looked at; the same records are mirrored.
+        assert_eq!(walk(1, 1), ((own, own - 1), [0, 0, 0, ring, 0, 0]));
+        // `check`: as without, and nothing of the ring's blocks was mirrored.
+        assert_eq!(walk(2, 2), ((own + ring, own - 1), [0, 0, 0, ring, 0, 0]));
+        {
+            let copied = heap.copied.lock().unwrap_or_else(|e| e.into_inner());
+            let part = |n: u32| &copied[(n * PART) as usize..((n + 1) * PART) as usize];
+            assert_eq!(part(0), part(1), "what the walk remembers of each slot");
+            assert_eq!(part(0), part(2));
+            let (first, second) = (TABLED_BLOCK as usize, 3 * TABLED_BLOCK as usize);
+            assert!(part(0)[first..second].iter().all(|&print| print == 0), "nothing is kept of a record left to its draws");
+            assert!(part(0)[..first].iter().enumerate().all(|(i, &print)| (print != 0) == (i != 7)));
+        }
+        // A range that is all the ring's: `check` counts it as a page the switch would not read.
+        TEST_SYNC_RING.set(Some(2));
+        let slots = u64::from(TABLED_BLOCK)..u64::from(3 * TABLED_BLOCK);
+        assert!(heap.ring_only(&slots, frame));
+        let before = [0, 1, 3].map(|i| SYNC_RING[i].load(Relaxed));
+        let from = start as usize + TABLED_BLOCK as usize * 32;
+        let page = &title[TABLED_BLOCK as usize * 32..3 * TABLED_BLOCK as usize * 32];
+        assert_eq!(heap.mirror_copied_page(slots, (start, 32), from, page), (ring, 0));
+        assert_eq!([0, 1, 3].map(|i| SYNC_RING[i].load(Relaxed)), [before[0] + 1, before[1] + ring, before[2]]);
+        // The second walk of the first part finds every record as it left it: nothing more to mirror.
+        assert_eq!(walk(1, 0).0, (own, 0));
+        TEST_SYNC_RING.set(None);
+    }
+
+    /// A slot noted as an entry of a table bound for a draw is left to its draws for as long as the note stands,
+    /// with the switch on; `check` and off leave the answer as it was.
+    #[test]
+    fn a_noted_tables_slot_is_left_to_its_draws_while_the_note_stands() {
+        let Some(heap) = HostHeap::new(false, 2 * TABLED_BLOCK) else {
+            return; // no host GPU
+        };
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_SYNC_RING.set(Some(0));
+        TEST_TABLE_SLOTS.set(Some(1));
+        let frame = 500u64;
+        assert_eq!(heap.table_slot_lately(10, frame), None);
+        heap.table_slot_now(10, false, frame);
+        heap.table_slot_now(11, true, frame);
+        assert_eq!((heap.table_slot_lately(10, frame), heap.table_slot_lately(11, frame)), (Some(false), Some(true)));
+        assert!(!heap.left_by_tables(10, frame) && heap.left_to_draws(10, frame) && heap.left_to_draws(11, frame));
+        assert!(!heap.left_to_draws(12, frame));
+        // A draw that ran is not written over by one that did not, in its frame; the other way it is.
+        heap.table_slot_now(10, true, frame);
+        heap.table_slot_now(11, false, frame);
+        assert_eq!((heap.table_slot_lately(10, frame), heap.table_slot_lately(11, frame)), (Some(false), Some(false)));
+        // A later frame's note takes its place.
+        heap.table_slot_now(10, true, frame + 1);
+        assert_eq!(heap.table_slot_lately(10, frame + 1), Some(true));
+        // The note stands a few frames, no longer.
+        assert!(heap.left_to_draws(11, frame + TABLE_SLOT_FRAMES));
+        assert!(!heap.left_to_draws(11, frame + TABLE_SLOT_FRAMES + 1));
+        assert_eq!(heap.table_slot_lately(11, frame + TABLE_SLOT_FRAMES + 1), None);
+        // Past the heap: nothing.
+        heap.table_slot_now(2 * TABLED_BLOCK, false, frame);
+        assert_eq!(heap.table_slot_lately(2 * TABLED_BLOCK, frame), None);
+        // `check` and off: the notes are there, the answer is as before.
+        for mode in [2, 0] {
+            TEST_TABLE_SLOTS.set(Some(mode));
+            assert!(heap.table_slot_lately(11, frame).is_some() && !heap.left_to_draws(11, frame));
+        }
+        TEST_TABLE_SLOTS.set(None);
+        TEST_SYNC_RING.set(None);
+    }
+
+    /// The walk over a changed page counts the records it mirrors in noted slots by what they are (`check`), and
+    /// with the switch leaves exactly those to their draws, keeping nothing of them.
+    #[test]
+    fn the_walk_counts_and_leaves_the_records_of_noted_slots() {
+        const PART: u32 = 2 * TABLED_BLOCK;
+        let Some(heap) = HostHeap::new(false, 2 * PART) else {
+            return; // no host GPU
+        };
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        TEST_SYNC_RING.set(Some(0));
+        // Two parts with the same bytes: the first block's records are no views, the second's carry a view's tag
+        // (of no view the layer has: nothing is made of them either).
+        let mut title = vec![0u8; 2 * PART as usize * 32];
+        for (i, record) in title.chunks_exact_mut(32).enumerate() {
+            let slot = i as u32 % PART;
+            record.fill(slot as u8 ^ 0xa5);
+            let tag = if slot >= TABLED_BLOCK { VIEW_TAG } else { 0x2222_2222 };
+            record[..4].copy_from_slice(&tag.to_le_bytes());
+            // (No view of this number and generation exists.)
+            record[4..12].copy_from_slice(&[0xff; 8]);
+        }
+        let frame = crate::frame::current();
+        // In each part: a draw that ran (a plain record, a view) and a dropped one (a plain record, a view).
+        let noted = [(10, false), (TABLED_BLOCK + 6, false), (20, true), (TABLED_BLOCK + 16, true)];
+        TEST_TABLE_SLOTS.set(Some(2));
+        for part in 0..2 {
+            for (slot, dropped) in noted {
+                heap.table_slot_now(part * PART + slot, dropped, frame);
+            }
+        }
+        let start = title.as_ptr() as u64;
+        let walk = |mode: u8, part: u32| {
+            TEST_TABLE_SLOTS.set(Some(mode));
+            let slots = u64::from(part * PART)..u64::from((part + 1) * PART);
+            let from = start as usize + (part * PART) as usize * 32;
+            let page = &title[(part * PART) as usize * 32..((part + 1) * PART) as usize * 32];
+            let before = [2, 3, 4, 5].map(|i| TABLE_SLOTS[i].load(Relaxed));
+            let out = heap.mirror_copied_page(slots, (start, 32), from, page);
+            (out, [2, 3, 4, 5].map(|i| TABLE_SLOTS[i].load(Relaxed) - before[i - 2]))
+        };
+        let all = u64::from(PART);
+        // `check`: every record mirrored as ever, the four counted by what they are.
+        assert_eq!(walk(2, 0), ((all, all), [1, 1, 1, 1]));
+        // On: the four are left to their draws, the same four counted.
+        assert_eq!(walk(1, 1), ((all, all - 4), [1, 1, 1, 1]));
+        {
+            let copied = heap.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for slot in 0..PART {
+                let is_noted = noted.iter().any(|&(s, _)| s == slot);
+                assert!(copied[slot as usize] != 0, "check keeps what it mirrored (slot {slot})");
+                assert_eq!(copied[(PART + slot) as usize] != 0, !is_noted, "slot {slot} of the part walked with the switch");
+                if !is_noted {
+                    assert_eq!(copied[slot as usize], copied[(PART + slot) as usize]);
+                }
+            }
+        }
+        // Off: the records left before are mirrored now (nothing was kept of them), and nothing is counted.
+        assert_eq!(walk(0, 1), ((all, 4), [0; 4]));
+        TEST_TABLE_SLOTS.set(None);
+        TEST_SYNC_RING.set(None);
     }
 }

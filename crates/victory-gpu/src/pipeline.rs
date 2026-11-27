@@ -70,6 +70,9 @@ pub(crate) struct Shader {
     /// ([`Shader::walks`]).
     #[cfg(windows)]
     walks: OnceLock<bool>,
+    /// The table entries its program reads, once asked for ([`Shader::table_entries`]).
+    #[cfg(windows)]
+    tables: OnceLock<Vec<(u8, u32)>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -123,6 +126,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 walks: OnceLock::new(),
+                #[cfg(windows)]
+                tables: OnceLock::new(),
             })
         })
         .clone()
@@ -143,6 +148,7 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         container: container.to_vec(),
         translated: OnceLock::new(),
         walks: OnceLock::new(),
+        tables: OnceLock::new(),
     });
     let translated = shader.translated().is_some();
     let made = (translated && compute).then(|| make::warm(vec![shader])).flatten();
@@ -204,6 +210,81 @@ impl Shader {
             })
             .as_ref()
     }
+}
+
+#[cfg(windows)]
+impl Shader {
+    /// The entries of descriptor tables its program reads, as (root parameter, dwords into the table): from its
+    /// translation if it has one, else from the container's own account of the program, with no translation made
+    /// (a program the layer leaves out or refuses still says what it reads). `None`: not known yet, and this
+    /// frame's share of looks at containers is spent ([`may_look`]). A container that cannot be read has none.
+    fn table_entries(&self) -> Option<&[(u8, u32)]> {
+        if let Some(known) = self.tables.get() {
+            return Some(known);
+        }
+        let of = |used: &[victory_shader::UsedResource]| -> Vec<(u8, u32)> {
+            used.iter().filter(|u| u.root == victory_shader::RootType::Table).map(|u| (u.slot, u.table_offset_dwords)).collect()
+        };
+        let entries = match self.translated.get() {
+            Some(Some(t)) => of(&t.used),
+            _ => {
+                if !may_look() {
+                    return None;
+                }
+                use victory_shader::{Container, FourCC, HwStage};
+                let programs = Container::parse(&self.container)
+                    .ok()
+                    .and_then(|c| c.part(FourCC::DXIL).and_then(|part| victory_shader::native_programs(part.data).ok()))
+                    .unwrap_or_default();
+                programs
+                    .into_iter()
+                    .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))
+                    .map(|p| of(&p.used))
+                    .unwrap_or_default()
+            }
+        };
+        Some(self.tables.get_or_init(|| entries))
+    }
+}
+
+/// Whether one more container may be looked at in this frame for [`Shader::table_entries`]: at most
+/// [`LOOKS_A_FRAME`], on the thread that records (the title binds about a thousand programs the layer leaves out
+/// at the world's first frame).
+#[cfg(windows)]
+fn may_look() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    const LOOKS_A_FRAME: u64 = 32;
+    /// The frame (high bits) and the looks made in it (low 16 bits).
+    static LOOKS: AtomicU64 = AtomicU64::new(0);
+    let frame = crate::frame::current() << 16;
+    let now = LOOKS.load(Relaxed);
+    let next = if now & !0xffff == frame { now + 1 } else { frame + 1 };
+    if next & 0xffff > LOOKS_A_FRAME {
+        return false;
+    }
+    // (Two threads at once may each take one; the bound is not exact.)
+    LOOKS.store(next, Relaxed);
+    true
+}
+
+/// The table entries the programs of the title's pipeline `this` read, each as (root parameter, dwords into the
+/// table); `None` while one of its programs has not been looked at ([`Shader::table_entries`]).
+#[cfg(windows)]
+pub(crate) fn table_entries<'a>(this: This) -> Option<&'a [(u8, u32)]> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if let Some(known) = p.tables.get() {
+        return Some(known);
+    }
+    let mut all: Vec<(u8, u32)> = Vec::new();
+    for shader in &p.shaders {
+        all.extend_from_slice(shader.table_entries()?);
+    }
+    all.sort_unstable();
+    all.dedup();
+    Some(p.tables.get_or_init(|| all))
 }
 
 #[cfg(windows)]
@@ -477,6 +558,9 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// The table entries its programs read, once known ([`table_entries`]).
+    #[cfg(windows)]
+    tables: OnceLock<Vec<(u8, u32)>>,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -672,6 +756,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        tables: OnceLock::new(),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
