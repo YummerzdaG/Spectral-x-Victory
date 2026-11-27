@@ -1667,7 +1667,47 @@ impl State {
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
+    /// With `VICTORY_PLANE_NOW=1`, a depth plane used before its pass is
+    /// given its twin's contents first ([`State::planes_due`]).
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh);
+        if done && self.planes_due(list) {
+            return self.prepare_for_once(list, indexed, mesh);
+        }
+        done
+    }
+
+    /// (`VICTORY_PLANE_NOW=1`, after Yaekai's victory-scarlett-3070) After a
+    /// bind: the depth planes this draw uses before their pass get it now,
+    /// and the title's state is set again (`replay`): true then, and the
+    /// caller binds anew. The first 30 are logged.
+    fn planes_due(&mut self, list: &HostList) -> bool {
+        if !crate::host::plane_now() {
+            return false;
+        }
+        let late = list.take_plane_late();
+        if late.is_empty() {
+            return false;
+        }
+        crate::host::PLANE_LATE[0].fetch_add(late.len() as u64, Ordering::Relaxed);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 30 {
+            for (depth, _) in &late {
+                // SAFETY: a live texture.
+                let d = unsafe { depth.texture.GetDesc() };
+                tracing::info!(
+                    depth = format_args!("{}x{}x{} format {}", d.Width, d.Height, d.DepthOrArraySize, d.Format.0),
+                    "a depth plane used before the pass that gives it its twin's contents: the pass recorded before this use (VICTORY_PLANE_NOW=1)"
+                );
+            }
+        }
+        list.planes_now(&late);
+        crate::host::PLANE_LATE[1].fetch_add(late.len() as u64, Ordering::Relaxed);
+        self.replay(list);
+        true
+    }
+
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;

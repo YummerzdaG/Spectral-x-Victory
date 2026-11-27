@@ -1765,6 +1765,10 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// With `VICTORY_PLANE_NOW=1`: depth planes used since the last draw
+    /// before the pass that gives them their twin's contents
+    /// ([`HostList::planes_now`]).
+    plane_late: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -2096,12 +2100,31 @@ impl PlanePass {
     }
 }
 
+/// `VICTORY_PLANE_NOW=1` (off by default): a depth plane whose twin a list
+/// wrote is given the twin's contents ([`HostList::pass_plane`]) before the
+/// draw that next uses it, not when the list closes: such a use read the
+/// plane as it was (the tiled lighting's material-class plane, about once
+/// a frame in our cell and boat runs: "times used before the pass" on the
+/// frame line). Ported by hand from Yaekai's victory-scarlett-3070
+/// (183ac80f, 50bd954e; GPL-3.0-or-later), which ties it to streaks, shiny
+/// skin and a dark band across the eyes on characters.
+pub(crate) fn plane_now() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_some_and(|v| v == "1"))
+}
+
+/// (`VICTORY_PLANE_NOW=1`) Depth planes found used before their pass at a
+/// draw, and those given their twin before it.
+pub(crate) static PLANE_LATE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Records into `list` the pass that draws `plane`, the twin of the depth
 /// plane of `depth`, into that plane: `depth` in the depth-write state,
 /// `plane` readable by pixel shaders. The pass sets the list's descriptor
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: it is for a list that
 /// records nothing of the title's after it.
+/// (With `VICTORY_PLANE_NOW=1` also mid-list: the caller, `crate::draw`,
+/// sets the title's state again after it.)
 fn record_plane_pass(
     owner: &HostList,
     depth: &ID3D12Resource,
@@ -5534,6 +5557,7 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                plane_late: Mutex::default(),
                 prelude,
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
@@ -8255,6 +8279,13 @@ impl HostList {
         if copy && !colour && twin.plane.is_some() {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
+            // With `VICTORY_PLANE_NOW=1` the pass is recorded before the draw
+            // that uses the plane (`crate::draw::State::prepare_for`), which
+            // takes the mark off ([`HostList::planes_now`]); a use that is not
+            // a draw's keeps it, and the pass runs when the list closes.
+            if plane_now() {
+                self.plane_late.lock().unwrap_or_else(|e| e.into_inner()).push((depth.clone(), twin.clone()));
+            }
         }
         drop(twins);
         if copy {
@@ -8267,6 +8298,28 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// (`VICTORY_PLANE_NOW=1`) The depth planes used before their pass
+    /// since the last call.
+    pub(crate) fn take_plane_late(&self) -> Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)> {
+        let mut late = self.plane_late.lock().unwrap_or_else(|e| e.into_inner());
+        if late.is_empty() { Vec::new() } else { std::mem::take(&mut *late) }
+    }
+
+    /// (`VICTORY_PLANE_NOW=1`) Records now the pass that draws each plane's
+    /// twin into the plane ([`HostList::pass_plane`]), which otherwise runs
+    /// when the list closes: the caller sets the title's state on the list
+    /// again (`crate::draw::State::replay`) and binds anew before its draw.
+    pub(crate) fn planes_now(&self, late: &[(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)]) {
+        for (depth, twin) in late {
+            self.pass_plane(depth, twin);
+            // Done: not again when the list closes, unless the twin is
+            // written again (`twin_use` marks it then).
+            if let Some(u) = self.twins.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(std::sync::Arc::as_ptr(twin) as usize)) {
+                u.late = false;
+            }
+        }
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -10600,6 +10653,12 @@ impl Meter {
                 "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its                  pass over textures picked by index; {:.0} buffer slots looked at by its pass over buffer views",
                 texture_us as f64 / 1e3 / frames,
                 slots as f64 / frames
+            );
+        }
+        if plane_now() {
+            let [late, now] = [0, 1].map(|i| PLANE_LATE[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!(
+                "depth planes found used before the pass that gives them their twin per frame (VICTORY_PLANE_NOW=1): {late:.2}, given it before that use {now:.2}"
             );
         }
         crate::shadow::exact_line(frames);
