@@ -5119,6 +5119,15 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        if crate::shadow::relay_merge_check() {
+            let [stretches, bytes, wrong] =
+                [0, 1, 2].map(|i| crate::shadow::RELAY_MERGE_CHECK[i].load(Ordering::Relaxed));
+            tracing::info!(
+                "the relay's merge checked since the start (VICTORY_RELAY_MERGE=check): {stretches} stretches, {:.1} MB, \
+                 {wrong} where the wide merge differed from the byte loop (must be 0)",
+                bytes as f64 / 1e6
+            );
+        }
         let [wrote, kept, left] = crate::shadow::echo_stats().map(|n| n as f64 / frames);
         tracing::info!(
             "the relay's write-back per frame: {wrote:.0} pages of 64 KiB written into title memory, {kept:.0} of them kept \
