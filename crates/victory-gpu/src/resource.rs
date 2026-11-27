@@ -1170,6 +1170,9 @@ struct Hosted {
     gone: std::sync::atomic::AtomicBool,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
+    /// With [`record_sweep`]: when [`texture_at`] last handed it out
+    /// (`crate::host::moment`; 0: never).
+    asked: std::sync::atomic::AtomicU64,
 }
 
 /// Counts for the memory line: host copies of textures the title fills
@@ -1936,6 +1939,9 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    // Placed records nothing wants any more ([`record_sweep`]).
+    let sweep = record_sweep();
+    let mut candidates = Vec::new();
     let all = textures();
     for &at in all.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -1971,7 +1977,12 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire_slow(host);
         }
+        if sweep != 0 && candidates.len() < RECORDS_A_SWEEP && record_idle(at, RECORD_IDLE) {
+            candidates.push(at);
+        }
     }
+    // The records go with the table's lock let go: their release takes it.
+    drop(all);
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -1981,6 +1992,286 @@ pub(crate) fn let_go_idle() {
             )
         });
     }
+    if sweep != 0 {
+        sweep_records(candidates, sweep, RECORD_IDLE, QUARANTINE);
+        say_records(sweep);
+    }
+}
+
+/// `VICTORY_PLACED_RECORD_SWEEP=1` / `=check` (off by default): the records
+/// of textures the title placed in its memory go when nothing has wanted
+/// them for a minute. [`texture_at`] makes one for every address and
+/// description a view ever named and none was ever let go (the host copies
+/// are, by [`let_go_idle`]): 482,632 after 28 minutes of the open world and
+/// 15,500 more a minute, beside a process heap growing 75 MB a minute.
+///
+/// A record goes ([`record_idle`]) when it is placed, has no host copy,
+/// was neither handed out by [`texture_at`] (`Hosted::asked`) nor used
+/// (`Hosted::used`) for [`RECORD_IDLE`], and nothing holds a reference to it
+/// ([`hold`]). It goes in two steps ([`sweep_records`]): out of
+/// [`PLACED_TEXTURES`] first, so that a view of that memory makes a new
+/// record as at first sight; then, after [`QUARANTINE`] as a live object (a
+/// thread that took its address from the map just before is long done with
+/// it), its own reference is let go and `Drop for Resource` takes it out of
+/// the table of textures and the texture, descriptor and copy-back tables. A
+/// record that came back meanwhile (asked, used, held, given a host copy)
+/// waits again; its host copy goes the usual way. Holders that keep the
+/// address longer than a call are listed in face\DESIGN_memory_growth.md
+/// 5.2: each holds the host copy, a reference, or only a number to compare.
+///
+/// `=check`: nothing goes; the records that would go are counted with
+/// their bytes, and so are later views that asked for one of them again.
+fn record_sweep() -> u8 {
+    #[cfg(test)]
+    {
+        let mode = TEST_SWEEP.load(std::sync::atomic::Ordering::Relaxed);
+        if mode != 0 {
+            return mode;
+        }
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_PLACED_RECORD_SWEEP").as_deref() {
+            Ok("1") => SWEEP_ON,
+            Ok("check") => SWEEP_CHECK,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                mode = if mode == SWEEP_ON { "1" } else { "check" },
+                idle_s = RECORD_IDLE.0 / 1000,
+                quarantine_s = QUARANTINE.0 / 1000,
+                "records of placed textures nothing asked for go (VICTORY_PLACED_RECORD_SWEEP)"
+            );
+        }
+        mode
+    })
+}
+const SWEEP_ON: u8 = 1;
+const SWEEP_CHECK: u8 = 2;
+
+/// Tests: [`record_sweep`]'s mode without the variable.
+#[cfg(test)]
+static TEST_SWEEP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// How long a placed record must have been neither handed out nor used
+/// before it goes: milliseconds and frames.
+const RECORD_IDLE: (u64, u64) = (60_000, 600);
+/// How long a record taken out of [`PLACED_TEXTURES`] stays a live object
+/// before its reference is let go: milliseconds and frames.
+const QUARANTINE: (u64, u64) = (10_000, 64);
+/// Records taken out in one sweep at most (the sweep runs once a second).
+const RECORDS_A_SWEEP: usize = 65_536;
+
+/// With [`record_sweep`]: each placed record's key in [`PLACED_TEXTURES`],
+/// noted where [`texture_at`] made it (the key leaves the record's own
+/// description, which keeps no filler words).
+#[cfg(windows)]
+static RECORD_KEYS: std::sync::Mutex<std::collections::BTreeMap<usize, (u64, [u32; 14])>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A record taken out of [`PLACED_TEXTURES`], waiting as a live object.
+#[cfg(windows)]
+struct Quarantined {
+    at: usize,
+    key: (u64, [u32; 14]),
+    /// When it was taken out, or came back last (`crate::host::moment`).
+    since: u64,
+    came_back: bool,
+}
+
+#[cfg(windows)]
+static QUARANTINED: std::sync::Mutex<Vec<Quarantined>> = std::sync::Mutex::new(Vec::new());
+
+/// `=check`: the records counted as ones that would go (each once until a
+/// view asks for it again), and their keys.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+static WOULD_GO: std::sync::Mutex<(
+    std::collections::BTreeSet<usize>,
+    std::collections::BTreeSet<(u64, [u32; 14])>,
+)> = std::sync::Mutex::new((std::collections::BTreeSet::new(), std::collections::BTreeSet::new()));
+
+/// [`record_sweep`]'s counts since the start: taken out of the map,
+/// released, came back in quarantine, candidates without a key (or whose
+/// key named another record), freed while named (the last guard refused a
+/// release: must be 0); `=check`: would go, their bytes of title memory,
+/// asked for again afterwards.
+#[cfg(windows)]
+static RECORD_COUNTS: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+const UNNAMED: usize = 0;
+const RELEASED: usize = 1;
+const CAME_BACK: usize = 2;
+const NO_KEY: usize = 3;
+const FREED_WHILE_NAMED: usize = 4;
+const WOULD: usize = 5;
+const WOULD_BYTES: usize = 6;
+const NEEDED_BACK: usize = 7;
+
+/// The moment [`record_sweep`] stamps and compares (`crate::host::moment`,
+/// at least 1: 0 is "never", and in a run's first tenth of a second the
+/// moment itself is 0).
+#[cfg(windows)]
+fn sweep_moment() -> u64 {
+    crate::host::moment().max(1)
+}
+
+/// [`texture_at`] hands out record `at`, named by `key`, made just now if
+/// `made`. Under [`PLACED_TEXTURES`]' lock.
+#[cfg(windows)]
+fn record_asked(at: usize, key: (u64, [u32; 14]), made: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = record_sweep();
+    if mode == 0 {
+        return;
+    }
+    resource(at as This).host.asked.store(sweep_moment(), Relaxed);
+    if made {
+        RECORD_KEYS.lock().unwrap_or_else(|e| e.into_inner()).insert(at, key);
+    } else if mode == SWEEP_CHECK {
+        let mut would = WOULD_GO.lock().unwrap_or_else(|e| e.into_inner());
+        if would.1.remove(&key) {
+            would.0.remove(&at);
+            RECORD_COUNTS[NEEDED_BACK].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Whether placed record `at` may go: no host copy, not handed out and not
+/// used for `idle` (milliseconds, frames), and no reference but its own.
+#[cfg(windows)]
+fn record_idle(at: usize, (ms, frames): (u64, u64)) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(at as This);
+    r.host.placed.load(Relaxed)
+        && crate::host::long_ago(r.host.asked.load(Relaxed), ms, frames)
+        && crate::host::long_ago(r.host.used.load(Relaxed), ms, frames)
+        && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        && crate::object::references(at as This) == 1
+}
+
+/// [`record_sweep`]'s two steps for `candidates` (from [`let_go_idle`]'s
+/// walk, the table's lock let go): each is taken out of
+/// [`PLACED_TEXTURES`] if it is still idle there (`idle`), and the records
+/// in quarantine for `quarantine` (milliseconds, frames) that did not come
+/// back are released. With `=check`, only counted.
+#[cfg(windows)]
+fn sweep_records(candidates: Vec<usize>, mode: u8, idle: (u64, u64), quarantine: (u64, u64)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if mode == SWEEP_CHECK {
+        let keys = RECORD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut would = WOULD_GO.lock().unwrap_or_else(|e| e.into_inner());
+        for at in candidates {
+            let Some(&key) = keys.get(&at) else {
+                RECORD_COUNTS[NO_KEY].fetch_add(1, Relaxed);
+                continue;
+            };
+            if would.0.insert(at) {
+                would.1.insert(key);
+                RECORD_COUNTS[WOULD].fetch_add(1, Relaxed);
+                RECORD_COUNTS[WOULD_BYTES].fetch_add(placed_bytes(&key.1).unwrap_or(0), Relaxed);
+            }
+        }
+        return;
+    }
+    // 1. Out of the map: under its lock nothing can hand the record out, so
+    // it is looked at once more there.
+    let mut out = Vec::new();
+    for at in candidates {
+        let key = RECORD_KEYS.lock().unwrap_or_else(|e| e.into_inner()).get(&at).copied();
+        let Some(key) = key else {
+            RECORD_COUNTS[NO_KEY].fetch_add(1, Relaxed);
+            continue;
+        };
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&key) != Some(&at) {
+            RECORD_COUNTS[NO_KEY].fetch_add(1, Relaxed);
+            continue;
+        }
+        if !record_idle(at, idle) {
+            continue;
+        }
+        map.remove(&key);
+        drop(map);
+        RECORD_COUNTS[UNNAMED].fetch_add(1, Relaxed);
+        out.push(Quarantined { at, key, since: sweep_moment(), came_back: false });
+    }
+    // 2. Released after the quarantine, unless they came back.
+    let mut due = Vec::new();
+    {
+        let mut quarantined = QUARANTINED.lock().unwrap_or_else(|e| e.into_inner());
+        quarantined.extend(out);
+        quarantined.retain_mut(|q| {
+            if !crate::host::long_ago(q.since, quarantine.0, quarantine.1) {
+                return true;
+            }
+            let r = resource(q.at as This);
+            let back = r.host.asked.load(Relaxed) > q.since
+                || r.host.used.load(Relaxed) > q.since
+                || r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                || crate::object::references(q.at as This) != 1;
+            if back {
+                if !q.came_back {
+                    q.came_back = true;
+                    RECORD_COUNTS[CAME_BACK].fetch_add(1, Relaxed);
+                }
+                q.since = sweep_moment();
+                return true;
+            }
+            due.push((q.at, q.key));
+            false
+        });
+    }
+    for (at, key) in due {
+        // The last guard: named again by its key, held, or given a host copy
+        // since the look above. (None of these can happen while it is out of
+        // the map and idle: a count here is a fault of this sweep.)
+        let named = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).get(&key) == Some(&at);
+        let r = resource(at as This);
+        let busy = named
+            || crate::object::references(at as This) != 1
+            || r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if busy {
+            RECORD_COUNTS[FREED_WHILE_NAMED].fetch_add(1, Relaxed);
+            QUARANTINED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Quarantined { at, key, since: sweep_moment(), came_back: true });
+            continue;
+        }
+        RECORD_KEYS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
+        RECORD_COUNTS[RELEASED].fetch_add(1, Relaxed);
+        // Its own reference: `Drop for Resource` once nothing else holds it.
+        crate::object::release_boxed::<Resource>(at as This);
+    }
+}
+
+/// [`record_sweep`]'s line, every fifth sweep (about every 5 s).
+#[cfg(windows)]
+fn say_records(mode: u8) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !SWEEPS.fetch_add(1, Relaxed).is_multiple_of(5) {
+        return;
+    }
+    let c = [0, 1, 2, 3, 4, 5, 6, 7].map(|i| RECORD_COUNTS[i].load(Relaxed));
+    let alive = textures().len();
+    let named = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let waiting = QUARANTINED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    tracing::info!(
+        "records of placed textures (VICTORY_PLACED_RECORD_SWEEP={}): {alive} title textures alive, {named} placed records named; \
+         since the start {} taken out of the map, {} released, {} came back in quarantine, {waiting} in quarantine now, {} \
+         without their key; freed while named {} (must be 0); would go {} ({} MB of title memory), asked for again after that {}",
+        if mode == SWEEP_ON { "1" } else { "check" },
+        c[UNNAMED],
+        c[RELEASED],
+        c[CAME_BACK],
+        c[NO_KEY],
+        c[FREED_WHILE_NAMED],
+        c[WOULD],
+        c[WOULD_BYTES] >> 20,
+        c[NEEDED_BACK],
+    );
 }
 
 /// For the memory line: the host copies the sweep never lets go
@@ -2506,6 +2797,7 @@ fn hand_out_resource(
             no_room: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             placed: std::sync::atomic::AtomicBool::new(false),
+            asked: std::sync::atomic::AtomicU64::new(0),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2937,6 +3229,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        record_asked(r, (address, *desc), false);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -2963,6 +3256,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    record_asked(out as usize, (address, *desc), true);
     Some(out)
 }
 
@@ -4884,5 +5178,72 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(resource_release(image), 0);
         assert_ne!(crate::descriptor::views_forgotten(), forgotten, "a released resource took its view with it");
         slot::<Release>(h, 0x10)(h);
+    }
+
+    /// VICTORY_PLACED_RECORD_SWEEP: a placed record nothing asks for goes in
+    /// two steps (out of the map, then its own reference let go); a view of
+    /// the same memory one frame after the first step makes a new, whole
+    /// record, which the release leaves alone; a held record, one with a host
+    /// copy and one asked for in quarantine stay.
+    #[cfg(windows)]
+    #[test]
+    fn placed_records_go_and_are_made_again() {
+        use std::sync::atomic::Ordering::Relaxed;
+        TEST_SWEEP.store(SWEEP_ON, Relaxed);
+        // Title memory for the texture, kept for the run.
+        let memory: &'static mut [u8] = Box::leak(vec![0u8; 3 << 16].into_boxed_slice());
+        let address = (memory.as_ptr() as u64 + 0xffff) & !0xffff;
+        let desc = [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0x105, 0, 0];
+        let named = || PLACED_TEXTURES.lock().unwrap().get(&(address, desc)).copied();
+        let alive = |at: usize| textures().contains(&at);
+        let (now, never) = ((0, 0), (u64::MAX, u64::MAX));
+        let released = RECORD_COUNTS[RELEASED].load(Relaxed);
+        let first = texture_at(address, &desc).expect("a record") as usize;
+        assert!(record_idle(first, now));
+        assert!(!record_idle(first, RECORD_IDLE), "asked just now");
+        // Step 1: out of the map; it waits as a live object.
+        sweep_records(vec![first], SWEEP_ON, now, never);
+        assert_eq!(named(), None);
+        assert!(alive(first), "a live object in quarantine");
+        // Named again one frame later: a new record, whole, in the map.
+        let second = texture_at(address, &desc).expect("a new record") as usize;
+        assert_ne!(second, first);
+        assert!(resource(second as This).host.placed.load(Relaxed));
+        assert_eq!(named(), Some(second));
+        // Step 2: the old one's reference let go; the new one untouched.
+        sweep_records(Vec::new(), SWEEP_ON, now, now);
+        assert!(!alive(first), "released");
+        assert_eq!(RECORD_COUNTS[RELEASED].load(Relaxed), released + 1);
+        assert_eq!(texture_at(address, &desc).map(|r| r as usize), Some(second));
+        assert!(alive(second));
+        // A held record is not a candidate, and is one again once let go.
+        let held = hold(second as This).expect("held");
+        assert!(!record_idle(second, now));
+        drop(held);
+        assert!(record_idle(second, now));
+        // One asked for in quarantine (by a thread that had its address
+        // before step 1) comes back and stays; idle again, it goes.
+        let back = RECORD_COUNTS[CAME_BACK].load(Relaxed);
+        sweep_records(vec![second], SWEEP_ON, now, never);
+        assert_eq!(named(), None);
+        resource(second as This).host.asked.store(u64::MAX, Relaxed);
+        sweep_records(Vec::new(), SWEEP_ON, now, now);
+        assert!(alive(second), "came back: kept");
+        assert_eq!(RECORD_COUNTS[CAME_BACK].load(Relaxed), back + 1);
+        resource(second as This).host.asked.store(0, Relaxed);
+        sweep_records(Vec::new(), SWEEP_ON, now, now);
+        assert!(!alive(second), "idle again: released");
+        // Asked for again: a third record, whole.
+        let third = texture_at(address, &desc).expect("a third record") as usize;
+        assert_eq!(named(), Some(third));
+        assert!(resource(third as This).host.placed.load(Relaxed));
+        // With a host copy it is no candidate.
+        if crate::host::host().is_some() {
+            let copy = host_resource(third as This);
+            assert!(copy.is_some(), "a host copy");
+            assert!(!record_idle(third, now), "a record with a host copy stays");
+        }
+        assert_eq!(RECORD_COUNTS[FREED_WHILE_NAMED].load(Relaxed), 0);
+        TEST_SWEEP.store(0, Relaxed);
     }
 }
