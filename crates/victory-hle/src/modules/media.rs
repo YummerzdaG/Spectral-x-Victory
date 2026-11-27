@@ -3,6 +3,8 @@
 //! URLs over the network, past `modules::net`. Titles get a proxy that
 //! opens local files only, with paths on our virtual drives rewritten to
 //! their host folders, and forwards everything else to the host's resolver.
+//! Files it opens (the synchronous way, which the title uses) are counted on
+//! the `audio voices` line, and named: the host decodes their sound.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -11,6 +13,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use super::audio::voices::{self, Count};
 use super::files;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -313,7 +316,27 @@ extern "system" fn create_from_url(
         *mut u32,
         *mut Unknown,
     ) -> HRESULT = unsafe { Host::method(host, 3) };
-    f(host, url.as_ptr(), flags, props, kind, object)
+    let hr = f(host, url.as_ptr(), flags, props, kind, object);
+    opened(&url, hr);
+    hr
+}
+
+/// Counts a file the title opened through Media Foundation for the `audio
+/// voices` line, and names the first ones (the host decodes their sound,
+/// which our audio counts never see).
+fn opened(url: &[u16], hr: HRESULT) {
+    static NAMED: AtomicU32 = AtomicU32::new(0);
+    let path = || String::from_utf16_lossy(url.strip_suffix(&[0]).unwrap_or(url));
+    if hr < 0 {
+        voices::lost(Count::MediaFailed, || {
+            format!("Media Foundation could not open {} (error {hr:#010x})", path())
+        });
+    } else {
+        voices::add(Count::MediaOpened, 1);
+        if voices::on() && NAMED.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!(path = path(), "media: a file opened through Media Foundation");
+        }
+    }
 }
 
 extern "system" fn begin_from_url(
@@ -521,6 +544,16 @@ mod tests {
             r"C:\Windows\a.wav"
         );
         assert_eq!(text(&local(&wide("clip.mp4")).unwrap()), "clip.mp4");
+    }
+
+    #[test]
+    fn opens_are_counted_for_the_audio_line() {
+        let before = [Count::MediaOpened, Count::MediaFailed].map(voices::total);
+        let url = with_nul(&wide(r"C:\movies\a.mp4"));
+        opened(&url, S_OK);
+        opened(&url, UNSUPPORTED_SCHEME);
+        let now = [Count::MediaOpened, Count::MediaFailed].map(voices::total);
+        assert!(now.iter().zip(before).all(|(&n, b)| n > b), "{now:?} after {before:?}");
     }
 
     #[test]

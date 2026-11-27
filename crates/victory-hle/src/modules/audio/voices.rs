@@ -41,9 +41,14 @@ pub(crate) enum Count {
     CommandsNotCarriedOut,
     /// Coprocessor messages lost to a full queue.
     MessagesDropped,
+    /// Files the title opened through Media Foundation (the host decodes
+    /// them: video with its sound track).
+    MediaOpened,
+    /// Files Media Foundation could not open.
+    MediaFailed,
 }
 
-const COUNTS: usize = 14;
+const COUNTS: usize = 16;
 
 impl Count {
     const ALL: [Count; COUNTS] = [
@@ -61,6 +66,8 @@ impl Count {
         Count::DspTransformSound,
         Count::CommandsNotCarriedOut,
         Count::MessagesDropped,
+        Count::MediaOpened,
+        Count::MediaFailed,
     ];
 
     /// Counts that stay 0 in a session where our code loses no voice.
@@ -72,6 +79,7 @@ impl Count {
                 | Count::OpusPackets
                 | Count::DspConvolutionSound
                 | Count::DspTransformSound
+                | Count::MediaOpened
         )
     }
 
@@ -91,6 +99,8 @@ impl Count {
             Count::DspTransformSound => "dsp transform blocks with sound returned silent",
             Count::CommandsNotCarriedOut => "coprocessor commands not carried out",
             Count::MessagesDropped => "coprocessor messages dropped",
+            Count::MediaOpened => "media files opened",
+            Count::MediaFailed => "media files that did not open",
         }
     }
 }
@@ -190,8 +200,9 @@ mod tests {
         let line = line(&now, &last);
         let (counted, zero) = line.split_once("MUST BE 0: ").unwrap();
         assert!(counted.contains("xma voices 7 (+2), opus streams 0,"), "{line}");
+        assert!(counted.ends_with("media files opened 0; "), "{line}");
         assert!(zero.starts_with("xma bad 0, xma silent 0, xma empty 0, opus bad 2 (+2),"), "{line}");
-        assert!(zero.ends_with("coprocessor messages dropped 0"), "{line}");
+        assert!(zero.ends_with("coprocessor messages dropped 0, media files that did not open 0"), "{line}");
         for count in Count::ALL {
             assert_eq!(line.matches(count.name()).count(), 1, "{line}");
         }
