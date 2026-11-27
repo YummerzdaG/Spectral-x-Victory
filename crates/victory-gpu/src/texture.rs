@@ -428,16 +428,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 ///
 /// What changes for the picture: a texture that arrives while the runtime
 /// is remapping may show a frame later. It never shows partly read.
-/// `VICTORY_DETILE_PARTIAL=1` (off by default): fx #1392's fallback in
+/// `VICTORY_DETILE_PARTIAL` (on unless `=0`): fx #1392's fallback in
 /// [`refresh_unlocked_with`]. A never-filled texture whose memory is
 /// partly mapped when a no-wait refresh misses has its mapped pages detiled
 /// and the rest zeroed, instead of being looked at again at its next
-/// refresh. Off since c36's boat run drew a whole face as coloured blocks
-/// (c36boaton f1600 / f1900): pages mapped but never filled, detiled, look
-/// like that; not proven, kept apart until it is.
+/// refresh (without it such a texture can stay blank). It was put behind
+/// this switch after c36's boat run drew a whole face as coloured blocks;
+/// the face root-cause work cleared it (11-27): that is the bake-overwrite
+/// fault (`VICTORY_UPLOAD_AFTER_COPY`), seen without #1392 too.
 fn detile_partial() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DETILE_PARTIAL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DETILE_PARTIAL").is_none_or(|v| v != "0"))
 }
 
 fn no_wait() -> bool {
