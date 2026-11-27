@@ -905,3 +905,171 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+/// A console wave of 64 threads with LDS. Every thread clears LDS[0]; the threads below s0
+/// take a lane branch, where the thread whose number is s1 raises the flag (LDS[0] = 1) and
+/// the others read it (`inside`: more code for those others); after the branch (`after`:
+/// more code for every thread) every thread reads the flag and stores it to dword 0 of the
+/// UAV. The shape of the title's reflection tiling (sr_tracing CS_Tiling_Generate_Opaque,
+/// 2cc4c197ee29e291): an LDS read and write in one lane-branch region, which two host waves
+/// cannot order, and which only raises a flag.
+fn flag_region(inside: &[u32], after: &[u32]) -> NativeProgram {
+    let mut words = vec![
+        0x7E0A_0280, // v_mov_b32 v5, 0: the flag's address
+        0x7E0C_0281, // v_mov_b32 v6, 1: what raises it
+        0xD834_0000,
+        0x0000_0505, // ds_write_b32 v5, v5: LDS[0] = 0
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | (8 + inside.len() as u32), // s_cbranch_execz to the restore of EXEC
+        0x7D84_0001, // v_cmp_eq_u32 vcc, s1, v0
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xD834_0000,
+        0x0000_0605, // ds_write_b32 v5, v6: the thread s1 raises the flag
+        0x8AFE_7E0E, // s_andn2_b64 exec, s[14:15], exec: the others
+        0xD8D8_0000,
+        0x0700_0005, // ds_read_b32 v7, v5: they read it
+    ];
+    words.extend_from_slice(inside);
+    words.extend_from_slice(&[
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+    ]);
+    words.extend_from_slice(after);
+    words.extend_from_slice(&[
+        0xD8D8_0000,
+        0x0000_0005, // ds_read_b32 v0, v5
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+    ]);
+    let mut native = native(&words);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 1 << 15; // 512 bytes of LDS
+    }
+    native
+}
+
+/// `flag_region` lowered for a host of 32-lane waves with `VICTORY_LDS_FLAGS` as given.
+fn flag_region_lowered(native: &NativeProgram, flags: bool) -> Result<lower::Lowered, ShaderError> {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let _flags = super::quad_tests::Switch::set(&lower::TEST_LDS_FLAGS, flags);
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let lowered = lower::lower(&lower::Parts {
+        native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    });
+    lower::TEST_HOST_WAVE.set(was);
+    lowered
+}
+
+#[test]
+fn a_lane_branch_region_that_only_raises_an_lds_flag_runs_as_two_host_waves() {
+    let native = flag_region(&[], &[]);
+    // (the test's own encodings, as the decoder reads them)
+    let text: Vec<String> = crate::gfx10::decode(&native.code)
+        .unwrap()
+        .iter()
+        .map(|i| i.text(true))
+        .collect();
+    for want in [
+        "ds_write_b32 v5, v5",
+        "s_cbranch_execz",
+        "v_cmp_eq_u32 vcc, s1, v0",
+        "ds_write_b32 v5, v6",
+        "s_andn2_b64 exec, s[14:15], exec",
+        "ds_read_b32 v7, v5",
+        "s_mov_b64 exec, s[14:15]",
+        "s_mov_b64 exec, s[12:13]",
+        "ds_read_b32 v0, v5",
+    ] {
+        assert!(text.iter().any(|t| t.starts_with(want)), "no `{want}` in {text:?}");
+    }
+    // Without the switch the region is refused: the program keeps the console's 64 lanes.
+    let off = flag_region_lowered(&native, false).expect("lower");
+    assert_eq!(off.wave_size, Some(64));
+    // With it: two host waves of 32.
+    let on = flag_region_lowered(&native, true).expect("lower");
+    assert_eq!(on.wave_size, Some(32));
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: on.dxil,
+        user_data: on.user_data,
+        samplers: on.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: on.root_cbvs,
+        root_srvs: on.root_srvs,
+        root_uavs: on.root_uavs,
+        root_indexed_views: Vec::new(),
+        half_views: on.half_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+    }
+    // On a GPU that takes waves of 32: the flag is up exactly when a thread below s0 has
+    // the number s1, in whichever host wave that thread and its readers are.
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (below, raiser, expected) in [(64u32, 3u32, 1u32), (64, 35, 1), (40, 39, 1), (40, 40, 0), (33, 32, 1), (20, 50, 0), (0, 0, 0), (1, 0, 1)] {
+        let Some(flag) = on_the_card(&shader, [below, raiser]) else {
+            break;
+        };
+        assert_eq!(flag, expected, "{below} threads in the branch, thread {raiser} raises the flag");
+        ran += 1;
+    }
+    if ran > 0 {
+        eprintln!("ran on the hardware device: the flag as the console leaves it in all {ran} cases");
+    }
+}
+
+#[test]
+fn a_region_that_does_more_than_raise_one_flag_stays_refused() {
+    let cases: [(&str, Vec<u32>, Vec<u32>); 4] = [
+        (
+            "a second word both read and written",
+            vec![
+                0xD834_0004,
+                0x0000_0605, // ds_write_b32 v5, v6 offset:4
+                0xD8D8_0004,
+                0x0800_0005, // ds_read_b32 v8, v5 offset:4
+            ],
+            vec![],
+        ),
+        (
+            "two different values stored",
+            vec![
+                0x7E10_0282, // v_mov_b32 v8, 2
+                0xD834_0000,
+                0x0000_0805, // ds_write_b32 v5, v8
+            ],
+            vec![],
+        ),
+        (
+            "a buffer store inside",
+            vec![
+                0x38 << 26 | 0x1C << 18,
+                0x80 << 24 | 2 << 16 | 6 << 8, // buffer_store_dword v6, off, s[8:11], 0
+            ],
+            vec![],
+        ),
+        (
+            "a value of the region used after it",
+            vec![],
+            vec![0x7E0C_0307], // v_mov_b32 v6, v7: what the region read
+        ),
+    ];
+    for (name, inside, after) in &cases {
+        let native = flag_region(inside, after);
+        let on = flag_region_lowered(&native, true).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(on.wave_size, Some(64), "{name}");
+    }
+}

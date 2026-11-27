@@ -186,6 +186,9 @@ pub(crate) struct Shader {
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
+    /// Tests: calls made of each `dx.op`, by its number ([`Self::op`]).
+    #[cfg(test)]
+    pub op_calls: std::collections::HashMap<u32, u32>,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -242,6 +245,8 @@ impl Shader {
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
+            #[cfg(test)]
+            op_calls: std::collections::HashMap::new(),
             threads: None,
             wave_size: None,
             lds_dwords: 0,
@@ -282,6 +287,10 @@ impl Shader {
             .function(&format!("dx.op.{name}"), fty, Some(attr), false);
         let mut all = vec![self.m.i32(opcode)];
         all.extend(args);
+        #[cfg(test)]
+        {
+            *self.op_calls.entry(opcode).or_default() += 1;
+        }
         self.m.call(block, f, all)
     }
 

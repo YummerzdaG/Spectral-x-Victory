@@ -92,6 +92,8 @@ mod lower;
 mod own_bits;
 #[cfg(all(test, windows))]
 mod pops_tests;
+#[cfg(all(test, windows))]
+mod quad_tests;
 mod rect;
 mod sampler;
 mod shader;
