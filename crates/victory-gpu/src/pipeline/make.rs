@@ -162,6 +162,10 @@ impl Pending {
         }
     }
 
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
     fn make(&self) {
         let _ = self.begun.set(Instant::now());
         self.make_with(|| {
