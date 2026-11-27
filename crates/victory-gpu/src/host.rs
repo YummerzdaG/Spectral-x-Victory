@@ -5433,6 +5433,13 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// The driver's version, as the system counts it (0: not known). Part of
+    /// what the pipelines made ahead are filed under (`pipeline::known`).
+    pub(crate) fn driver(&self) -> i64 {
+        // SAFETY: a plain query.
+        self.adapter.as_ref().map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {

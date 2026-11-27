@@ -26,7 +26,7 @@ pub(crate) struct GraphicsState {
     /// state for other target formats starts from it
     /// ([`GraphicsState::with_formats`]). Not part of
     /// [`GraphicsState::describe`].
-    blend_as_given: Option<D3D12_BLEND_DESC>,
+    pub(super) blend_as_given: Option<D3D12_BLEND_DESC>,
     pub(super) sample_mask: u32,
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
@@ -518,14 +518,15 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
-        // For the report when the host device is removed: what this thread
-        // has in the library from here on.
-        super::library::label(format!("{shaders:?}"));
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
             _ => None,
         };
+        // For the report when the host device is removed, and for the count
+        // of what the driver builds: what this thread has in the library
+        // from here on.
+        super::library::label(format!("{shaders:?}"), compute.is_some());
         if compute.is_none()
             && shaders
                 .iter()
@@ -663,21 +664,7 @@ impl HostPipeline {
                 }
             }
             for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
+                samplers.push(static_sampler(s, n as u32, visibility));
             }
             bound.push(stage);
         }
@@ -933,6 +920,30 @@ impl HostPipeline {
     }
 }
 
+/// A translated shader's static sampler `s` as the host's root signature
+/// has it, at `register` of the samplers' space.
+pub(super) fn static_sampler(
+    s: &victory_shader::emit::StaticSampler,
+    register: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s.filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+        MipLODBias: s.mip_lod_bias,
+        MaxAnisotropy: s.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+        MinLOD: s.min_lod,
+        MaxLOD: s.max_lod,
+        ShaderRegister: register,
+        RegisterSpace: SAMPLER_SPACE,
+        ShaderVisibility: visibility,
+    }
+}
+
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
@@ -1115,7 +1126,11 @@ fn root_signature(
     // The driver numbers static sampler states as they are first met: with
     // VICTORY_SAMPLER_ORDER=1 new ones are met first in the kept order
     // (`crate::sampler_order`), so pipelines from the library sample right.
-    crate::sampler_order::register(device, samplers);
+    // A process that makes pipelines ahead beside others adds no state to
+    // that order: a root signature that would is not made there.
+    if !crate::sampler_order::register(device, samplers) {
+        return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_ABORT));
+    }
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {

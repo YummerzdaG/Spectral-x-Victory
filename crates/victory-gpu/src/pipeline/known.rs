@@ -1,7 +1,8 @@
 //! Every pipeline the title has ever created, kept on disk
 //! (`VICTORY_PIPELINE_BOOK=1`), and their host pipelines made ahead of a run
-//! (`victory warm`), so that the driver's own cache on disk has them before
-//! a draw asks for one.
+//! (`victory make-pipelines`), so that a draw that asks for one finds it
+//! made: in the files a run loads from (`super::ahead`, with
+//! `VICTORY_SAMPLER_ORDER=1`), and in the driver's own cache on disk.
 //!
 //! The title creates 84,000 pipelines while it loads and draws with some
 //! 2,000 of them; which ones is known from earlier runs (`library`), and
@@ -10,7 +11,12 @@
 //! compiled when a draw wants it. Making all of them in the running title
 //! (`VICTORY_EARLY_ALL=1`) ended it inside the driver's compiler; made here,
 //! a compiler that crashes or hangs ends a child process, costs that pipeline
-//! alone and is named in `warm-bad.txt`.
+//! alone and is named in `warm-bad.txt`. What a run leaves out or is told
+//! not to build (`super::make::never_made`) is not made here either.
+//!
+//! A pipeline made again for the target formats bound at its draw
+//! (`super::make::for_formats`) is written down like one the title created:
+//! its formats are known only at that draw.
 //!
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and
@@ -61,7 +67,9 @@ fn book() -> Option<&'static Mutex<Book>> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |_, hash, _, _| {
+                shaders.insert(hash);
+            }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
@@ -87,7 +95,8 @@ fn book() -> Option<&'static Mutex<Book>> {
     .as_ref()
 }
 
-/// The title created a pipeline.
+/// The title created a pipeline (or a draw had one made again for the
+/// formats bound, `super::make::for_formats`).
 pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) {
     let Some(book) = book() else { return };
     let mut id = [0u8; 16];
@@ -98,28 +107,40 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
-    let mut entry = id.to_vec();
-    entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
-        let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
-        entry.push(stage);
-        entry.extend(hash);
-        if book.shaders.insert(hash) {
+        if book.shaders.insert(s.full) {
             let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
+            new.push(stage_number(s.stage));
+            new.extend(s.full);
             new.extend((s.container.len() as u32).to_le_bytes());
             new.extend(&s.container);
         }
+    }
+    let entry = entry(id, shaders, graphics);
+    book.new[1].extend((entry.len() as u32).to_le_bytes());
+    book.new[1].extend(entry);
+    book.added += 1;
+}
+
+fn stage_number(stage: &str) -> u8 {
+    STAGES.iter().position(|&x| x == stage).unwrap_or(0) as u8
+}
+
+/// A pipeline as `known-pipelines.bin` holds it ([`parse`] reads it back):
+/// its key, its shaders' stages and hashes, and its graphics state if it has
+/// one.
+fn entry(id: [u8; 16], shaders: &[Arc<Shader>], graphics: Option<&GraphicsState>) -> Vec<u8> {
+    let mut entry = id.to_vec();
+    entry.push(shaders.len() as u8);
+    for s in shaders {
+        entry.push(stage_number(s.stage));
+        entry.extend(s.full);
     }
     entry.push(u8::from(graphics.is_some()));
     if let Some(g) = graphics {
         g.put(&mut entry);
     }
-    book.new[1].extend((entry.len() as u32).to_le_bytes());
-    book.new[1].extend(entry);
-    book.added += 1;
+    entry
 }
 
 /// Writes what was noted.
@@ -197,30 +218,145 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
-/// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// What pipelines made ahead depend on besides the title's: the translator
+/// with its settings, the driver, and with `VICTORY_SAMPLER_ORDER=1` the
+/// kept order of static sampler states (its generation is part of every
+/// library name). The host is opened first: what the device says is part of
+/// the translator's settings.
 pub fn fingerprint() -> String {
+    let host = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
+        crate::sampler_order::start(&host.device);
     }
+    h.update(crate::sampler_order::salt().as_bytes());
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
-pub fn use_translations(dir: PathBuf) {
-    crate::shader_cache::use_shader_cache(dir);
+/// For `victory make-pipelines`, in every process of it and before anything
+/// else: the translations of earlier runs are in `shaders`, the kept order
+/// of static sampler states in `pipelines`, and what this process makes
+/// stays out of the runs' library and early list (`library::make_ahead`).
+pub fn use_caches(pipelines: PathBuf, shaders: PathBuf) {
+    crate::shader_cache::use_shader_cache(shaders);
+    super::library::make_ahead();
+    super::library::use_pipeline_cache(pipelines);
 }
 
-/// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// Whether what `victory make-pipelines` makes is kept in files a run loads
+/// from (`super::ahead`): only under the kept order of static sampler states
+/// (`VICTORY_SAMPLER_ORDER=1`), since each such pipeline is stored by one
+/// process and loaded by another. Otherwise it is the driver's own cache
+/// that keeps it.
+pub fn keeps() -> bool {
+    crate::sampler_order::on()
+}
+
+/// Where the files of pipelines made ahead go, and the first number free
+/// there.
+pub fn files() -> Option<(PathBuf, u32)> {
+    let dir = super::ahead::folder()?;
+    let next = super::ahead::next_number(&dir);
+    Some((dir, next))
+}
+
+/// Before the processes that make pipelines start, in the one that starts
+/// them: every static sampler state the shaders of `dir`'s book bring is
+/// listed in the kept order (`crate::sampler_order`), in the book's order.
+/// Processes that each added states as they met them would each number them
+/// their own way; with the list whole they all take it as it is
+/// ([`take_sampler_states_as_listed`]). The translations are read on
+/// `threads` threads; the states are listed on this one. How many shaders
+/// were read, and the states listed before and now.
+pub fn list_sampler_states(dir: &Path, threads: usize) -> (usize, usize, usize) {
+    let Some(host) = crate::host::host().filter(|_| crate::sampler_order::on()) else {
+        return (0, 0, 0);
+    };
+    crate::descriptor::host::probe_view_limit();
+    crate::sampler_order::start(&host.device);
+    let before = crate::sampler_order::listed();
+    let mut places = Vec::new();
+    walk_shaders(dir, |_, _, at, len| places.push((at, len)));
+    let states: Vec<OnceLock<Vec<D3D12_STATIC_SAMPLER_DESC>>> = places.iter().map(|_| OnceLock::new()).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, 64).min(places.len()) {
+            s.spawn(|| {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                loop {
+                    let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let (Some(&(at, len)), Some(slot)) = (places.get(n), states.get(n)) else { return };
+                    let mut container = vec![0; len as usize];
+                    if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut container).is_err() {
+                        continue;
+                    }
+                    if let Ok(shader) = crate::shader_cache::host_shader(&container) {
+                        let _ = slot.set(
+                            shader
+                                .static_samplers
+                                .iter()
+                                .map(|s| super::host::static_sampler(s, 0, D3D12_SHADER_VISIBILITY_ALL))
+                                .collect(),
+                        );
+                    }
+                }
+            });
+        }
+    });
+    for states in states.iter().filter_map(OnceLock::get) {
+        crate::sampler_order::register(&host.device, states);
+    }
+    (places.len(), before, crate::sampler_order::listed())
+}
+
+/// In a process that makes pipelines beside others: the kept order of static
+/// sampler states is taken as listed ([`list_sampler_states`] ran before).
+/// A pipeline that brings a state not listed is not made and counted
+/// ([`unlisted`]).
+pub fn take_sampler_states_as_listed() {
+    crate::sampler_order::take_as_listed();
+}
+
+/// Pipelines not made because they brought a static sampler state the list
+/// did not hold ([`take_sampler_states_as_listed`]); none is expected.
+pub fn unlisted() -> u64 {
+    crate::sampler_order::unlisted()
+}
+
+/// At the end of a process that makes pipelines: those it made, written as
+/// file `number` of the folder [`files`] gave. How many, and the bytes.
+pub fn keep(number: u32) -> std::io::Result<(usize, usize)> {
+    let dir = super::ahead::folder().ok_or_else(|| std::io::Error::other("no pipeline cache folder"))?;
+    super::library::keep_ahead(&dir, number)
+}
+
+/// What came of a pipeline [`make`] was at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Came {
+    /// It has a host pipeline.
+    Made,
+    /// The host or the translator refused it (as in a run).
+    Refused,
+    /// A run never makes it (`super::make::never_made`): not asked of the driver.
+    LeftOut,
+}
+
+/// Makes the host pipelines of those of `which` (numbers in the file). They
+/// stay in this process's library ([`keep`] writes them out) and in the
+/// driver's cache on disk. `each` is told the number before, and what came
+/// of it after, with the milliseconds it took.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, Came)>)) {
+    // The host first, as in a run: what the device says is part of the
+    // translations' key.
+    let _ = crate::host::host();
+    crate::descriptor::host::probe_view_limit();
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
@@ -240,10 +376,12 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let Some(entry) = entries.get(n) else { continue };
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let came = match parse(entry, &mut read) {
+            Some((shaders, _)) if super::make::never_made(&shaders) => Came::LeftOut,
+            Some((shaders, g)) if HostPipeline::new(&shaders, g.as_deref()).is_some() => Came::Made,
+            _ => Came::Refused,
+        };
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, came)));
     }
 }
 
@@ -450,6 +588,45 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    /// A pipeline made again for the formats bound at its draw is written
+    /// down whole: read back, it is the same shaders with the state for
+    /// those formats, which is what `victory make-pipelines` then makes.
+    #[test]
+    fn a_pipeline_for_bound_formats_is_written_down() {
+        let vs = super::super::shader("vertex", b"a vertex container of the book's test");
+        let ms = super::super::shader("mesh", b"a mesh container of the book's test");
+        let ps = super::super::shader("pixel", b"a pixel container of the book's test");
+        // The title declares format 24 for its one target; a draw binds 26.
+        let title = GraphicsState::declaring(24);
+        let bound = [26, 0, 0, 0, 0, 0, 0, 0, 0];
+        let variant = title.with_formats(&bound);
+        assert_ne!(variant.describe(), title.describe());
+        for first in [&vs, &ms] {
+            let written = entry([7; 16], &[first.clone(), ps.clone()], Some(&variant));
+            assert_eq!(written[..16], [7; 16]);
+            let asked = std::cell::RefCell::new(Vec::new());
+            let mut read = |hash: &[u8; 32]| {
+                asked.borrow_mut().push(*hash);
+                [first, &ps].into_iter().find(|s| s.full == *hash).map(|s| s.container.clone())
+            };
+            let (shaders, g) = parse(&written, &mut read).expect("whole");
+            assert_eq!(*asked.borrow(), [first.full, ps.full]);
+            // (Containers are shared by content: the very same shaders.)
+            assert!(Arc::ptr_eq(&shaders[0], first) && Arc::ptr_eq(&shaders[1], &ps));
+            let g = g.expect("a graphics state");
+            assert_eq!(g.describe(), variant.describe());
+            assert_eq!(g.formats(), bound);
+            // A torn entry, or a container the book does not have: nothing.
+            assert!(parse(&written[..written.len() - 1], &mut read).is_none());
+            assert!(parse(&written, &mut |_: &[u8; 32]| None).is_none());
+        }
+        // A compute pipeline has no state.
+        let cs = super::super::shader("compute", b"a compute container of the book's test");
+        let written = entry([9; 16], std::slice::from_ref(&cs), None);
+        let (shaders, g) = parse(&written, &mut |_: &[u8; 32]| Some(cs.container.clone())).expect("whole");
+        assert!(g.is_none() && shaders.len() == 1 && shaders[0].stage == "compute");
     }
 
     #[test]

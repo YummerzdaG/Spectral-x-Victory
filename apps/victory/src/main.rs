@@ -106,9 +106,12 @@ enum Command {
         no_pipelines: bool,
     },
     /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down) before a run
+    /// needs one: once per change of the translator or the driver. With
+    /// `VICTORY_SAMPLER_ORDER=1` they are kept in files a run loads from
+    /// (`VICTORY_PIPELINES_AHEAD=1`), else in the driver's cache on disk
+    /// only. Run it with the `VICTORY_*` set the runs have. Goes on where it
+    /// was stopped.
     /// (myokex vi-xtx b7ab9c49; `warm` there, here beside our `warm`.)
     #[cfg(windows)]
     MakePipelines {
@@ -127,6 +130,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (And the number of the file each writes what it made to.)
+        #[arg(long, hide = true)]
+        file: Option<u32>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -212,7 +218,9 @@ fn main() -> Result<()> {
         }
         Command::Warm { paths, jobs, no_pipelines } => translate::warm(paths, jobs, !no_pipelines),
         #[cfg(windows)]
-        Command::MakePipelines { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::MakePipelines { jobs, limit, again, used, these, file } => {
+            warm::run(jobs, limit, again, used, these, file)
+        }
         Command::Run {
             exe,
             unimplemented,

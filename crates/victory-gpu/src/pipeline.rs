@@ -60,6 +60,9 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
+    /// The whole BLAKE3 (the pipeline book names containers by it).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    full: [u8; 32],
     container: Vec<u8>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
@@ -114,6 +117,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                full: *full.as_bytes(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
@@ -135,6 +139,7 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
     let shader = Arc::new(Shader {
         stage,
         hash: full.to_hex()[..16].to_owned(),
+        full: *full.as_bytes(),
         container: container.to_vec(),
         translated: OnceLock::new(),
         walks: OnceLock::new(),
@@ -846,6 +851,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
+mod ahead;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
@@ -893,6 +900,8 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+    // And what the driver built since the world's first frame, once more.
+    library::world_line(true);
 }
 
 #[cfg(test)]

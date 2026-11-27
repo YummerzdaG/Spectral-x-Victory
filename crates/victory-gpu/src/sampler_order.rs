@@ -22,10 +22,18 @@
 //! ([`salt`]): a pipeline stored by a run under another order (any library
 //! from before, or a list that was lost and begun again) is never loaded.
 //! Off by default; the library and names are then as before.
+//!
+//! The processes of `victory make-pipelines` run side by side on one list.
+//! Each adding states as it met them, they would each number them their own
+//! way, so the one that starts them lists every state first
+//! (`pipeline::known::list_sampler_states`) and they take the list as it is
+//! ([`take_as_listed`]): a root signature that brings a state not listed is
+//! not made there ([`register`] says so), and the pipeline with it.
 
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -88,6 +96,26 @@ struct Order {
 
 static ORDER: Mutex<Option<Order>> = Mutex::new(None);
 static GENERATION: OnceLock<String> = OnceLock::new();
+/// The list is taken as it is ([`take_as_listed`]), and the root signatures
+/// refused since for a state it does not hold.
+static AS_LISTED: AtomicBool = AtomicBool::new(false);
+static UNLISTED: AtomicU64 = AtomicU64::new(0);
+
+/// From now on this process adds no state to the list: a root signature
+/// that brings a new one is refused ([`register`]).
+pub(crate) fn take_as_listed() {
+    AS_LISTED.store(true, Ordering::Relaxed);
+}
+
+/// Root signatures refused for a state the list did not hold ([`take_as_listed`]).
+pub(crate) fn unlisted() -> u64 {
+    UNLISTED.load(Ordering::Relaxed)
+}
+
+/// The states in the order now (0 before it is started, or with the switch off).
+pub(crate) fn listed() -> usize {
+    ORDER.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |order| order.known.len())
+}
 
 /// The list's generation, for the library's names (see the module notes);
 /// empty with the switch off.
@@ -217,15 +245,28 @@ pub(crate) fn start(device: &ID3D12Device) {
     started(&mut slot, device);
 }
 
+/// Whether `samplers` hold a state that is not among `known`.
+fn brings_unlisted(known: &HashSet<Key>, samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> bool {
+    samplers.iter().any(|s| !known.contains(&key(s)))
+}
+
 /// Before a title root signature with `samplers` is made: the states it
 /// brings that are new to the order are registered first, in the order
-/// asked, and appended to the list.
-pub(crate) fn register(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DESC]) {
+/// asked, and appended to the list. False if the root signature must not be
+/// made: the list is taken as it is ([`take_as_listed`]) and does not hold
+/// one of the states.
+pub(crate) fn register(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> bool {
     if !on() || samplers.is_empty() {
-        return;
+        return true;
     }
     let mut slot = ORDER.lock().unwrap_or_else(|e| e.into_inner());
     let order = started(&mut slot, device);
+    if AS_LISTED.load(Ordering::Relaxed) && brings_unlisted(&order.known, samplers) {
+        if UNLISTED.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!("a root signature brings a static sampler state the kept order does not list: not made in this process");
+        }
+        return false;
+    }
     for s in samplers {
         let k = key(s);
         if order.known.contains(&k) {
@@ -248,6 +289,7 @@ pub(crate) fn register(device: &ID3D12Device, samplers: &[D3D12_STATIC_SAMPLER_D
         }
         tracing::info!(state = %line(&k), number = order.known.len(), "static sampler state registered");
     }
+    true
 }
 
 #[cfg(test)]
@@ -269,5 +311,24 @@ mod tests {
         assert_eq!(key(&desc(&k)), k);
         assert!(parse("victory static sampler order 1\n").is_none());
         assert!(parse("something else\n").is_none());
+    }
+
+    /// A process that takes the list as it is makes no root signature with
+    /// a state the list does not hold; where a state sits in a root
+    /// signature (register, space, visibility) is not part of it.
+    #[test]
+    fn a_state_not_listed_is_told_from_the_listed() {
+        let (wrap, clamp): (Key, Key) = ([0x15, 1, 1, 1, 0, 1, 1, 0, 0, 0], [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0]);
+        let known: HashSet<Key> = [wrap].into_iter().collect();
+        let elsewhere = D3D12_STATIC_SAMPLER_DESC {
+            ShaderRegister: 5,
+            RegisterSpace: 9,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..desc(&wrap)
+        };
+        assert!(!brings_unlisted(&known, &[]));
+        assert!(!brings_unlisted(&known, &[desc(&wrap), elsewhere]));
+        assert!(brings_unlisted(&known, &[desc(&wrap), desc(&clamp)]));
+        assert!(brings_unlisted(&HashSet::new(), &[desc(&wrap)]));
     }
 }
