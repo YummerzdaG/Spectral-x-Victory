@@ -1531,7 +1531,7 @@ fn lanes_that_leave_a_loop_in_different_rounds_are_one_wave_after_it() {
         assert_eq!(count_of(&p, name), 1, "{name}");
     }
     let form = |one_exit: bool| {
-        let shader = with_loop_one_exit(one_exit, || lowered(&native, &p, &HashSet::new())).expect("lower");
+        let shader = loops_one_exit(one_exit, || lowered(&native, &p, &HashSet::new())).expect("lower");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
@@ -1574,7 +1574,7 @@ fn lanes_that_leave_a_loop_in_different_rounds_are_one_wave_after_it() {
 }
 
 /// `f` with `VICTORY_LOOP_ONE_EXIT` off or `1` for this thread.
-fn with_loop_one_exit<R>(on: bool, f: impl FnOnce() -> R) -> R {
+fn loops_one_exit<R>(on: bool, f: impl FnOnce() -> R) -> R {
     let was = lower::TEST_LOOP_ONE_EXIT.replace(Some(on));
     let r = f();
     lower::TEST_LOOP_ONE_EXIT.set(was);
@@ -1598,7 +1598,7 @@ fn a_loop_at_its_limit_leaves_by_its_own_exit() {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     assert_eq!(count_of(&p, "s_cbranch_scc1"), 1);
     let form = |one_exit: bool| {
-        let shader = with_loop_one_exit(one_exit, || lowered(&native, &p, &HashSet::new())).expect("lower");
+        let shader = loops_one_exit(one_exit, || lowered(&native, &p, &HashSet::new())).expect("lower");
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
@@ -1606,6 +1606,9 @@ fn a_loop_at_its_limit_leaves_by_its_own_exit() {
         shader
     };
     let (before, shader) = (form(false), form(true));
+    // (a program on the shader cache's list gets the same form: `VICTORY_LOOP_ONE_EXIT_ONLY`)
+    let listed = super::with_loop_one_exit(true, || lowered(&native, &p, &HashSet::new())).expect("lower");
+    assert_eq!(listed.dxil, shader.dxil, "a listed program's loops");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Some(got) = run_paired(&shader, [0; 4], 128) else { return };
     let want: Vec<u32> = (0..32).flat_map(|t| [4096, t, 4096, t]).collect();
@@ -1735,8 +1738,8 @@ fn a_list_written_after_a_lane_loop_holds_every_lane() {
     ] {
         assert_eq!(count_of(&p, name), n, "{name}");
     }
-    let before = with_loop_one_exit(false, || in_waves_of_32(&native));
-    let shader = with_loop_one_exit(true, || in_waves_of_32(&native));
+    let before = loops_one_exit(false, || in_waves_of_32(&native));
+    let shader = loops_one_exit(true, || in_waves_of_32(&native));
     assert_ne!(before.dxil, shader.dxil, "the loop's limit moves into the branch");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // (lanes below `split` leave the loop a round after the others; lanes below `bound` are in

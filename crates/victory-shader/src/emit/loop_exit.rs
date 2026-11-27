@@ -23,6 +23,9 @@ use super::*;
 /// `1` is for compute programs alone because that is where a wave's lanes meet after a loop
 /// (lane masks, wave reads, the exchange of a console wave's halves), and because a pixel lane
 /// at the limit is discarded today, which `all` changes to running on.
+/// A program on the shader cache's list (`VICTORY_LOOP_ONE_EXIT_ONLY`, `super::super::with_loop_one_exit`)
+/// gets the form whatever its stage and whatever this switch says: the form was first run for
+/// the listed programs alone.
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s does). A test can
 /// choose for its own thread.
 pub(in crate::emit) fn loop_one_exit() -> u8 {
@@ -47,6 +50,9 @@ thread_local! {
 impl<'a> Lower<'a> {
     /// Whether this program's loops keep one exit ([`loop_one_exit`]).
     pub(super) fn one_exit(&self) -> bool {
+        if crate::emit::loop_one_exit_here() {
+            return true;
+        }
         match loop_one_exit() {
             0 => false,
             1 => self.x.native.stage == HwStage::Cs,

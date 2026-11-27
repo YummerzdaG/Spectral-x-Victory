@@ -465,6 +465,28 @@ pub fn with_wave_pairs<R>(on: bool, f: impl FnOnce() -> R) -> R {
     r
 }
 
+thread_local! {
+    /// [`with_loop_one_exit`]: one-exit loops for this thread's translation.
+    static LOOP_ONE_EXIT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` (a translation) with the program's loops kept to one exit when `on`
+/// (`VICTORY_LOOP_ONE_EXIT`'s form, `lower`'s `loop_exit`), whatever its stage: the shader
+/// cache's per-program list (`VICTORY_LOOP_ONE_EXIT_ONLY`). Meant for the program that writes
+/// the water's tile list (1aa247ed3653b616), whose lanes leave a loop in different rounds
+/// and then allocate their slots by lane masks.
+pub fn with_loop_one_exit<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let before = LOOP_ONE_EXIT_HERE.replace(on);
+    let r = f();
+    LOOP_ONE_EXIT_HERE.set(before);
+    r
+}
+
+/// Whether [`with_loop_one_exit`] asks for one-exit loops in this thread's translation.
+pub(crate) fn loop_one_exit_here() -> bool {
+    LOOP_ONE_EXIT_HERE.get()
+}
+
 /// [`emit`] in every form but the paired one tried last, with the wave size the result
 /// requires of the host.
 fn emit_forms(
