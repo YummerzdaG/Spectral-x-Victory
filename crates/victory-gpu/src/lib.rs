@@ -85,6 +85,8 @@ mod tiles;
 pub mod signature;
 mod ticks;
 #[cfg(windows)]
+mod skip_passes;
+#[cfg(windows)]
 mod texture;
 #[cfg(windows)]
 mod watch;

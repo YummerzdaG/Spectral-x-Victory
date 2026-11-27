@@ -462,6 +462,19 @@ pub(crate) fn walk_held(this: This) -> bool {
     true
 }
 
+/// Whether the draws and dispatches of the title's pipeline `this` are dropped now: a part
+/// of `VICTORY_SKIP_PASSES` that holds at the frame being recorded names it
+/// ([`crate::skip_passes`]).
+#[cfg(windows)]
+pub(crate) fn pass_skipped(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let parts = pipeline(this).skip;
+    parts != 0
+        && crate::skip_passes::plan().is_some_and(|plan| parts & plan.holding(crate::queue::presented() + 1) != 0)
+}
+
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
@@ -561,6 +574,10 @@ struct Pipeline {
     /// The table entries its programs read, once known ([`table_entries`]).
     #[cfg(windows)]
     tables: OnceLock<Vec<(u8, u32)>>,
+    /// The parts of `VICTORY_SKIP_PASSES` that name it, one bit each
+    /// ([`crate::skip_passes`]).
+    #[cfg(windows)]
+    skip: u64,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -687,6 +704,7 @@ pub(crate) fn note_drop(this: This) {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
+            .or_else(|| pass_skipped(this).then(|| format!("named in VICTORY_SKIP_PASSES {:?}", p.shaders)))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
@@ -749,6 +767,14 @@ fn hand_out(
         // match against the refused and untranslated ones.
         tracing::info!(n = b.pipelines.len(), ?shaders, "a pipeline of the ray-tracing structure builder");
     }
+    #[cfg(windows)]
+    let skip = crate::skip_passes::plan().map_or(0, |plan| {
+        let parts = plan.naming(shaders.iter().map(|s| (s.hash.as_str(), &s.container[..])));
+        if parts != 0 {
+            tracing::info!(?shaders, parts, "a pass named in VICTORY_SKIP_PASSES");
+        }
+        parts
+    });
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -758,6 +784,7 @@ fn hand_out(
         builder,
         #[cfg(windows)]
         tables: OnceLock::new(),
+        skip,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
