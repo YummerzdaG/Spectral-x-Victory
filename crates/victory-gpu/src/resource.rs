@@ -1226,6 +1226,17 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// How often [`TARGETS_AT`] changed: while the count is the same, a placed texture that had no alias has none
+/// ([`alias_of`]; `crate::draw`'s memo of entries made ready, `VICTORY_READY_ONCE`).
+#[cfg(windows)]
+static TARGETS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`TARGETS_CHANGED`] now.
+#[cfg(windows)]
+pub(crate) fn targets_changed() -> u64 {
+    TARGETS_CHANGED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -2507,6 +2518,7 @@ fn hand_out_resource(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2536,6 +2548,8 @@ impl Drop for Resource {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
+                    // (Counted before it leaves, under the lock.)
+                    TARGETS_CHANGED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     targets.remove(&at);
                 }
             }
@@ -4487,5 +4501,93 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    /// With `VICTORY_READY_ONCE=check`: a texture a draw reads through a table is found made ready at the next
+    /// draw of the list, and making it ready again changes nothing (no step, no state, no first note); once its
+    /// state moves in the list it is made ready again and moved back; and a released resource's views are
+    /// counted as forgotten, which empties every memo.
+    #[cfg(windows)]
+    #[test]
+    fn a_texture_read_through_a_table_is_made_ready_once_until_its_state_moves() {
+        use victory_shader::{ResourceType, RootType, UsedResource};
+        const COPY_SOURCE: u32 = 0x800;
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let null = std::ptr::null();
+        let mut image = null;
+        assert_eq!(
+            create_committed(null, &PROPERTIES, 0, &texture(4, 4, 28, 1), 0, null.cast(), &RESOURCE_IIDS[0], &mut image),
+            S_OK
+        );
+        let h = crate::descriptor::test_view_heap(4);
+        let title = crate::descriptor::heap(h);
+        let (first, second) = (title.handle(0).unwrap(), title.handle(1).unwrap());
+        crate::descriptor::create_srv(null, image, null.cast(), second);
+        let entry = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 8,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let list = host.new_list().expect("a host list");
+        crate::draw::TEST_READY_ONCE.set(Some(2));
+        let mut state = crate::draw::State::default();
+        state.set_heaps(&[h]);
+        state.set_table(false, 1, first);
+        let bind = |state: &mut crate::draw::State| {
+            let world = crate::draw::ready_world();
+            let before = crate::draw::ready_tallied();
+            state.tables(&list, &[entry], &[], &[], false, &[], &mut Vec::new());
+            let after = crate::draw::ready_tallied();
+            let counts: [u64; 8] = std::array::from_fn(|i| after[i] - before[i]);
+            (counts, crate::draw::ready_world() == world)
+        };
+        // Made ready: its host copy made, its upload recorded, its state the shaders'.
+        let mut world = crate::draw::ready_world();
+        for _ in 0..8 {
+            bind(&mut state);
+            let now = crate::draw::ready_world();
+            if now == world {
+                break;
+            }
+            world = now;
+        }
+        assert!(host_copy(image).is_some(), "the draw made the texture's host copy");
+        let (steps, moved, firsts) = (list.steps(), list.moved(), list.firsts());
+        assert!(firsts >= 1, "its first state in the list is a first note");
+        let differed = crate::draw::ready_differed();
+        let (counts, stable) = bind(&mut state);
+        assert_eq!((list.steps(), list.moved(), list.firsts()), (steps, moved, firsts), "made ready again: nothing changes");
+        if stable {
+            assert_eq!(counts[..2], [1, 1], "asked, found made ready");
+            assert_eq!(counts[5..7], [1, 1], "its slot asked, found mirrored and stamped");
+        }
+        assert_eq!(crate::draw::ready_differed(), differed);
+        // Its state moves in the list (a copy from it): made ready again, and moved back.
+        crate::list::ensure_state(&list, image, COPY_SOURCE);
+        assert_ne!(list.moved(), moved);
+        let moved = list.moved();
+        let (counts, stable) = bind(&mut state);
+        assert_ne!(list.moved(), moved, "moved back to the state shaders read it in");
+        if stable {
+            assert_eq!(counts[..4], [1, 0, 0, 1], "from before a change of the list");
+        }
+        let (counts, stable) = bind(&mut state);
+        if stable {
+            assert_eq!(counts[..2], [1, 1]);
+        }
+        assert_eq!(crate::draw::ready_differed(), differed, "the check found nothing in all of it");
+        crate::draw::TEST_READY_ONCE.set(None);
+        drop(state);
+        let forgotten = crate::descriptor::views_forgotten();
+        assert_eq!(resource_release(image), 0);
+        assert_ne!(crate::descriptor::views_forgotten(), forgotten, "a released resource took its view with it");
+        slot::<Release>(h, 0x10)(h);
     }
 }

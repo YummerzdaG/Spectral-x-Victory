@@ -5271,6 +5271,12 @@ fn tables_changed() {
     TABLES_CHANGED.fetch_add(1, Ordering::SeqCst);
 }
 
+/// [`TABLES_CHANGED`] now: while it is the same, an ask finds the copy it found before (what a thread's
+/// remembered answers stand on; `crate::draw`'s memo of entries made ready stands on it too).
+pub(crate) fn tables_count() -> u64 {
+    TABLES_CHANGED.load(Ordering::Acquire)
+}
+
 #[cfg(test)]
 mod registration_tests {
     use super::{TABLES_CHANGED, buffers, register, unregister};
