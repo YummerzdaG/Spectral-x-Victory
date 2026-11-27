@@ -4042,6 +4042,127 @@ mod tests {
         assert_eq!(crate::texture::AFTER_COPY[3].load(Relaxed), provoked + 1);
     }
 
+    /// The tests of `VICTORY_UPLOAD_ONCE` read counts of the whole process: one at a time.
+    #[cfg(windows)]
+    static UPLOAD_ONCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// One pass over the textures picked by index (`State::heap_textures`)
+    /// with `VICTORY_UPLOAD_ONCE` as `mode`, over a heap of which two slots
+    /// view the same title texture of `0x11` bytes. Returns how the counts
+    /// moved (textures the pass uploaded; uploads left out, or that would
+    /// be; those compared; those that differed), the steps the pass queued
+    /// in its list, whether the texture is staged after the pass, and the
+    /// first four bytes its host copy holds once the list has run.
+    #[cfg(windows)]
+    fn pass_over_two_slots(mode: u8) -> Option<([u64; 4], usize, bool, u32)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let host = crate::host::host()?;
+        let null = std::ptr::null();
+        let desc = texture(4, 4, 28, 1);
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let bytes = footprint(&desc).unwrap().size as usize;
+        // SAFETY: the texture's own title memory, `bytes` long.
+        unsafe { resource(image).data().write_bytes(0x11, bytes) };
+        let h = crate::descriptor::test_view_heap(4);
+        let title = crate::descriptor::heap(h);
+        for index in [1, 2] {
+            crate::descriptor::create_srv(null, image, null.cast(), title.handle(index).unwrap());
+        }
+        let views = title.host().expect("the heap's host side");
+        let list = host.new_list().expect("a host list");
+        crate::texture::TEST_UPLOAD_ONCE.set(Some(mode));
+        let counts = || {
+            let once = &crate::texture::UPLOAD_ONCE;
+            [crate::draw::HEAP_TEXTURES.load(Relaxed), once[0].load(Relaxed), once[2].load(Relaxed), once[3].load(Relaxed)]
+        };
+        let before = counts();
+        crate::draw::State::heap_textures(crate::draw::Into::List(&list), title, views);
+        let (steps, staged) = (list.steps(), crate::texture::pass_state(image).is_some());
+        list.close();
+        host.execute(&[&list]);
+        let held = first_bytes(image);
+        let after = counts();
+        crate::texture::TEST_UPLOAD_ONCE.set(None);
+        drop(list);
+        slot::<extern "system" fn(This) -> u32>(h, 0x10)(h);
+        resource_release(image);
+        Some((std::array::from_fn(|i| after[i] - before[i]), steps, staged, held))
+    }
+
+    /// `VICTORY_UPLOAD_ONCE`: a pass over the textures picked by index
+    /// stages, detiles and uploads a texture once for every slot that views
+    /// it. With the switch the pass keeps the first staging buffer until it
+    /// ends, and the second slot's upload is left out: two steps fewer in
+    /// the list, the same bytes on the card. `check` uploads twice, as
+    /// before, and finds that both uploads carry the same bytes.
+    #[cfg(windows)]
+    #[test]
+    fn a_pass_uploads_a_texture_once_however_many_slots_view_it() {
+        const TITLE: u32 = 0x1111_1111;
+        let _one = UPLOAD_ONCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((plain, steps, staged, held)) = pass_over_two_slots(0) else {
+            return no_host();
+        };
+        assert_eq!(plain, [2, 0, 0, 0], "without the switch: uploaded for each of the two slots");
+        assert!(!staged, "let go of after each slot");
+        assert_eq!(held, TITLE);
+        let (once, once_steps, staged, held) = pass_over_two_slots(1).unwrap();
+        assert_eq!(once, [1, 1, 0, 0], "uploaded once; the second slot's upload is left out");
+        assert_eq!(once_steps + 2, steps, "the second upload's two steps are not queued");
+        assert!(!staged, "let go of when the pass ends");
+        assert_eq!(held, TITLE);
+        let (check, check_steps, staged, held) = pass_over_two_slots(2).unwrap();
+        assert_eq!(check, [2, 1, 1, 0], "as before; one would be left out, and it carries the bytes of the one kept");
+        assert_eq!(check_steps, steps + 1, "the step that compares the two");
+        assert!(!staged);
+        assert_eq!(held, TITLE);
+    }
+
+    /// What `VICTORY_UPLOAD_ONCE=check` compares: two staging buffers of
+    /// one texture hold the same bytes when both were read from the same
+    /// title memory, and are told apart when the title wrote the texture
+    /// between the two readings.
+    #[cfg(windows)]
+    #[test]
+    fn the_check_tells_staging_buffers_that_hold_other_bytes() {
+        let _one = UPLOAD_ONCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(host) = crate::host::host() else {
+            return no_host();
+        };
+        let null = std::ptr::null();
+        let desc = texture(4, 4, 28, 1);
+        let mut image = null;
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        let bytes = footprint(&desc).unwrap().size as usize;
+        // SAFETY: the texture's own title memory, `bytes` long.
+        unsafe { resource(image).data().write_bytes(0x11, bytes) };
+        let to = host_resource(image).unwrap();
+        let list = host.new_list().unwrap();
+        // Two uploads of the texture in one list, each from a staging
+        // buffer of its own, as the pass records them for two slots.
+        crate::texture::upload(&list, image, to);
+        let first = crate::texture::test_staged(image).unwrap();
+        crate::texture::unstage(image);
+        crate::texture::upload(&list, image, to);
+        let second = crate::texture::test_staged(image).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&first, &second), "a staging buffer of its own");
+        crate::texture::test_read_again(&first);
+        crate::texture::test_read_again(&second);
+        assert_eq!(crate::texture::test_differs(&first, &second), None, "the same memory read twice");
+        // The title writes the texture, and only the second is read again.
+        // SAFETY: as above.
+        unsafe { resource(image).data().write_bytes(0x22, bytes) };
+        crate::texture::test_read_again(&second);
+        assert_eq!(crate::texture::test_differs(&first, &second), Some(0), "level 0 differs");
+        assert_eq!(crate::texture::test_differs(&second, &first), Some(0));
+        crate::texture::unstage(image);
+        list.close();
+        host.execute(&[&list]);
+        drop((first, second, list));
+        resource_release(image);
+    }
+
     /// A 16-bit depth texture the title also asks unordered access for gets
     /// a colour twin, and the host copies one into the other, both ways: a
     /// pattern put into the twin is copied to the depth texture, the twin

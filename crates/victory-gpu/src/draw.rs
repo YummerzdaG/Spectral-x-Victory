@@ -3428,6 +3428,19 @@ impl State {
         // comes to them.
         let make_ahead = crate::descriptor::host::make_ahead();
         let mut looked = 0;
+        // `VICTORY_UPLOAD_ONCE` (`crate::texture::upload_once`): the textures this pass keeps staged for their
+        // other slots, let go of when the pass ends, however it ends; with `check`, what the rule would keep.
+        struct Kept(Vec<usize>);
+        impl Drop for Kept {
+            fn drop(&mut self) {
+                for &resource in &self.0 {
+                    crate::texture::unstage_kept(resource as This);
+                }
+            }
+        }
+        let once = crate::texture::upload_once();
+        let mut kept = Kept(Vec::new());
+        let mut would_keep = crate::texture::OnceCheck::default();
         for (at, &(index, write)) in due.iter().enumerate() {
             // A run for a bake draw's own ends at its own bytes, not at the
             // frame's budget or time.
@@ -3634,7 +3647,11 @@ impl State {
             // A texture that has a staging buffer now is one draws read
             // through a table: they upload it, and check it at every
             // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
+            // (Not one a pass keeps staged for the texture's other slots, this pass or another thread's:
+            // `VICTORY_UPLOAD_ONCE`. Unset, no staging buffer is a kept one.)
+            let staging = crate::texture::pass_state(resource);
+            let tabled = staging == Some(false);
+            let kept_before = staging == Some(true);
             if tabled {
                 crate::texture::upload_again(resource);
             }
@@ -3663,7 +3680,24 @@ impl State {
                 crate::host::log_removal_context();
                 return;
             }
-            let (bytes, whole) = crate::texture::staged(resource).unwrap_or((0, true));
+            // `VICTORY_UPLOAD_ONCE=1`: the pass had uploaded this texture and kept its staging buffer, and this
+            // slot's turn made no other (a slot that shows a lower first level does): nothing was staged for the
+            // slot. What its own staging buffer would have told below is asked of the kept one.
+            let left_out = kept_before && crate::texture::pass_state(resource) == Some(true);
+            let own = if left_out {
+                // (The level `readable` uploads from.)
+                let first = match (&placed, placed.as_ref().or(view.as_ref())) {
+                    (Some(_), Some(View::Shader(_, Some(desc)))) => crate::resource::first_mip(desc),
+                    _ => 0,
+                };
+                crate::texture::staged_as_from(resource, first)
+            } else {
+                None
+            };
+            let (bytes, whole) = match own {
+                Some((bytes, whole, _)) => (bytes, whole),
+                None => crate::texture::staged(resource).unwrap_or((0, true)),
+            };
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
@@ -3677,7 +3711,7 @@ impl State {
             }
             if only {
                 let [uploaded, was, unmapped, as_before] = PASS_SOURCED.get();
-                let staged = if tabled { 0 } else { bytes };
+                let staged = if tabled || left_out { 0 } else { bytes };
                 PASS_SOURCED.set([uploaded + 1, was + staged, unmapped, as_before]);
                 sourced_bytes += staged;
             }
@@ -3696,22 +3730,49 @@ impl State {
             // streamed texture of the heap held a staging buffer of its full
             // size for good.)
             let memory = if again.is_none() && heap_recheck() {
-                crate::texture::staged_memory(resource)
+                match own {
+                    Some((bytes, _, at)) => Some((at, bytes)),
+                    None => crate::texture::staged_memory(resource),
+                }
             } else {
                 None
             };
-            crate::texture::unstage(resource);
-            SPENT.fetch_add(bytes, Ordering::Relaxed);
-            if let Into::Ahead(batch) = &mut into {
-                batch.uploaded(bytes);
+            match once {
+                // Kept for the texture's other slots of this pass (`Kept` lets go of it).
+                1 => {
+                    if crate::texture::keep_staged(resource) {
+                        kept.0.push(resource as usize);
+                    }
+                }
+                // check: let go of as before, once the rule's answer for this slot is noted.
+                2 => {
+                    let list = match &mut into {
+                        Into::List(list) => Some(*list),
+                        Into::Ahead(batch) => batch.list(),
+                    };
+                    if let Some(list) = list {
+                        would_keep.slot(list, resource);
+                    }
+                    crate::texture::unstage(resource);
+                }
+                _ => crate::texture::unstage(resource),
             }
-            since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
-                since_asked = 0;
-                room = forced || crate::resource::room();
+            if left_out {
+                // Nothing was staged for this slot: nothing is spent (as for a tabled one).
+                crate::texture::once_left_out(bytes);
+            } else {
+                SPENT.fetch_add(bytes, Ordering::Relaxed);
+                if let Into::Ahead(batch) = &mut into {
+                    batch.uploaded(bytes);
+                }
+                since_asked += bytes;
+                if room && since_asked >= 32 << 20 {
+                    since_asked = 0;
+                    room = forced || crate::resource::room();
+                }
+                HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             }
-            HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
-            HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             match memory {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {

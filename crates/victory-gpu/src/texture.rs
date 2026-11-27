@@ -79,6 +79,11 @@ pub(crate) struct Staging {
     /// pool of spare staging buffers ([`staging_buffer`]); 0: a buffer of
     /// its own, released when this is dropped.
     pooled: u64,
+    /// `VICTORY_UPLOAD_ONCE`: a pass over the textures shaders pick by index
+    /// keeps this staging buffer until the pass ends, for the texture's
+    /// other slots ([`keep_staged`]). It is not the staging buffer of a
+    /// texture draws read through a table.
+    kept: std::sync::atomic::AtomicBool,
 }
 
 /// A staging buffer nothing holds: the buffer and where it is mapped.
@@ -1053,6 +1058,183 @@ pub(crate) fn after_copy_line() {
     );
 }
 
+/// What `VICTORY_UPLOAD_ONCE` asks of the pass over the textures shaders
+/// pick by index (`crate::draw::State::heap_textures`): 0 nothing (unset:
+/// as before), 1 a texture is uploaded once a pass however many of the
+/// pass's slots view it, 2 `check` (as before, and every upload the rule
+/// would leave out is held against the one it would keep).
+///
+/// The pass makes each due slot's view readable, which stages the slot's
+/// texture and records its upload ([`upload_from`]), and then lets go of
+/// the staging buffer ([`unstage`]): a texture streamed in once is not to
+/// hold a buffer of its size for good. The next slot of the same texture
+/// in the same pass then finds it not staged: a new buffer, every level's
+/// copy recorded again, and at the list's submission the whole texture
+/// read and detiled once more, for bytes that list uploads already. A
+/// texture the title bakes has a slot a level and more, and its result
+/// was uploaded 10 to 36 times in the frame of the bake (capture fxs33,
+/// begun frame 2452: 266 such uploads, 165 MB of the frame's 370; in all
+/// 1 to 10 % of a capture's uploaded bytes). Those bytes also count
+/// against what the pass may stage in a frame.
+///
+/// With the switch the pass keeps the staging buffer until the pass ends
+/// ([`keep_staged`], [`unstage_kept`]). The texture's other slots find it
+/// staged and [`upload_from`] returns at its own test: the list has
+/// uploaded the texture from that level. What an upload carries is read
+/// when its list is submitted, not at the slot's turn, so the one kept
+/// carries what the others would have; `check` reads both and compares
+/// ([`OnceCheck`]). A slot that shows a lower level than the kept buffer
+/// holds makes its own, as before. Another list of the frame uploads for
+/// itself, as before: the order the lists reach the card in is not known
+/// when they are recorded.
+pub(crate) fn upload_once() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_UPLOAD_ONCE.get() {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("VICTORY_UPLOAD_ONCE").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        match mode {
+            1 => tracing::info!(
+                "a texture picked by index is uploaded once a pass however many of the pass's slots view it \
+                 (VICTORY_UPLOAD_ONCE=1)"
+            ),
+            2 => tracing::info!(
+                "every upload of a texture picked by index that a pass had uploaded already is held against the first, \
+                 and runs as before (VICTORY_UPLOAD_ONCE=check)"
+            ),
+            _ => {}
+        }
+        mode
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for `VICTORY_UPLOAD_ONCE` (0 off, 1 on, 2 check), for its thread only.
+    pub(crate) static TEST_UPLOAD_ONCE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Since the start, with `VICTORY_UPLOAD_ONCE`: uploads a pass left out
+/// because it had uploaded the texture (`=1`), or would have (`check`);
+/// the bytes of title memory they would have read; with `check`, those
+/// held against the first upload when their list went to the card, and
+/// those that DIFFERED from it (must be 0).
+pub(crate) static UPLOAD_ONCE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `VICTORY_UPLOAD_ONCE=1`: a pass left a slot's upload of `bytes` out.
+pub(crate) fn once_left_out(bytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    UPLOAD_ONCE[0].fetch_add(1, Relaxed);
+    UPLOAD_ONCE[1].fetch_add(bytes, Relaxed);
+}
+
+/// `VICTORY_UPLOAD_ONCE=check`, for one pass over the textures picked by
+/// index: for each texture the pass has uploaded, the staging buffer the
+/// rule would be keeping.
+#[derive(Default)]
+pub(crate) struct OnceCheck(HashMap<usize, Arc<Staging>>);
+
+impl OnceCheck {
+    /// The pass has made a slot of `resource` readable in `list` and is
+    /// about to let go of the texture's staging buffer, as before. If the
+    /// rule would be keeping one that holds this slot's levels, this
+    /// slot's upload is one it would leave out: counted, and when `list`
+    /// is submitted both staging buffers are brought up to date, one
+    /// after the other, and what they hold of the slot's levels is
+    /// compared. Otherwise this slot's is the one the rule would keep
+    /// from here on (the first, or one from a lower level).
+    pub(crate) fn slot(&mut self, list: &HostList, resource: This) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let now = {
+            let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+            map.as_ref().and_then(|map| map.get(&(resource as usize)).cloned())
+        };
+        let Some(now) = now else {
+            return;
+        };
+        let kept = match self.0.get(&(resource as usize)) {
+            Some(kept) if Arc::ptr_eq(kept, &now) => return,
+            Some(kept) if kept.first <= now.first => kept.clone(),
+            _ => {
+                self.0.insert(resource as usize, now);
+                return;
+            }
+        };
+        once_left_out(now.size as u64);
+        list.defer_host(move || {
+            // (Each at most once: a refresh that finds nothing written
+            // since its last returns at once, and the list's own steps for
+            // the two come before this one or after it.)
+            kept.refresh();
+            now.refresh();
+            UPLOAD_ONCE[2].fetch_add(1, Relaxed);
+            let Some(subresource) = kept.differs_from(&now) else {
+                return;
+            };
+            let differed = UPLOAD_ONCE[3].fetch_add(1, Relaxed);
+            if differed < 32 {
+                tracing::warn!(
+                    frame = crate::frame::current(),
+                    address = format_args!("{:#x}", now.memory as usize),
+                    bytes = now.size,
+                    from_level = now.first,
+                    kept_from_level = kept.first,
+                    subresource,
+                    so_far = differed + 1,
+                    "VICTORY_UPLOAD_ONCE=check: an upload the rule would leave out carries other bytes than the one it \
+                     would keep (must not happen)"
+                );
+            }
+        });
+    }
+}
+
+/// Tests: the staging buffer `resource` has now.
+#[cfg(test)]
+pub(crate) fn test_staged(resource: This) -> Option<Arc<Staging>> {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&(resource as usize)).cloned()
+}
+
+/// Tests: [`Staging::differs_from`].
+#[cfg(test)]
+pub(crate) fn test_differs(kept: &Staging, other: &Staging) -> Option<u32> {
+    kept.differs_from(other)
+}
+
+/// Tests: `staging` is read and detiled anew, whatever is known of writes
+/// to its memory.
+#[cfg(test)]
+pub(crate) fn test_read_again(staging: &Staging) {
+    staging.forget();
+    staging.refresh();
+}
+
+/// With the texture queue's lines, if `VICTORY_UPLOAD_ONCE` is set: what
+/// [`UPLOAD_ONCE`] holds.
+pub(crate) fn upload_once_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mode = upload_once();
+    if mode == 0 {
+        return;
+    }
+    let [left_out, bytes, compared, differed] = [0, 1, 2, 3].map(|i| UPLOAD_ONCE[i].load(Relaxed));
+    tracing::info!(
+        "uploads of textures picked by index that their pass had uploaded already (VICTORY_UPLOAD_ONCE={}), since the \
+         start: {left_out} {}, {:.1} MB of title memory not read again; held against the one kept: {compared} compared, \
+         {differed} DIFFERED (must be 0)",
+        if mode == 1 { "1" } else { "check" },
+        if mode == 1 { "left out" } else { "that would be left out" },
+        bytes as f64 / (1u64 << 20) as f64
+    );
+}
+
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1571,6 +1753,42 @@ impl Staging {
         slice * self.mips + mip
     }
 
+    /// `VICTORY_UPLOAD_ONCE=check`: the first subresource `other` uploads
+    /// whose bytes in this staging buffer are not the same (one this
+    /// buffer does not hold counts as that). None: every byte `other`
+    /// uploads is what this one uploads for the same subresource.
+    fn differs_from(&self, other: &Staging) -> Option<u32> {
+        for (i, (footprint, &rows)) in other.footprints.iter().zip(&other.rows).enumerate() {
+            let subresource = other.subresource(i);
+            let Some(j) = (0..self.footprints.len()).find(|&j| self.subresource(j) == subresource) else {
+                return Some(subresource);
+            };
+            let (f, mine) = (footprint.Footprint, self.footprints[j].Footprint);
+            if (mine.RowPitch, self.rows[j], mine.Depth) != (f.RowPitch, rows, f.Depth) {
+                return Some(subresource);
+            }
+            let (at, other_at) = (self.footprints[j].Offset, footprint.Offset);
+            // (Of a staging buffer's last subresource only what the buffer
+            // counts as its own: the last row ends short of the pitch, and
+            // what lies behind it in a pooled buffer is an earlier
+            // staging's.)
+            let len = (f.RowPitch as usize * rows as usize * f.Depth as usize)
+                .min(self.bytes.saturating_sub(at) as usize)
+                .min(other.bytes.saturating_sub(other_at) as usize);
+            // SAFETY: the subresource's part of each mapped staging buffer,
+            // within the bytes `detile` writes; nothing detiles either
+            // while a list's steps run.
+            let same = unsafe {
+                std::slice::from_raw_parts(self.data.add(at as usize), len)
+                    == std::slice::from_raw_parts(other.data.add(other_at as usize), len)
+            };
+            if !same {
+                return Some(subresource);
+            }
+        }
+        None
+    }
+
     /// Detiles the texture memory into the staging buffer if it changed
     /// since the last time (and is mapped at all).
     pub(crate) fn refresh(&self) {
@@ -1956,9 +2174,60 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
-pub(crate) fn is_staged(resource: This) -> bool {
+/// Whether a title texture has a staging buffer (None: it has none), and
+/// whether that is one a pass over the textures picked by index keeps for
+/// the texture's other slots (`VICTORY_UPLOAD_ONCE`, [`keep_staged`]).
+/// False: the staging buffer of a texture draws read through a table,
+/// which they upload and check at every submission that samples it.
+pub(crate) fn pass_state(resource: This) -> Option<bool> {
     let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+    map.as_ref()?
+        .get(&(resource as usize))
+        .map(|s| s.kept.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `VICTORY_UPLOAD_ONCE=1`: the pass that has just uploaded `resource`
+/// keeps its staging buffer until the pass ends, where it let go of it
+/// ([`unstage`]). True if this call is the one that keeps it: that pass
+/// lets go of it with [`unstage_kept`].
+pub(crate) fn keep_staged(resource: This) -> bool {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_some_and(|s| !s.kept.swap(true, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`unstage`] at the end of a pass that kept `resource`'s staging buffer
+/// ([`keep_staged`]). A staging buffer made since for a draw that reads
+/// the texture through a table is not a kept one, and stays.
+pub(crate) fn unstage_kept(resource: This) {
+    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = map.as_mut()
+        && map
+            .get(&(resource as usize))
+            .is_some_and(|s| s.kept.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        map.remove(&(resource as usize));
+    }
+}
+
+/// For a slot whose upload a pass left out (`VICTORY_UPLOAD_ONCE=1`: the
+/// texture's staging buffer, kept by the pass, holds the slot's levels):
+/// what [`staged`] and [`staged_memory`] would tell of the staging buffer
+/// the slot's own upload would have made from level `first`
+/// ([`staging`]): its bytes of title memory, whether all of them are
+/// mapped, and where they start. The slot is then looked at again, or
+/// not, as it was before the switch.
+pub(crate) fn staged_as_from(resource: This, first: u32) -> Option<(u64, bool, u64)> {
+    let s = {
+        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()?.get(&(resource as usize))?.clone()
+    };
+    // As `staging` has it: only where the title's layout can end behind
+    // the smaller mips.
+    let first = if first < s.mips && s.layout.bytes_from(first) < s.layout.size { first } else { 0 };
+    let size = s.layout.bytes_from(first) as usize;
+    Some((size as u64, committed(s.memory, size), s.memory as u64))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
@@ -2222,6 +2491,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         pooled,
+        kept: std::sync::atomic::AtomicBool::new(false),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
