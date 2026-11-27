@@ -1943,6 +1943,7 @@ impl State {
     /// With `VICTORY_PLANE_NOW=1`, a depth plane used before its pass is
     /// given its twin's contents first ([`State::planes_due`]).
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        list.draw_prepared();
         let done = self.prepare_for_once(list, indexed, mesh);
         if done && self.planes_due(list) {
             return self.prepare_for_once(list, indexed, mesh);

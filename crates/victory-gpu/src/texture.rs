@@ -622,6 +622,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.barrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
+    list.alias_recorded();
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.

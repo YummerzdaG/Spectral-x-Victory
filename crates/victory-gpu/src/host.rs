@@ -1859,6 +1859,9 @@ pub(crate) struct HostList {
     held: Mutex<HeldBarriers>,
     /// How many barrier calls `held` stands for, read without its lock before every command.
     held_calls: AtomicU32,
+    /// Alias copies through a buffer (`texture::alias`) recorded since the list's last draw began its
+    /// preparation (counted with `VICTORY_BARRIER_BATCH` set: [`HostList::draw_prepared`]).
+    aliases: AtomicU32,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1982,6 +1985,11 @@ thread_local! {
 pub(crate) static BARRIER_CALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BARRIER_RUNS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static BARRIER_JOINED: AtomicU64 = AtomicU64::new(0);
+
+/// Alias copies through a buffer since the last frame line (`VICTORY_BARRIER_BATCH` set), counted by the
+/// draw whose preparation recorded them: the copies, the draws, and the draws with two or more and their
+/// copies (what recording a draw's alias copies together could join).
+pub(crate) static ALIAS_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// The barriers a host list holds for one call (`VICTORY_BARRIER_BATCH=1`), with a reference to each
 /// resource they name: the callers' barriers borrow theirs ([`transition`]), and a resource the
@@ -5933,6 +5941,7 @@ impl Host {
                 raw: list,
                 held: Mutex::default(),
                 held_calls: AtomicU32::new(0),
+                aliases: AtomicU32::new(0),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -8390,6 +8399,31 @@ impl HostList {
 
     /// Sends the barriers the list holds now: for a command recorded through an interface cast
     /// from the list ([`ListRef`] sends them only when it is used itself).
+    /// An alias copy through a buffer recorded in this list (`texture::alias`; counted with
+    /// `VICTORY_BARRIER_BATCH` set).
+    pub(crate) fn alias_recorded(&self) {
+        if barrier_batch() != 0 {
+            self.aliases.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A draw begins its preparation in this list: the alias copies recorded since the previous draw's
+    /// began are that draw's (`VICTORY_BARRIER_BATCH` set).
+    pub(crate) fn draw_prepared(&self) {
+        if barrier_batch() == 0 {
+            return;
+        }
+        let n = u64::from(self.aliases.swap(0, Ordering::Relaxed));
+        if n > 0 {
+            ALIAS_COUNTS[0].fetch_add(n, Ordering::Relaxed);
+            ALIAS_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+            if n >= 2 {
+                ALIAS_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                ALIAS_COUNTS[3].fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub(crate) fn send_barriers(&self) {
         if self.held_calls.load(Ordering::Relaxed) != 0 {
             self.send_held();
@@ -11606,6 +11640,15 @@ impl Meter {
                      more with nothing else recorded between, {joined:.0} calls fewer when each run is one call",
                     if barrier_batch() == 1 { "1" } else { "check" }
                 );
+                let a = ALIAS_COUNTS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+                tracing::info!(
+                    "alias copies through a buffer per frame (VICTORY_BARRIER_BATCH set): {:.1} in {:.1} draws; {:.1} draws \
+                     with two or more ({:.1} copies): what recording a draw's alias copies together could join",
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3]
+                );
             }
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
@@ -13495,5 +13538,37 @@ mod card_constants {
             drop((src, out, card, other));
         }
         TEST_BARRIER_BATCH.with(|m| m.set(None));
+    }
+
+    /// The alias copies a draw's preparation recorded are that draw's (`VICTORY_BARRIER_BATCH` set: the
+    /// copies, the draws, the draws with two or more and their copies); unset counts nothing.
+    #[test]
+    fn alias_copies_count_by_the_draw_that_recorded_them() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        // (the counts are shared: only exact while no other test sets the switch)
+        let counted = std::env::var_os("VICTORY_BARRIER_BATCH").is_none();
+        for mode in [0u8, 2] {
+            TEST_BARRIER_BATCH.with(|m| m.set(Some(mode)));
+            let before = ALIAS_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            list.draw_prepared();
+            list.alias_recorded();
+            list.alias_recorded();
+            list.draw_prepared();
+            list.alias_recorded();
+            list.draw_prepared();
+            let after = ALIAS_COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+            let got: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
+            if counted {
+                assert_eq!(got, if mode == 0 { vec![0, 0, 0, 0] } else { vec![3, 2, 1, 2] }, "mode {mode}");
+            }
+        }
+        TEST_BARRIER_BATCH.with(|m| m.set(None));
+        list.close();
+        list.reset();
     }
 }
