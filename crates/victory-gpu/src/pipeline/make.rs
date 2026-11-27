@@ -77,6 +77,9 @@ pub(crate) struct Pending {
     left_out: Option<&'static str>,
     /// When a worker began it ([`slow`]).
     begun: OnceLock<Instant>,
+    /// How long frames have waited for it so far, in microseconds
+    /// ([`wait_once`]).
+    waited_us: AtomicU64,
 }
 
 /// Why a pipeline with these shaders is not made, if it is not.
@@ -150,6 +153,7 @@ impl Pending {
             graphics,
             left_out,
             begun: OnceLock::new(),
+            waited_us: AtomicU64::new(0),
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
@@ -573,6 +577,21 @@ fn wait_as_one(p: &Pending, frame: u64, compute: bool, budget: Duration, past_to
     );
 }
 
+/// `VICTORY_PIPELINE_WAIT_ONCE=1` (off by default): a pipeline is waited
+/// for at most one budget over the whole run, not one budget in every frame
+/// a draw asks for it; past that its draws are dropped until it is made, as
+/// with any pipeline past the frame's budget. A pipeline the driver takes
+/// seconds over otherwise cost the budget in every frame its object was in
+/// view. (The problem of fxceless issue #1181; ported from
+/// trustno1-coder's VIctory-NVIDIA, GPL-3.0, where it is on and goes with
+/// `VICTORY_PIPELINE_WAIT_MS=10000`.) The budget is the frame's as it is
+/// then, loading's included; the pipelines waited for together
+/// (`VICTORY_PIPELINE_WAIT_TOGETHER`) are not counted.
+fn wait_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ONCE").is_some_and(|v| v == "1"))
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let budget = wait_budget();
@@ -594,6 +613,17 @@ fn wait(p: &Pending, frame: u64) {
     if wait_together(compute) {
         return wait_as_one(p, frame, compute, budget, past_total);
     }
+    // ([`wait_once`]) What is left of the pipeline's own budget.
+    let own = if wait_once() {
+        let own = budget.saturating_sub(Duration::from_micros(p.waited_us.load(Ordering::Relaxed)));
+        if own.is_zero() {
+            OUTCOMES[usize::from(compute)][NO_BUDGET].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        own
+    } else {
+        Duration::MAX
+    };
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENTS: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
@@ -604,7 +634,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(own);
         if shared {
             spent.1 += left;
         }
@@ -636,6 +666,22 @@ fn wait(p: &Pending, frame: u64) {
     };
     OUTCOMES[usize::from(compute)][outcome].fetch_add(1, Ordering::Relaxed);
     let waited = started.elapsed().min(left);
+    if wait_once() && p.made.get().is_none() {
+        let before = p.waited_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        if Duration::from_micros(before) + waited >= budget {
+            static SAID: AtomicU64 = AtomicU64::new(0);
+            let n = SAID.fetch_add(1, Ordering::Relaxed);
+            if n < 64 || n.is_power_of_two() {
+                let shaders: Vec<String> = p.shaders.iter().map(|s| format!("{} {}", s.stage, s.hash)).collect();
+                tracing::info!(
+                    count = n + 1,
+                    ms = budget.as_millis() as u64,
+                    ?shaders,
+                    "a pipeline not made within its one wait: its draws are dropped until it is (VICTORY_PIPELINE_WAIT_ONCE=1)"
+                );
+            }
+        }
+    }
     let past = waited.saturating_sub(wait_budget());
     past_total.fetch_add(past.as_millis() as u64, Ordering::Relaxed);
     {
