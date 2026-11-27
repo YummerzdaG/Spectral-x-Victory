@@ -19,9 +19,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
+    MEM_FREE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQuery, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PERFORMANCE_INFORMATION,
@@ -141,6 +141,26 @@ fn virtual_alloc(
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
+    // A big writable commit is only reserved, and committed piece by piece
+    // where touched (`VICTORY_XMEM_LAZY_COMMIT`, victory_gpu's `lazy`).
+    let lazy = !placeholder && kind & MEM_COMMIT != 0 && victory_gpu::title_memory_lazy_wanted(size, protect);
+    if lazy {
+        if !base.is_null() {
+            // A commit in a reservation the title made: nothing to ask
+            // Windows now, where the address is the title's reservation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid out pointer of the right size.
+            let n = unsafe { VirtualQuery(base, &mut info, size_of_val(&info)) };
+            if n != 0 && !info.AllocationBase.is_null() && info.State != MEM_FREE {
+                let at = (base as usize) & !0xfff;
+                let len = (base as usize + size).next_multiple_of(0x1000) - at;
+                victory_gpu::title_memory_lazy(info.AllocationBase as usize, at, len, protect);
+                return at as *mut c_void;
+            }
+        } else {
+            kind &= !MEM_COMMIT;
+        }
+    }
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
@@ -173,6 +193,11 @@ fn virtual_alloc(
         )
     };
     if base.is_null() {
+        if lazy && !at.is_null() {
+            victory_gpu::title_memory_lazy(at as usize, at as usize, size, protect);
+        } else if !at.is_null() {
+            victory_gpu::title_memory_reserving(at as usize, size);
+        }
         // With VICTORY_SKIP_WC_BACK / _COMPARE: what the title asked for.
         victory_gpu::title_memory_reserved(at as usize, size, asked_protect);
         tracing::debug!(
@@ -221,6 +246,13 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
+        // Reserved, but committed for the title (its first touch commits it).
+        if info.host.State == MEM_RESERVE
+            && let Some(protect) = victory_gpu::title_memory_query(address as usize)
+        {
+            info.host.State = MEM_COMMIT;
+            info.host.Protect = protect;
+        }
         info.flags = if info.host.State == MEM_COMMIT {
             GRAPHICS
         } else {
@@ -1501,6 +1533,55 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// With `VICTORY_XMEM_LAZY_COMMIT` set (run so; the switch is read
+    /// once): a big commit is only reserved, the title is told it is
+    /// committed, a touch commits its piece and reads zero, a commit inside
+    /// a reservation is lazy too, and small commits are as before.
+    #[test]
+    fn big_commits_wait_for_a_touch() {
+        if !victory_gpu::title_memory_lazy_wanted(8 << 20, PAGE_READWRITE) {
+            eprintln!("skipped: VICTORY_XMEM_LAZY_COMMIT is not set");
+            return;
+        }
+        let host_state = |at: usize| {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+            info.State
+        };
+        let len = 8 << 20;
+        let mut told = false;
+        let at = virtual_alloc(std::ptr::null_mut(), len, MEM_COMMIT, 0, PAGE_READWRITE, |_, _| told = true);
+        assert!(!at.is_null());
+        assert!(!told, "nothing is committed yet");
+        assert_eq!(host_state(at as usize), MEM_RESERVE);
+        assert_eq!(query(at).host.State, MEM_COMMIT);
+        let p = at.cast::<u8>().wrapping_add(5 << 20);
+        unsafe {
+            assert_eq!(p.read_volatile(), 0);
+            p.write_volatile(9);
+            assert_eq!(p.read_volatile(), 9);
+        }
+        assert_eq!(host_state(p as usize), MEM_COMMIT);
+        assert_eq!(host_state(at as usize), MEM_RESERVE);
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+        // Reserved first, committed later in part.
+        let r = virtual_alloc(std::ptr::null_mut(), 2 * len, MEM_RESERVE, 0, PAGE_READWRITE, |_, _| {});
+        assert!(!r.is_null());
+        let part = r.cast::<u8>().wrapping_add(len);
+        let c = virtual_alloc(part.cast(), len, MEM_COMMIT, 0, PAGE_READWRITE, |_, _| {});
+        assert_eq!(c, part.cast());
+        assert_eq!(host_state(part as usize), MEM_RESERVE);
+        assert_eq!(query(part.cast()).host.State, MEM_COMMIT);
+        assert_eq!(query(r).host.State, MEM_RESERVE);
+        unsafe { part.wrapping_add(100).write_volatile(1) };
+        assert_eq!(host_state(part as usize), MEM_COMMIT);
+        assert_ne!(unsafe { VirtualFree(r, 0, MEM_RELEASE) }, 0);
+        // Small: committed at once.
+        let s = virtual_alloc(std::ptr::null_mut(), 1 << 20, MEM_COMMIT, 0, PAGE_READWRITE, |_, _| {});
+        assert_eq!(host_state(s as usize), MEM_COMMIT);
+        assert_ne!(unsafe { VirtualFree(s, 0, MEM_RELEASE) }, 0);
     }
 
     #[test]
