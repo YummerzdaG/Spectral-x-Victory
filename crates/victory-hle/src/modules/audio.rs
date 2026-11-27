@@ -28,6 +28,9 @@ use crate::{HleModule, hle_export};
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod capture;
+pub(crate) mod voices;
+
+use voices::Count;
 
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -322,6 +325,10 @@ const BLOCK_BYTES: usize = 256;
 const SAMPLES_PER_BLOCK: usize = BLOCK_BYTES / 2;
 /// Error status: the input ran out.
 const INPUT_INVALID: u32 = 4;
+/// Sample rates by context word 1, bits 27-28.
+const XMA_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
+/// Frames a voice decodes before all-zero output counts as a lost voice.
+const SILENT_FRAMES: u32 = 16;
 
 struct Voice {
     decoder: Option<xma::Decoder>,
@@ -348,6 +355,22 @@ struct Trace {
     peak: i16,
     /// Milliseconds after enabling when the input ran out.
     ended_ms: Option<u128>,
+}
+
+impl Trace {
+    /// The class of the `audio voices` line a voice that ended like this is
+    /// lost to, if any.
+    fn lost(&self) -> Option<Count> {
+        if self.bad_frames > 0 {
+            Some(Count::XmaBad)
+        } else if self.frames == 0 && self.ended_ms.is_some() {
+            Some(Count::XmaEmpty)
+        } else if self.frames >= SILENT_FRAMES && self.peak == 0 {
+            Some(Count::XmaSilent)
+        } else {
+            None
+        }
+    }
 }
 
 struct Xma {
@@ -422,6 +445,7 @@ impl Xma {
         );
         #[cfg(feature = "diagnostics")]
         dump_input(index, context);
+        voices::add(Count::XmaVoices, 1);
         *slot = Some(Voice {
             decoder: None,
             pcm: VecDeque::new(),
@@ -466,6 +490,21 @@ impl Xma {
             input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        if let Some(count) = t.lost() {
+            voices::lost(count, || {
+                format!(
+                    "XMA context {index}, {} channels, {} Hz, {} frames ({} did not decode), \
+                     enabled {} ms, loudest sample {}, input ran out: {}",
+                    context.channels(),
+                    XMA_RATES[context.field(1, 27, 2) as usize],
+                    t.frames,
+                    t.bad_frames,
+                    t.since.elapsed().as_millis(),
+                    t.peak,
+                    t.ended_ms.map_or_else(|| "no".to_string(), |ms| format!("after {ms} ms")),
+                )
+            });
+        }
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -584,10 +623,9 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| {
-        const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
-        xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
-    });
+    let decoder = voice
+        .decoder
+        .get_or_insert_with(|| xma::Decoder::new(channels, XMA_RATES[context.field(1, 27, 2) as usize]));
     let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
@@ -745,6 +783,7 @@ impl State {
         if self.messages.len() >= self.capacity {
             self.dropped = self.dropped.saturating_add(1);
             tracing::debug!(kind, dropped = self.dropped, "coprocessor message dropped");
+            voices::add(Count::MessagesDropped, 1);
             return;
         }
         let mut message = Message {
@@ -842,7 +881,7 @@ extern "system" fn submit(
         // shortcut: context updates and the other SHAPE units' commands are
         // acknowledged but not carried out; add them when a title sends
         // them (each kind is logged once above).
-        _ => {}
+        _ => voices::lost(Count::CommandsNotCarriedOut, || format!("coprocessor command {command}")),
     }
     if id != 0 {
         let mut done = [0u8; 16];
@@ -1085,6 +1124,10 @@ mod tests {
 
     #[test]
     fn full_message_queues_count_drops() {
+        let (ignored, dropped) = (
+            voices::total(Count::CommandsNotCarriedOut),
+            voices::total(Count::MessagesDropped),
+        );
         let mut acp = std::ptr::null_mut();
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
         // SAFETY: just created.
@@ -1115,9 +1158,36 @@ mod tests {
         assert!((m.pop_message)(acp, &mut message) && (m.pop_message)(acp, &mut message));
         assert_eq!((m.submit)(acp, 12, 5, u32::MAX, std::ptr::null(), 0), S_OK);
         assert!((m.pop_message)(acp, &mut message));
-        let dropped = message.dropped;
-        assert_eq!(dropped, 2);
+        let in_message = message.dropped;
+        assert_eq!(in_message, 2);
         (m.release)(acp);
+        // Command 12 is not one we carry out; the line counts all five, and
+        // both messages the full queue lost. Other tests only add.
+        assert!(voices::total(Count::CommandsNotCarriedOut) >= ignored + 5);
+        assert!(voices::total(Count::MessagesDropped) >= dropped + 2);
+    }
+
+    #[test]
+    fn xma_voices_are_judged_when_they_end() {
+        let trace = |frames, bad_frames, peak, ended_ms| Trace {
+            since: Instant::now(),
+            produced: 0,
+            taken: 0,
+            takes: 0,
+            partial_takes: 0,
+            frames,
+            bad_frames,
+            peak,
+            ended_ms,
+        };
+        assert_eq!(trace(40, 0, 1200, Some(900)).lost(), None);
+        assert_eq!(trace(40, 1, 1200, Some(900)).lost(), Some(Count::XmaBad));
+        assert_eq!(trace(0, 0, 0, Some(3)).lost(), Some(Count::XmaEmpty));
+        assert_eq!(trace(SILENT_FRAMES, 0, 0, None).lost(), Some(Count::XmaSilent));
+        // Short silent voices and voices stopped before their first frame
+        // are not lost.
+        assert_eq!(trace(SILENT_FRAMES - 1, 0, 0, Some(9)).lost(), None);
+        assert_eq!(trace(0, 0, 0, None).lost(), None);
     }
 
     #[test]
