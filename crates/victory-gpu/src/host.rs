@@ -2848,8 +2848,41 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
-/// The most bytes of chunks kept while no list holds them.
+/// The most bytes of chunks kept while no list holds them, unless
+/// `VICTORY_SCRATCH_SPARE_MB` says otherwise ([`spare_most`]).
 const SPARE_MOST: u64 = 128 << 20;
+
+/// The most bytes of scratch chunks kept while no list holds them:
+/// [`SPARE_MOST`], or `VICTORY_SCRATCH_SPARE_MB` megabytes (after fx pull
+/// request #1367, Ym1r1710, and fx 30c14669: theirs keeps 128 MiB as we do,
+/// with the same switch to raise it; what comes back past the bound is
+/// freed, and counted in [`SCRATCH_ANY`]).
+pub(crate) fn spare_most() -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let mb = std::env::var("VICTORY_SCRATCH_SPARE_MB").ok();
+        mb.and_then(|v| v.trim().parse::<u64>().ok()).map_or(SPARE_MOST, |mb| mb << 20)
+    })
+}
+
+/// Whether a list's small first chunk ([`SCRATCH_FIRST`]) may be a kept
+/// 4 MiB one when no small one is kept (`VICTORY_SCRATCH_ANY_SIZE=1`; off
+/// unless set: a small one is then made new, as before). After fx pull
+/// request #1367 (Ym1r1710), where it is on: on an RTX 5080 the spares stood
+/// at their bound, all of them 4 MiB ones, and some 35 small first chunks a
+/// frame were made new (a committed upload buffer each). Here the spares
+/// hold small ones too (a boat run: 102 chunks, 108 MB), so what it would
+/// change is counted first, on every run ([`SCRATCH_ANY`]).
+fn scratch_any_size() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_ANY_SIZE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: small first chunks made new while a 4 MiB one was kept
+/// (what `VICTORY_SCRATCH_ANY_SIZE=1` would have spared; counted without it),
+/// small first chunks given a kept 4 MiB one (with it), and chunks that came
+/// back past [`spare_most`] and were freed. For the memory line.
+pub(crate) static SCRATCH_ANY: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
@@ -2883,6 +2916,21 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// A kept thing of `size` bytes or, when none is kept and `or` names a
+    /// size that may stand in for it, one of that size; and its size.
+    fn take_or(&mut self, size: u64, or: Option<u64>) -> Option<(T, u64)> {
+        if let Some(thing) = self.take(size) {
+            return Some((thing, size));
+        }
+        let other = or?;
+        self.take(other).map(|thing| (thing, other))
+    }
+
+    /// Whether a thing of `size` bytes is kept.
+    fn has(&self, size: u64) -> bool {
+        self.kept.iter().any(|(_, s)| *s == size)
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -2898,15 +2946,32 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
-        ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
-        ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one; and
+/// the size it has. That is `size`, except for a small first chunk
+/// ([`SCRATCH_FIRST`]) with [`scratch_any_size`]: when no small one is kept
+/// it is a kept 4 MiB one, and the list holds and gives back 4 MiB.
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    if scratch_pool() {
+        let small = size == SCRATCH_FIRST;
+        let kept = {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let kept = spare.take_or(size, (small && scratch_any_size()).then_some(SCRATCH_CHUNK));
+            if kept.is_none() && small && spare.has(SCRATCH_CHUNK) {
+                // Made new below though a 4 MiB one is kept: what the
+                // switch would have spared.
+                SCRATCH_ANY[0].fetch_add(1, Ordering::Relaxed);
+            }
+            kept
+        };
+        if let Some((chunk, size)) = kept {
+            if small && size != SCRATCH_FIRST {
+                SCRATCH_ANY[1].fetch_add(1, Ordering::Relaxed);
+            }
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[5].fetch_add(1, Ordering::Relaxed);
+            return Some((chunk, size));
+        }
     }
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
@@ -2914,15 +2979,16 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
+    let chunk = Chunk {
         _buffer: buffer,
         data: data as usize,
         gpu,
-    })
+    };
+    Some((chunk, size))
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
+/// or dropped): kept for the next list, or freed past [`spare_most`] and
 /// without the pool.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
@@ -2933,7 +2999,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                spare.give(chunk, size, SPARE_MOST)
+                let back = spare.give(chunk, size, spare_most());
+                if back.is_some() {
+                    SCRATCH_ANY[2].fetch_add(1, Ordering::Relaxed);
+                }
+                back
             } else {
                 Some(chunk)
             };
@@ -9478,7 +9548,9 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            // The size it has: a kept 4 MiB one may stand in for a small
+            // first chunk (`scratch_any_size`).
+            let (chunk, size) = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -9508,7 +9580,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let (chunk, size) = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -12516,6 +12588,40 @@ mod spare {
         assert_eq!(spare.take(4), Some(1));
         assert_eq!(spare.take(4), None);
         assert_eq!(spare.take(1), Some(2));
+        assert_eq!(spare.bytes, 0);
+        assert!(spare.kept.is_empty());
+    }
+
+    /// `take_or`, as a list's small first scratch chunk is taken: a thing of
+    /// the asked size first; one of the stand-in size only when none of the
+    /// asked size is kept AND a stand-in is named (`VICTORY_SCRATCH_ANY_SIZE=1`;
+    /// unset, none is named and the ask finds nothing, as before); it comes
+    /// with its own size, and the bytes kept follow that size.
+    #[test]
+    fn a_stand_in_size_is_taken_only_when_named_and_nothing_of_the_asked_size_is_kept() {
+        const SMALL: u64 = 1;
+        const LARGE: u64 = 4;
+        let mut spare: Spare<u32> = Spare::new();
+        assert_eq!(spare.give(1, LARGE, 100), None);
+        assert_eq!(spare.give(2, LARGE, 100), None);
+        // Unset: a small ask finds nothing (the chunk is made new), and what
+        // the switch would have spared can be seen and counted.
+        assert_eq!(spare.take_or(SMALL, None), None);
+        assert!(spare.has(LARGE) && !spare.has(SMALL));
+        assert_eq!(spare.bytes, 8);
+        // With the stand-in: the large one given last, under its own size.
+        assert_eq!(spare.take_or(SMALL, Some(LARGE)), Some((2, LARGE)));
+        assert_eq!(spare.bytes, 4);
+        // A small one kept is taken first.
+        assert_eq!(spare.give(3, SMALL, 100), None);
+        assert_eq!(spare.take_or(SMALL, Some(LARGE)), Some((3, SMALL)));
+        assert_eq!(spare.bytes, 4);
+        // A large ask never gets a small one.
+        assert_eq!(spare.give(4, SMALL, 100), None);
+        assert_eq!(spare.take_or(LARGE, None), Some((1, LARGE)));
+        assert_eq!(spare.take_or(LARGE, None), None);
+        assert_eq!(spare.take_or(SMALL, Some(LARGE)), Some((4, SMALL)));
+        assert_eq!(spare.take_or(SMALL, Some(LARGE)), None);
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
     }

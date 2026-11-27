@@ -958,6 +958,20 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    // The lists' scratch chunks: what `VICTORY_SCRATCH_ANY_SIZE=1` would
+    // spare (counted without it) or spared, and what the bound freed.
+    let any: Vec<u64> = crate::host::SCRATCH_ANY.iter().map(|a| a.load(Relaxed)).collect();
+    if any.iter().any(|&n| n > 0) {
+        tracing::info!(
+            "memory, list scratch chunks since the start: {} small first chunks were made new while a 4 MiB one was kept, \
+             {} were given a kept 4 MiB one instead (VICTORY_SCRATCH_ANY_SIZE=1); {} chunks came back past the {} MB kept \
+             at most and were freed (VICTORY_SCRATCH_SPARE_MB)",
+            any[0],
+            any[1],
+            any[2],
+            crate::host::spare_most() >> 20
+        );
+    }
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
