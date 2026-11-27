@@ -3288,6 +3288,10 @@ struct Deferred {
     /// With a pass beside the recording still to be taken ([`HostList::refreshes_coming`]): the index among
     /// `copies` at which it was begun, where its refreshes belong.
     coming_at: Option<usize>,
+    /// With `VICTORY_HEAP_PASS_ASIDE=check` ([`HostList::pass_checked`]): the index among `copies` from which
+    /// the pass on the recording thread pushed its refreshes, how many it pushed, and what it had found (copy,
+    /// address, bytes), until the list's close holds them against the side pass's splice.
+    checked: Option<(usize, usize, Vec<(usize, usize, usize)>)>,
 }
 
 /// Puts the refreshes a pass found beside the recording (`crate::heap_aside`) among a list's steps at `at`, where
@@ -3297,38 +3301,37 @@ struct Deferred {
 /// of a range put in goes, up to the next such step.
 fn splice_refreshes(steps: &mut Vec<Step>, at: usize, found: Vec<crate::heap_aside::Refresh>) {
     let at = at.min(steps.len());
-    let again = |step: &Step| matches!(step, Step::Copy(..) | Step::Run(..));
-    let key = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        (std::sync::Arc::as_ptr(shadow) as usize, address, len)
-    };
-    let mut held: std::collections::HashSet<(usize, usize, usize)> = steps[..at]
+    let keys: Vec<(usize, usize, usize)> = found
         .iter()
-        .rev()
-        .take_while(|step| !again(step))
-        .filter_map(|step| match step {
-            Step::Refresh(shadow, address, len) => Some(key(shadow, *address, *len)),
-            _ => None,
-        })
+        .map(|(shadow, address, bytes)| (std::sync::Arc::as_ptr(shadow) as usize, *address as usize, *bytes as usize))
         .collect();
-    let mut put = std::collections::HashSet::new();
-    let new: Vec<Step> = found
-        .into_iter()
-        .filter_map(|(shadow, address, bytes)| {
-            let k = key(&shadow, address as usize, bytes as usize);
-            held.insert(k).then(|| {
-                put.insert(k);
-                Step::Refresh(shadow, address as usize, bytes as usize)
-            })
-        })
-        .collect();
+    let seen: Vec<crate::heap_aside::Seen> = steps.iter().map(seen).collect();
+    let (put, gone) = crate::heap_aside::splice_plan(&seen, at, &keys);
+    let mut found: Vec<Option<crate::heap_aside::Refresh>> = found.into_iter().map(Some).collect();
     let tail: Vec<Step> = steps.drain(at..).collect();
-    let until = tail.iter().position(again).unwrap_or(tail.len());
-    steps.extend(new);
+    steps.extend(
+        put.into_iter()
+            .filter_map(|i| found[i].take())
+            .map(|(shadow, address, bytes)| Step::Refresh(shadow, address as usize, bytes as usize)),
+    );
+    let mut gone = gone.into_iter().peekable();
     for (i, step) in tail.into_iter().enumerate() {
-        if i < until && matches!(&step, Step::Refresh(shadow, address, len) if put.contains(&key(shadow, *address, *len))) {
+        if gone.peek() == Some(&(at + i)) {
+            gone.next();
             continue;
         }
         steps.push(step);
+    }
+}
+
+/// A step as [`crate::heap_aside::splice_plan`] sees it.
+fn seen(step: &Step) -> crate::heap_aside::Seen {
+    use crate::heap_aside::Seen;
+    match step {
+        Step::Refresh(shadow, address, len) => Seen::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *address, *len),
+        // (What empties `Deferred::refreshed`: `HostList::defer_copy`, `HostList::defer_at`.)
+        Step::Copy(..) | Step::Run(..) => Seen::Again,
+        _ => Seen::Other,
     }
 }
 
@@ -8161,6 +8164,7 @@ impl HostList {
         // What a pass beside the recording found for this list is among its steps from here on
         // (`crate::heap_aside`: the descriptors it made are there too).
         self.take_coming();
+        self.check_spliced();
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
@@ -9080,6 +9084,7 @@ impl HostList {
     /// list's steps; they are there when the list is closed. One earlier and not yet taken is taken first.
     pub(crate) fn refreshes_coming(&self, work: impl FnOnce() -> Vec<crate::heap_aside::Refresh> + Send + 'static) {
         self.take_coming();
+        crate::heap_aside::ASIDE[0].fetch_add(1, Ordering::Relaxed);
         let coming = crate::heap_aside::begin(work);
         let mut deferred = self.deferred();
         deferred.coming_at = Some(deferred.copies.len());
@@ -9104,6 +9109,51 @@ impl HostList {
     /// Whether a pass beside the recording has refreshes still to come for this list.
     pub(crate) fn pass_pending(&self) -> bool {
         self.coming.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
+    /// With `VICTORY_HEAP_PASS_ASIDE=check`: the pass ran on this thread, found `found` (copy, address, bytes)
+    /// and has just pushed its refreshes, from step `at` on. Held against the side pass's splice at the list's
+    /// close ([`HostList::check_spliced`]); an earlier pass of the same list is held now.
+    pub(crate) fn pass_checked(&self, at: usize, found: Vec<(usize, usize, usize)>) {
+        self.check_spliced();
+        let mut deferred = self.deferred();
+        let pushed = deferred.copies.len().saturating_sub(at);
+        deferred.checked = Some((at, pushed, found));
+    }
+
+    /// With `VICTORY_HEAP_PASS_ASIDE=check`, at the list's close: the steps as they are, with the refreshes
+    /// the pass on the recording thread pushed, against the steps the pass beside the recording would have
+    /// left: the same steps without those refreshes, and what the pass found put in at its place by
+    /// [`crate::heap_aside::splice_plan`]. They must be the same: counted, and the first cases said.
+    fn check_spliced(&self) {
+        use crate::heap_aside::{CHECKED, Seen};
+        let mut deferred = self.deferred();
+        let Some((at, pushed, found)) = deferred.checked.take() else {
+            return;
+        };
+        let steps: Vec<Seen> = deferred.copies.iter().map(seen).collect();
+        drop(deferred);
+        if at + pushed > steps.len() {
+            return;
+        }
+        let without: Vec<Seen> = steps[..at].iter().chain(&steps[at + pushed..]).copied().collect();
+        let (put, gone) = crate::heap_aside::splice_plan(&without, at, &found);
+        let same = gone.is_empty()
+            && put.len() == pushed
+            && put.iter().zip(&steps[at..at + pushed]).all(|(&i, step)| *step == Seen::Refresh(found[i].0, found[i].1, found[i].2));
+        CHECKED[0].fetch_add(1, Ordering::Relaxed);
+        if !same && CHECKED[1].fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                at,
+                pushed,
+                found = found.len(),
+                put = put.len(),
+                gone = gone.len(),
+                steps = steps.len(),
+                "VICTORY_HEAP_PASS_ASIDE=check: the pass beside the recording would have left this list other steps than the pass \
+                 on the recording thread did (a refresh more, less or elsewhere)"
+            );
+        }
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -12946,6 +12996,53 @@ mod heap_aside_steps {
         list.refreshes_coming(Vec::new);
         list.close();
         assert_eq!(kinds(&list, at), ["refresh 0x2000+0x10", "fill", "refresh 0x4000+0x20", "fill"]);
+        list.reset();
+    }
+
+    /// `VICTORY_HEAP_PASS_ASIDE=check`: a list whose pass pushed its own refreshes is held at its close against
+    /// the steps the side pass would have left. The same steps count as the same; a list whose note of
+    /// refreshed ranges was emptied with no step to show for it does not fit the splice's rule, and is counted.
+    #[test]
+    fn warp_the_check_holds_a_list_against_the_side_pass() {
+        use crate::heap_aside::CHECKED;
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let title = vec![0u8; 64 << 10];
+        let Some((shadow, start)) = copy_of(host, &title) else {
+            return;
+        };
+        let at = start as usize;
+        let key = |offset: usize, len: usize| (std::sync::Arc::as_ptr(&shadow) as usize, at + offset, len);
+        let scratch = [0u8; 64];
+        let (src, dst) = (scratch.as_ptr(), scratch.as_ptr().cast_mut());
+        let before = [CHECKED[0].load(Ordering::Relaxed), CHECKED[1].load(Ordering::Relaxed)];
+        list.defer_refresh(&shadow, at, 0x100);
+        // The pass on the recording thread: three ranges found, one of them held by the list already.
+        let from_step = list.steps();
+        for (offset, len) in [(0, 0x100), (0x1000, 0x200), (0x3000, 0x80)] {
+            list.defer_refresh(&shadow, at + offset, len);
+        }
+        list.pass_checked(from_step, vec![key(0, 0x100), key(0x1000, 0x200), key(0x3000, 0x80)]);
+        list.defer_fill(dst, src, 16);
+        list.defer_refresh(&shadow, at + 0x3000, 0x80);
+        list.defer_copy(dst, src, 16);
+        list.defer_refresh(&shadow, at + 0x3000, 0x80);
+        list.close();
+        assert_eq!(CHECKED[0].load(Ordering::Relaxed) - before[0], 1, "one list held");
+        assert_eq!(CHECKED[1].load(Ordering::Relaxed) - before[1], 0, "the same steps");
+        list.reset();
+        list.defer_refresh(&shadow, at, 0x100);
+        list.forget_refreshed_quietly();
+        let from_step = list.steps();
+        list.defer_refresh(&shadow, at, 0x100);
+        list.pass_checked(from_step, vec![key(0, 0x100)]);
+        list.close();
+        assert_eq!(CHECKED[0].load(Ordering::Relaxed) - before[0], 2);
+        assert_eq!(CHECKED[1].load(Ordering::Relaxed) - before[1], 1, "a refresh the side pass would have left out");
         list.reset();
     }
 

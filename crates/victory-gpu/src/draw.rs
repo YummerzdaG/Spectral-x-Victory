@@ -1322,6 +1322,57 @@ fn picked_view(
     Some((shadow, address, address + len))
 }
 
+/// The three words of the record in title slot `index` of `heap`, as they are now.
+fn slot_record(heap: &crate::descriptor::Heap, index: u32) -> Option<[u32; 3]> {
+    // SAFETY: a descriptor slot of the title's heap (as `crate::descriptor::view` reads it).
+    heap.handle(index).map(|handle| unsafe { (handle as *const [u32; 3]).read_unaligned() })
+}
+
+/// `VICTORY_HEAP_PASS_ASIDE=check`, on the side thread: the slots the pass on the recording thread looked at
+/// (`looks`) are looked at again, as the pass beside the recording would have looked at them a moment later.
+/// A slot whose record was written in between, or one looked at while a host copy was made or let go, is not
+/// held against anything (counted); every other must show the title memory it showed (must be 0 that do not),
+/// and whether it shows the same copy of it is counted beside.
+fn heap_looks_again(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, looks: &[crate::heap_aside::Look]) {
+    use crate::heap_aside::CHECKED;
+    let (mut held, mut other_memory, mut other_copy, mut written, mut tables_moved) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for &(index, record, tables, shown) in looks {
+        let Some(record) = record.filter(|record| slot_record(heap, index) == Some(*record)) else {
+            written += 1;
+            continue;
+        };
+        if crate::shadow::tables_count() != tables {
+            tables_moved += 1;
+            continue;
+        }
+        let again = picked_view(heap, host, index).map(|(shadow, from, to)| (std::sync::Arc::as_ptr(&shadow) as usize, from, to));
+        if slot_record(heap, index) != Some(record) {
+            written += 1;
+            continue;
+        }
+        if crate::shadow::tables_count() != tables {
+            tables_moved += 1;
+            continue;
+        }
+        held += 1;
+        if again.map(|a| (a.1, a.2)) != shown.map(|s| (s.1, s.2)) {
+            if CHECKED[3].load(Ordering::Relaxed) + other_memory < 8 {
+                tracing::warn!(
+                    slot = index,
+                    "VICTORY_HEAP_PASS_ASIDE=check: a slot showed the pass on the recording thread {shown:x?} and the side thread's \
+                     look {again:x?} (copy, from, to), its record {record:x?} and the tables of copies unchanged"
+                );
+            }
+            other_memory += 1;
+        } else if again.map(|a| a.0) != shown.map(|s| s.0) {
+            other_copy += 1;
+        }
+    }
+    for (count, by) in [(2, held), (3, other_memory), (4, other_copy), (5, written), (6, tables_moved)] {
+        CHECKED[count].fetch_add(by, Ordering::Relaxed);
+    }
+}
+
 /// After slots `looked` of `heap` were made while the device lived: if it
 /// went, that is said once, with what those slots hold (one of them may be
 /// the view that removed it).
@@ -1351,11 +1402,13 @@ fn device_went(heap: &crate::descriptor::Heap, looked: &[u32], gone: &std::sync:
 /// picked views span (address, bytes). On the thread that records the list,
 /// or beside it (`crate::heap_aside`): what it reads, the title's records
 /// and the tables of buffers and views, other threads use side by side as it
-/// is.
+/// is. With `looks` (`VICTORY_HEAP_PASS_ASIDE=check`): every look is kept
+/// there for [`heap_looks_again`].
 fn heap_buffer_pass(
     heap: &crate::descriptor::Heap,
     host: &crate::descriptor::host::HostHeap,
     frame: u64,
+    mut looks: Option<&mut Vec<crate::heap_aside::Look>>,
 ) -> Vec<crate::heap_aside::Refresh> {
     /// Slots to a piece of the looking: the device is asked about after
     /// each, and a thread takes one at a time.
@@ -1394,7 +1447,7 @@ fn heap_buffer_pass(
     let alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
     type Shown = Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
     let threads = crate::heap_aside::threads();
-    let looked: Vec<(u32, Shown)> = if threads > 1 && slots_looked > 4 * AT_A_TIME {
+    let looked: Vec<(u32, Shown)> = if threads > 1 && slots_looked > 4 * AT_A_TIME && looks.is_none() {
         // On several threads (`VICTORY_HEAP_PASS_THREADS`): a slot's look
         // is its own, as it is for the title's threads that make their
         // tables' slots side by side; what the pass keeps of it is set
@@ -1426,7 +1479,17 @@ fn heap_buffer_pass(
     } else {
         let mut looked = Vec::with_capacity(slots_looked);
         for piece in slots.chunks(AT_A_TIME) {
-            looked.extend(piece.iter().map(|&index| (index, picked_view(heap, host, index))));
+            for &index in piece {
+                let before = looks.is_some().then(|| (slot_record(heap, index), crate::shadow::tables_count()));
+                let shown = picked_view(heap, host, index);
+                if let (Some(looks), Some((record, tables))) = (looks.as_mut(), before) {
+                    // (Held against a second look only if the record was the same before and after this one.)
+                    let record = record.filter(|record| slot_record(heap, index) == Some(*record));
+                    let shown = shown.as_ref().map(|(shadow, from, to)| (std::sync::Arc::as_ptr(shadow) as usize, *from, *to));
+                    looks.push((index, record, tables, shown));
+                }
+                looked.push((index, shown));
+            }
             if alive {
                 device_went(heap, piece, &GONE);
             }
@@ -2818,7 +2881,7 @@ impl State {
                 let found = crate::descriptor::with_heap(at, |heap| {
                     heap.host_made()
                         .filter(|host| host.strides_gpu() == Some(gpu))
-                        .map(|host| heap_buffer_pass(heap, host, frame))
+                        .map(|host| heap_buffer_pass(heap, host, frame, None))
                 })
                 .flatten();
                 found.unwrap_or_else(|| {
@@ -2827,8 +2890,32 @@ impl State {
                 })
             });
         } else {
-            for (shadow, from, bytes) in heap_buffer_pass(heap, host, frame) {
+            // (`VICTORY_HEAP_PASS_ASIDE=check`: the pass here as ever, its looks kept and looked at again by
+            // the side thread, its steps held at the list's close against the side pass's.)
+            let mut looks = crate::heap_aside::check().then(Vec::new);
+            let found = heap_buffer_pass(heap, host, frame, looks.as_mut());
+            let from_step = list.steps();
+            let keys: Vec<(usize, usize, usize)> = match looks {
+                Some(_) => found
+                    .iter()
+                    .map(|(shadow, from, bytes)| (std::sync::Arc::as_ptr(shadow) as usize, *from as usize, *bytes as usize))
+                    .collect(),
+                None => Vec::new(),
+            };
+            for (shadow, from, bytes) in found {
                 shadow.refresh(list, from, bytes);
+            }
+            if let Some(looks) = looks {
+                list.pass_checked(from_step, keys);
+                let at = std::ptr::from_ref(heap) as usize;
+                drop(crate::heap_aside::begin(move || {
+                    crate::descriptor::with_heap(at, |heap| {
+                        if let Some(host) = heap.host_made().filter(|host| host.strides_gpu() == Some(gpu)) {
+                            heap_looks_again(heap, host, &looks);
+                        }
+                    });
+                    Vec::new()
+                }));
             }
         }
         let textures_began = std::time::Instant::now();
