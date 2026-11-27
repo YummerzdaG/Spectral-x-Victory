@@ -4853,7 +4853,12 @@ fn relay_hand_back(back: &[Declared]) {
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let mut written = 0;
         for (at, n) in found {
-            written += shadow.relay_merge(at, n, &mut now, &mut title);
+            let w = shadow.relay_merge(at, n, &mut now, &mut title);
+            #[cfg(feature = "diagnostics")]
+            if crate::bvh_trace::on() {
+                crate::bvh_trace::merged(shadow, at, n, w, 0);
+            }
+            written += w;
         }
         copy_back(1, written as u64);
         #[cfg(feature = "diagnostics")]
@@ -5653,6 +5658,12 @@ impl Host {
             None => 0,
         };
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        #[cfg(feature = "diagnostics")]
+        if crate::bvh_trace::on() {
+            for (shadow, ranges) in &dirty {
+                crate::bvh_trace::sent(shadow, ranges, sent_as);
+            }
+        }
         // With fetches on a copy queue (`crate::queue2`, bit 1 of
         // `VICTORY_QUEUE2`): the send's number is signalled on the direct
         // queue behind the send, so that a fetch knows which sends the card
@@ -6252,6 +6263,10 @@ impl Host {
             let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
             let merged = shadow.card_merge_relay(*lo, gpu, after, &mut title);
             shadow.walls_merged(gpu.len(), merged);
+            #[cfg(feature = "diagnostics")]
+            if crate::bvh_trace::on() {
+                crate::bvh_trace::merged(shadow, *lo, gpu.len(), merged, after);
+            }
             written += merged;
         }
         copy_back(1, written as u64);
@@ -6394,7 +6409,12 @@ impl Host {
             // SAFETY: inside the mapping of the slots (checked above); the
             // copy into it ran in the plan's flight, which the card has run.
             let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
-            written += shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+            let w = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+            #[cfg(feature = "diagnostics")]
+            if crate::bvh_trace::on() {
+                crate::bvh_trace::merged(shadow, *lo, gpu.len(), w, *after);
+            }
+            written += w;
             bytes += (hi - lo) as u64;
         }
         for plan in plans {
@@ -6663,6 +6683,10 @@ impl Host {
                                 let gpu = unsafe { std::slice::from_raw_parts((fetched + at as usize) as *const u8, hi - lo) };
                                 let merged = shadow.card_merge(lo, gpu, &mut title);
                                 shadow.walls_merged(gpu.len(), merged);
+                                #[cfg(feature = "diagnostics")]
+                                if crate::bvh_trace::on() {
+                                    crate::bvh_trace::merged(&shadow, lo, gpu.len(), merged, 0);
+                                }
                                 counts[i].fetch_add(merged, Ordering::Relaxed);
                             }
                         }) as Box<dyn FnOnce() + Send>
@@ -6680,6 +6704,10 @@ impl Host {
                     let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
                     let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
                     plan.ranges[i].shadow.walls_merged(gpu.len(), merged);
+                    #[cfg(feature = "diagnostics")]
+                    if crate::bvh_trace::on() {
+                        crate::bvh_trace::merged(&plan.ranges[i].shadow, lo, gpu.len(), merged, 0);
+                    }
                     written[i] += merged;
                 }
             }

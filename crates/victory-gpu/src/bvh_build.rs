@@ -633,6 +633,47 @@ impl Mesh for TitleMesh {
     }
 }
 
+/// The title ranges `[from, to)` a bottom level's geometries are read from,
+/// as [`TitleMesh::new`] reads them: v positions (with the packed prefix),
+/// i indices, t the transform (`crate::bvh_trace`).
+#[cfg(feature = "diagnostics")]
+fn input_ranges(geoms: &[Geometry]) -> Vec<(usize, usize, char)> {
+    let mut out = Vec::new();
+    for g in geoms {
+        let (stride, _) = victory_formats::geometry::stride(g.stride);
+        let need = match g.vertex_format {
+            R32G32B32_FLOAT => 12,
+            R32G32B32A32_FLOAT => 16,
+            _ => 8,
+        };
+        if g.vertex_count > 0 {
+            let len = stride as usize * (g.vertex_count as usize - 1) + need;
+            let prefix = if g.vertex_format == PACKED_VERTICES { VERTEX_PREFIX } else { 0 };
+            out.push(((g.vertices as usize).saturating_sub(prefix), g.vertices as usize + len, 'v'));
+        }
+        let tris = g.triangles() as usize;
+        let len = match g.index_format {
+            R16_UINT => 6 * tris,
+            R32_UINT => 12 * tris,
+            PACKED_INDICES => title(g.indices, 12)
+                .and_then(|head| {
+                    let groups = (u32_at(&head, 0) & 0x1_FFFF) as usize;
+                    let words = 12 + 16 * groups + 4 * u32_at(&head, 4) as usize;
+                    victory_formats::geometry::packed_len(&title(g.indices, words)?).ok()
+                })
+                .unwrap_or(12),
+            _ => 0,
+        };
+        if len > 0 {
+            out.push((g.indices as usize, g.indices as usize + len, 'i'));
+        }
+        if g.transform != 0 {
+            out.push((g.transform as usize, g.transform as usize + 48, 't'));
+        }
+    }
+    out
+}
+
 /// The triangles of a bottom-level build's geometries; vertices past their
 /// geometry make the triangle inactive.
 fn triangles(geoms: &[Geometry]) -> Result<Vec<Triangle>, String> {
@@ -990,6 +1031,10 @@ pub unsafe fn build(list: *mut u8, d: *const u8, room: u64) -> bool {
             let started = std::time::Instant::now();
             match triangles(&geoms) {
                 Ok(tris) => {
+                    #[cfg(feature = "diagnostics")]
+                    if crate::bvh_trace::on() {
+                        crate::bvh_trace::bottom(dest, flags, &input_ranges(&geoms), &tris);
+                    }
                     add(C::Triangles, tris.len() as u64);
                     let input = triangles_hash(&tris);
                     add(C::ReadUs, started.elapsed().as_micros() as u64);
