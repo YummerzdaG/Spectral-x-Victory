@@ -1989,6 +1989,8 @@ impl State {
         if crate::pipeline::pass_skipped(self.pipeline as This) {
             return false;
         }
+        // (`VICTORY_SKIP_PASSES=check`: what is made ready from here on is for this pipeline.)
+        let _binding = crate::skip_passes::binding_of(self.pipeline as This);
         let Some(p) = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats) else {
             return false;
         };
@@ -2520,6 +2522,8 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+        // (`VICTORY_SKIP_PASSES=check`: the pipeline being made ready picks buffer views by index.)
+        let _picking = crate::skip_passes::picking();
         let heap = self
             .heaps
             .iter()
@@ -3847,6 +3851,8 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // (`VICTORY_SKIP_PASSES=check`: what is made ready from here on is for this pipeline.)
+        let _binding = crate::skip_passes::binding_of(self.pipeline as This);
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -5084,6 +5090,8 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         }
+        // (`VICTORY_SKIP_PASSES=check`: what is made ready from here on is for this pipeline.)
+        let _binding = crate::skip_passes::binding_of(self.pipeline as This);
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             // (kind 2: a dispatch, whose tables are the compute roots'.)
             self.tables_dropped(kind == 2);

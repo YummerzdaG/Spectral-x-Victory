@@ -471,8 +471,23 @@ pub(crate) fn pass_skipped(this: This) -> bool {
         return false;
     }
     let parts = pipeline(this).skip;
-    parts != 0
-        && crate::skip_passes::plan().is_some_and(|plan| parts & plan.holding(crate::queue::presented() + 1) != 0)
+    parts != 0 && crate::skip_passes::plan().is_some_and(|plan| plan.drops(parts, crate::queue::presented() + 1))
+}
+
+/// Whether a part of `VICTORY_SKIP_PASSES` names the title's pipeline `this`, dropped or not
+/// (`=check` names the preset's passes and drops none).
+#[cfg(windows)]
+pub(crate) fn pass_named(this: This) -> bool {
+    !this.is_null() && pipeline(this).skip != 0
+}
+
+/// The shaders of the title's pipeline `this`, as the log prints them (`VICTORY_SKIP_PASSES=check`).
+#[cfg(windows)]
+pub(crate) fn shaders_text(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".to_owned();
+    }
+    format!("{:?}", pipeline(this).shaders)
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.

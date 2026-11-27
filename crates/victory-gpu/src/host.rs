@@ -5061,6 +5061,7 @@ fn late_line(frames: f64) {
         );
     }
     crate::texture::after_copy_line();
+    crate::skip_passes::check_line();
     if !late() {
         return;
     }

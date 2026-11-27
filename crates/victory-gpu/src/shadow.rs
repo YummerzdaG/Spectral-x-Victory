@@ -2931,6 +2931,10 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let len = len.min(self.start + self.len - address);
+        // (`VICTORY_SKIP_PASSES=check` counts whose range this is; it changes nothing.)
+        if crate::skip_passes::check_on() {
+            crate::skip_passes::brought(address, len);
+        }
         list.defer_refresh(self, address as usize, len as usize);
     }
 
@@ -2985,6 +2989,10 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // (`VICTORY_SKIP_PASSES=check` counts whose range this is; it changes nothing.)
+        if crate::skip_passes::check_on() {
+            crate::skip_passes::declared(address, len.min(self.left(address)));
+        }
         // The list's prelude takes no record of this copy from here on
         // (`crate::indirect::gather_by_copy`); a copy in place is written
         // by the shaders as any other.
@@ -5785,6 +5793,70 @@ pub(crate) fn census_line(frames: f64) {
             per(c[9]),
             per(c[10]),
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod skip_check_tests {
+    use super::{PAGE, find, register, unregister};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// `VICTORY_SKIP_PASSES=check` only counts: a list queues the same steps for its refreshes and its declared
+    /// shader write with the check as without, whether what is made ready is a named pass's, another pipeline's
+    /// or the pass's for index-picked views. And the counts move as the ranges say.
+    #[test]
+    fn the_skip_check_queues_the_same_steps_and_counts_the_views_over_a_stream() {
+        let Some(host) = crate::host::host() else {
+            // No host GPU here. Not so where the software adapter was asked for: there the test has tested nothing.
+            assert!(std::env::var_os("VICTORY_D3D12_WARP").is_none_or(|v| v != "1"), "the software adapter was asked for and there is no host");
+            return;
+        };
+        let len = 4 * PAGE;
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(p, 0);
+        // SAFETY: committed memory of ours, `len` bytes (every page written first, as title memory in use is).
+        unsafe { std::ptr::write_bytes(p as *mut u8, 7, len) };
+        register(p, p as u64, len as u64);
+        let shadow = find(p as u64, len as u64).expect("a host copy");
+        let steps = |check: bool| {
+            crate::skip_passes::TEST_CHECK.set(Some(check));
+            let list = host.new_list().expect("a host list");
+            {
+                // A pass of the preset: it reads its page and declares it written.
+                let _named = crate::skip_passes::binding(0, true);
+                shadow.refresh(&list, p as u64, PAGE as u64);
+                shadow.gpu_writes(&list, p as u64, PAGE as u64);
+            }
+            {
+                // Another pipeline: a view inside that page, a view beside it, then the pass for picked views.
+                let _other = crate::skip_passes::binding(0, false);
+                shadow.refresh(&list, p as u64 + 8, 16);
+                shadow.refresh(&list, (p + 2 * PAGE) as u64, 16);
+                let _picking = crate::skip_passes::picking();
+                shadow.refresh(&list, p as u64 + 64, 16);
+            }
+            crate::skip_passes::TEST_CHECK.set(None);
+            list.steps()
+        };
+        let before = crate::skip_passes::counted();
+        let plain = steps(false);
+        assert_eq!(crate::skip_passes::counted(), before, "unset: nothing is counted");
+        let checked = steps(true);
+        assert_eq!(checked, plain, "the same steps are queued");
+        assert!(plain >= 2, "the refreshes and the declared write are queued");
+        let after = crate::skip_passes::counted();
+        let moved: [u64; 5] = std::array::from_fn(|i| after[i] - before[i]);
+        assert_eq!(
+            moved,
+            [1, 1, PAGE as u64, 1, 1],
+            "one named pass, its one write of a page, one view of another pipeline over it, one range of the pass for picked views"
+        );
+        drop(shadow);
+        unregister(p, p as u64);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 }
 
