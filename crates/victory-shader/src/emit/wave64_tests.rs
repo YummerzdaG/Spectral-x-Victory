@@ -1451,3 +1451,249 @@ fn an_allocation_in_units_of_a_size_is_the_idiom() {
     assert!(idiom(&program(2)).is_err(), "the count as the base");
     super::TEST_PAIRS.set(mode);
 }
+
+// ---- a wave's lanes after a loop they leave in different rounds ----
+
+/// A loop some lanes leave before others, in the shape the console's compiler gives one
+/// (0x268-0x698 of the title's `water_shading:CS_TransmissionVolumetrics_GenerateTiles`, the
+/// rounds over a tile's light slices): the round's test takes the lanes that are done out of
+/// the mask of those still in the loop (`s[12:13]`), `s_cbranch_scc1` goes back while some lane
+/// is left, to a latch that restores EXEC and falls into the header. A lane takes v7 + 1
+/// rounds and counts them in v9; v10 is what it found (nothing: 0, from its own number, so
+/// that no one knows before the loop). EXEC is kept in `s[20:21]` and put back after the loop.
+/// `b64`: the masks of a wave64 program.
+fn lane_loop(b64: bool) -> Vec<u32> {
+    let (mov, and, andn2, saveexec) = if b64 { (0x04, 0x0F, 0x15, 0x24) } else { (0x03, 0x0E, 0x14, 0x3C) };
+    let mut w = vec![
+        vop1(0x01, 9, k(0)),  // v_mov_b32 v9, 0: the rounds taken
+        sop1(0x03, 14, k(0)), // s_mov_b32 s14, 0: the round
+        sop1(mov, 20, EXEC),  // s_mov_b64 s[20:21], exec
+        sop1(mov, 12, EXEC),  // s_mov_b64 s[12:13], exec: the lanes still in the loop
+        sopp(0x02, 2),        // s_branch into the loop, past its latch
+    ];
+    let latch = w.len() as i32;
+    w.extend([
+        sop2(and, EXEC, 22, 12),  // latch: s_and_b64 exec, s[22:23], s[12:13]
+        sopp(0x00, 0),            // s_nop
+        sop1(mov, 22, EXEC),      // header: s_mov_b64 s[22:23], exec
+        vop2(0x25, 9, k(1), 9),   // v_add_nc_u32 v9, 1, v9
+        vop2(0x16, 10, k(31), 0), // v_lshrrev_b32 v10, 31, v0
+        sop1(mov, EXEC, 22),      // s_mov_b64 exec, s[22:23]
+        sop2(0x02, 14, 14, k(1)), // s_add_i32 s14, s14, 1
+    ]);
+    w.extend(vop3(0xC4, 22, 14, v(7))); // v_cmp_gt_u32 s[22:23], s14, v7: done after its last round
+    w.extend([
+        sop1(saveexec, 22, 22),    // s_and_saveexec_b64 s[22:23], s[22:23]: EXEC = the lanes done
+        sop2(andn2, 12, 12, EXEC), // s_andn2_b64 s[12:13], s[12:13], exec
+    ]);
+    w.push(sopp(0x05, (latch - w.len() as i32 - 1) as i16)); // s_cbranch_scc1 latch
+    w.push(sop1(mov, EXEC, 20)); // s_mov_b64 exec, s[20:21]
+    w
+}
+
+/// The lanes below s0 take a round more of [`lane_loop`] than the others (v7: 2 and 1).
+fn rounds_by_lane() -> [u32; 4] {
+    [
+        vop1(0x01, 7, k(1)),    // v_mov_b32 v7, 1
+        vop1(0x01, 8, k(2)),    // v_mov_b32 v8, 2
+        vopc(0xC4, 0, 0),       // v_cmp_gt_u32 vcc, s0, v0: the lanes below s0
+        vop2(0x01, 7, v(7), 8), // v_cndmask_b32 v7, v7, v8, vcc
+    ]
+}
+
+fn count_of(p: &ir::Program, name: &str) -> usize {
+    p.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.name() == name).count()
+}
+
+/// A 32-lane console wave whose lanes leave a loop in different rounds (the lanes below s0 a
+/// round after the others), then count the wave: each lane stores the bit count of a mask made
+/// after the loop (every lane is in it), the lanes of it below its own, and its rounds. On the
+/// console the wave is one after the loop, whatever round a lane left in: 32, and the lane's
+/// number.
+fn a_count_after_a_lane_loop() -> NativeProgram {
+    let mut w = rounds_by_lane().to_vec();
+    w.extend(lane_loop(false));
+    w.extend([
+        vopc(0xD2, k(0), 10), // v_cmpx_eq_u32 exec, 0, v10: the lanes that found nothing (all)
+        sop1(0x0F, 27, EXEC), // s_bcnt1_i32_b32 s27, exec_lo
+    ]);
+    w.extend(vop3(0x365, 6, EXEC, k(0))); // v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+    w.push(vop1(0x01, 5, 27)); // v_mov_b32 v5, s27
+    w.extend(stores([5, 6, 9, 0]));
+    native_of(&w, false, 32)
+}
+
+#[test]
+fn lanes_that_leave_a_loop_in_different_rounds_are_one_wave_after_it() {
+    let native = a_count_after_a_lane_loop();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    for name in ["s_cbranch_scc1", "s_and_saveexec_b32", "s_andn2_b32", "s_and_b32", "s_bcnt1_i32_b32"] {
+        assert_eq!(count_of(&p, name), 1, "{name}");
+    }
+    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wrong = Vec::new();
+    for split in [0u32, 6, 19, 31] {
+        let want: Vec<u32> = (0..32).flat_map(|t| [32, t, if t < split { 3 } else { 2 }, t]).collect();
+        for round in 0..4 {
+            let Some(got) = run_paired(&shader, [split, 0, 0, 0], 128) else { return };
+            if got != want {
+                // the counts the lanes saw, and the first lane that saw each
+                let mut seen: Vec<(u32, u32)> = Vec::new();
+                for t in 0..32u32 {
+                    let count = got[4 * t as usize];
+                    if !seen.iter().any(|s| s.0 == count) {
+                        seen.push((count, t));
+                    }
+                }
+                wrong.push(format!("lanes below {split} a round more, run {round}: (count, from lane) {seen:?}"));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the console counts 32 lanes in every lane:\n{}", wrong.join("\n"));
+    eprintln!("ran on the hardware device: 32 lanes counted after the loop, whatever round a lane left in");
+}
+
+/// The dword of the UAV where [`a_list_after_a_lane_loop`] stores its count.
+const COUNT_AT: u32 = 200;
+
+/// One console wave of 64 in the title's way of making a list
+/// (`water_shading:CS_TransmissionVolumetrics_GenerateTiles`: the tiles the water's volumetrics
+/// passes are dispatched over): the lanes below s2 are in bounds, the others leave at once;
+/// [`lane_loop`], which the lanes below s0 leave a round after the others; then the allocation
+/// of 0x6a8-0x700: the first lane takes the wave's count of slots from a counter (here it
+/// stores the count at [`COUNT_AT`] and takes s1 as the base) and each lane's slot is the base
+/// plus the lanes below it (`v_mbcnt` over EXEC, `v_readfirstlane` of the base). Each lane
+/// stores its number + 1 at its slot.
+fn a_list_after_a_lane_loop() -> NativeProgram {
+    let mut first = vec![
+        sop1(0x10, 27, 24),  // s_bcnt1_i32_b64 s27, s[24:25]: the count
+        vop1(0x01, 11, 27),  // v_mov_b32 v11, s27
+        vop1(0x01, 13, LIT), // v_mov_b32 v13, the count's place
+        4 * COUNT_AT,
+    ];
+    first.extend(store(11, 13, 0));
+    first.push(vop1(0x01, 5, 1)); // v_mov_b32 v5, s1: the base (the title's atomic add gives it)
+    let mut alloc = vop3(0x365, 5, 193, k(0)).to_vec(); // v_mbcnt_lo_u32_b32 v5, -1, 0
+    alloc.extend([
+        sop1(0x04, 24, EXEC), // s_mov_b64 s[24:25], exec
+        sop1(0x14, 26, EXEC), // s_ff1_i32_b64 s26, exec
+        sop1(0x04, 12, EXEC), // s_mov_b64 s[12:13], exec
+    ]);
+    alloc.extend(vop3(0x366, 6, 193, v(5))); // v_mbcnt_hi_u32_b32 v6, -1, v5: the lane's number
+    alloc.extend([
+        vop1(0x01, 5, k(0)),            // v_mov_b32 v5, 0
+        vopc(0x92, 26, 6),              // v_cmpx_eq_i32 exec, s26, v6: the first lane
+        sopp(0x08, first.len() as i16), // s_cbranch_execz past its part
+    ]);
+    alloc.extend(first);
+    alloc.push(sop1(0x04, EXEC, 12)); // s_mov_b64 exec, s[12:13]
+    alloc.extend(vop3(0x365, 6, EXEC, k(0))); // v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+    alloc.push(vop1(0x02, 28, v(5))); // v_readfirstlane_b32 s28, v5
+    alloc.extend(vop3(0x366, 5, EXEC + 1, v(6))); // v_mbcnt_hi_u32_b32 v5, exec_hi, v6
+    alloc.push(vop2(0x25, 5, 28, 5)); // v_add_nc_u32 v5, s28, v5: the lane's slot
+
+    let mut body = rounds_by_lane().to_vec();
+    body.extend(lane_loop(true));
+    body.extend([
+        sop1(0x04, 16, EXEC),           // s_mov_b64 s[16:17], exec
+        vopc(0xD2, k(0), 10),           // v_cmpx_eq_u32 exec, 0, v10: the lanes that found nothing (all)
+        sopp(0x08, alloc.len() as i16), // s_cbranch_execz past the allocation
+    ]);
+    body.extend(alloc);
+    body.extend([
+        sop1(0x04, EXEC, 16),   // s_mov_b64 exec, s[16:17]
+        vop2(0x25, 9, k(1), 0), // v_add_nc_u32 v9, 1, v0
+        vop2(0x1A, 5, k(2), 5), // v_lshlrev_b32 v5, 2, v5
+    ]);
+    body.extend(store(9, 5, 0));
+    let mut w = vec![
+        vopc(0xC4, 2, 0),              // v_cmp_gt_u32 vcc, s2, v0: the lanes in bounds
+        sop1(0x24, 18, VCC),           // s_and_saveexec_b64 s[18:19], vcc
+        sopp(0x08, body.len() as i16), // s_cbranch_execz to the end
+    ];
+    w.extend(body);
+    native_with(&w, true, 64, 0)
+}
+
+/// `native` (wave64) as [`super::emit`]'s forms give it to a host of 32-lane waves, without the
+/// paired form; validated by `dxil.dll` when present.
+fn in_waves_of_32(native: &NativeProgram) -> HostShader {
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let pairs = super::TEST_PAIRS.replace(Some(0));
+    let made = super::emit_forms(&c, native, &p, &st, &io, &res);
+    super::TEST_PAIRS.set(pairs);
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = made.expect("a form for the host");
+    assert_eq!(wave, Some(32), "in waves of 32");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// What a run of [`a_list_after_a_lane_loop`] left of the console's list: nothing, or the
+/// lanes in bounds that are in no slot and the count stored.
+fn list_faults(got: &[u32], base: u32, bound: u32) -> Option<String> {
+    let mut want = vec![0u32; got.len()];
+    for n in 0..bound {
+        want[(base + n) as usize] = n + 1;
+    }
+    want[COUNT_AT as usize] = bound;
+    if got == want {
+        return None;
+    }
+    let lost: Vec<u32> = (0..bound).filter(|n| !got[..COUNT_AT as usize].contains(&(n + 1))).collect();
+    Some(format!("lanes in no slot {lost:?}, count {}", got[COUNT_AT as usize]))
+}
+
+#[test]
+fn a_list_written_after_a_lane_loop_holds_every_lane() {
+    let native = a_list_after_a_lane_loop();
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    for (name, n) in [
+        ("s_cbranch_scc1", 1),
+        ("s_and_saveexec_b64", 2),
+        ("s_andn2_b64", 1),
+        ("v_cndmask_b32", 1),
+        ("v_cmpx_eq_u32", 1),
+        ("v_cmpx_eq_i32", 1),
+        ("v_mbcnt_lo_u32_b32", 2),
+        ("v_mbcnt_hi_u32_b32", 2),
+        ("s_ff1_i32_b64", 1),
+        ("s_bcnt1_i32_b64", 1),
+        ("v_readfirstlane_b32", 1),
+        ("buffer_store_dword", 2),
+    ] {
+        assert_eq!(count_of(&p, name), n, "{name}");
+    }
+    let shader = in_waves_of_32(&native);
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    // (lanes below `split` leave the loop a round after the others; lanes below `bound` are in
+    // bounds: 16 is the bottom row of the title's tiles, where a wave has two rows of them)
+    let mut wrong = Vec::new();
+    for (split, bound) in [(0u32, 64u32), (6, 64), (19, 64), (40, 64), (0, 16), (4, 16)] {
+        let base = 10;
+        for round in 0..4 {
+            let Some(got) = run_paired(&shader, [split, base, bound, 0], 256) else { return };
+            if let Some(fault) = list_faults(&got, base, bound) {
+                wrong.push(format!("lanes below {split} a round more, {bound} in bounds, run {round}: {fault}"));
+                break;
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "the console's list holds every lane in bounds:\n{}", wrong.join("\n"));
+    eprintln!("ran on the hardware device: every lane in the list, whatever round it left the loop in");
+}
