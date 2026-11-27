@@ -44,6 +44,13 @@ pub(super) use idiom::wave_local;
 #[path = "paired.rs"]
 mod paired;
 use paired::LaneState;
+/// The iteration limit of a loop in the branch into its latch (`loop_one_exit`), a child module
+/// so it shares the emitter's state.
+#[path = "loop_exit.rs"]
+mod loop_exit;
+#[cfg(test)]
+pub(super) use loop_exit::TEST_LOOP_ONE_EXIT;
+pub(super) use loop_exit::loop_one_exit;
 
 type Why = &'static str;
 
@@ -358,6 +365,9 @@ struct Lower<'a> {
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// [`loop_one_exit`]: the latch blocks whose round was counted where the branch into them
+    /// is taken, each with that count (its header's next).
+    latch_next: HashMap<usize, V>,
     /// The program tests rays against tree nodes (`image_bvh*`): its loops are cut at
     /// [`trace_loop_limit`] where that is set.
     traces: bool,
@@ -1635,6 +1645,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             abort: None,
+            latch_next: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
             twin: paired.then(Box::default),
             upper: false,
@@ -11698,9 +11709,22 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if let Some(next) = self.latch_next.remove(&b) {
+                    // (the round was counted where the branch into this latch is taken:
+                    // `latch_of`; a lane at the limit left by the loop's own exit there)
+                    self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    if loop_one_exit() && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        eprintln!(
+                            "LOOP-EXIT the latch at {offset:#x} of the loop at {:#x} keeps the way out of the program (no branch of its own into it)",
+                            self.x.p.blocks[t].offset
+                        );
+                    }
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -11751,6 +11775,13 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(header) = self.latch_of(b, taken) {
+                    // (`loop_one_exit`: the back edge goes through a latch of its own)
+                    let ok = self.count_latch(header, taken, pred::IULT);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(header) = self.latch_of(b, not_taken) {
+                    let stop = self.count_latch(header, not_taken, pred::IUGE);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
                 };
@@ -11800,6 +11831,14 @@ impl<'a> Lower<'a> {
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
+        let (next, over) = self.next_iteration(to, p);
+        self.counters.get_mut(&to).expect("header").1.push((next, c));
+        over
+    }
+
+    /// The count of header `to` after this round, and its comparison with the limit by `p`.
+    fn next_iteration(&mut self, to: usize, p: u8) -> (V, V) {
+        let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
@@ -11824,14 +11863,9 @@ impl<'a> Lower<'a> {
             named => named,
         };
         let limit = self.s.m.i32(limit);
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, c));
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
-        over
+        (next, over)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

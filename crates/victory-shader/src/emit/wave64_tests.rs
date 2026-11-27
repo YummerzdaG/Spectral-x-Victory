@@ -1530,33 +1530,89 @@ fn lanes_that_leave_a_loop_in_different_rounds_are_one_wave_after_it() {
     for name in ["s_cbranch_scc1", "s_and_saveexec_b32", "s_andn2_b32", "s_and_b32", "s_bcnt1_i32_b32"] {
         assert_eq!(count_of(&p, name), 1, "{name}");
     }
-    let shader = lowered(&native, &p, &HashSet::new()).expect("lower");
-    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
-        let mut copy = shader.dxil.clone();
-        v.validate(&mut copy).expect("DXIL validation failed");
-    }
+    let form = |one_exit: bool| {
+        let shader = with_loop_one_exit(one_exit, || lowered(&native, &p, &HashSet::new())).expect("lower");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    };
+    let (before, shader) = (form(false), form(true));
+    assert_ne!(before.dxil, shader.dxil, "the loop's limit moves into the branch");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let mut wrong = Vec::new();
-    for split in [0u32, 6, 19, 31] {
-        let want: Vec<u32> = (0..32).flat_map(|t| [32, t, if t < split { 3 } else { 2 }, t]).collect();
-        for round in 0..4 {
-            let Some(got) = run_paired(&shader, [split, 0, 0, 0], 128) else { return };
-            if got != want {
-                // the counts the lanes saw, and the first lane that saw each
-                let mut seen: Vec<(u32, u32)> = Vec::new();
-                for t in 0..32u32 {
-                    let count = got[4 * t as usize];
-                    if !seen.iter().any(|s| s.0 == count) {
-                        seen.push((count, t));
+    // (lanes below `split` leave the loop a round after the others; 0: all together)
+    let faults = |shader: &HostShader| -> Option<Vec<String>> {
+        let mut wrong = Vec::new();
+        for split in [0u32, 6, 19, 31] {
+            let want: Vec<u32> = (0..32).flat_map(|t| [32, t, if t < split { 3 } else { 2 }, t]).collect();
+            for run in 0..4 {
+                let got = run_paired(shader, [split, 0, 0, 0], 128)?;
+                if got != want {
+                    // the counts the lanes saw, and the first lane that saw each
+                    let mut seen: Vec<(u32, u32)> = Vec::new();
+                    for t in 0..32u32 {
+                        let count = got[4 * t as usize];
+                        if !seen.iter().any(|s| s.0 == count) {
+                            seen.push((count, t));
+                        }
                     }
+                    wrong.push(format!("lanes below {split} a round more, run {run}: (count, from lane) {seen:?}"));
+                    break;
                 }
-                wrong.push(format!("lanes below {split} a round more, run {round}: (count, from lane) {seen:?}"));
-                break;
             }
         }
-    }
+        Some(wrong)
+    };
+    let Some(wrong) = faults(&shader) else { return };
     assert!(wrong.is_empty(), "the console counts 32 lanes in every lane:\n{}", wrong.join("\n"));
     eprintln!("ran on the hardware device: 32 lanes counted after the loop, whatever round a lane left in");
+    // What the limit's way out of the program gave (it depends on the host: one that brings a
+    // wave together at post-dominators counts each part of the wave apart).
+    let old = faults(&before).unwrap_or_default();
+    eprintln!("  with the loop's way out of the program, as before: {}", as_before(&old));
+}
+
+/// `f` with [`lower::loop_one_exit`] as `on` for this thread.
+fn with_loop_one_exit<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = lower::TEST_LOOP_ONE_EXIT.replace(Some(on));
+    let r = f();
+    lower::TEST_LOOP_ONE_EXIT.set(was);
+    r
+}
+
+fn as_before(faults: &[String]) -> String {
+    if faults.is_empty() { "the console's too, on this device".into() } else { format!("\n    {}", faults.join("\n    ")) }
+}
+
+/// A loop of [`lane_loop`]'s shape whose test never lets a lane go (no round is the last): at
+/// the iteration limit a lane leaves by the loop's own exit and the store after the loop
+/// happens, with 4,096 rounds taken; with the limit's way out of the program, as before, it
+/// stores nothing. No wave operation in it: the software adapter runs it too.
+#[test]
+fn a_loop_at_its_limit_leaves_by_its_own_exit() {
+    let mut w = vec![vop1(0x01, 7, 193)]; // v_mov_b32 v7, -1
+    w.extend(lane_loop(false));
+    w.extend(stores([9, 0, 9, 0]));
+    let native = native_of(&w, false, 32);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(count_of(&p, "s_cbranch_scc1"), 1);
+    let form = |one_exit: bool| {
+        let shader = with_loop_one_exit(one_exit, || lowered(&native, &p, &HashSet::new())).expect("lower");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    };
+    let (before, shader) = (form(false), form(true));
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(got) = run_paired(&shader, [0; 4], 128) else { return };
+    let want: Vec<u32> = (0..32).flat_map(|t| [4096, t, 4096, t]).collect();
+    same_as_console(&got, &want);
+    let Some(got) = run_paired(&before, [0; 4], 128) else { return };
+    assert!(got.iter().all(|&x| x == 0), "a lane at the limit left the program");
+    eprintln!("ran on the device: 4,096 rounds, then the store after the loop");
 }
 
 /// The dword of the UAV where [`a_list_after_a_lane_loop`] stores its count.
@@ -1679,21 +1735,30 @@ fn a_list_written_after_a_lane_loop_holds_every_lane() {
     ] {
         assert_eq!(count_of(&p, name), n, "{name}");
     }
-    let shader = in_waves_of_32(&native);
+    let before = with_loop_one_exit(false, || in_waves_of_32(&native));
+    let shader = with_loop_one_exit(true, || in_waves_of_32(&native));
+    assert_ne!(before.dxil, shader.dxil, "the loop's limit moves into the branch");
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     // (lanes below `split` leave the loop a round after the others; lanes below `bound` are in
     // bounds: 16 is the bottom row of the title's tiles, where a wave has two rows of them)
-    let mut wrong = Vec::new();
-    for (split, bound) in [(0u32, 64u32), (6, 64), (19, 64), (40, 64), (0, 16), (4, 16)] {
-        let base = 10;
-        for round in 0..4 {
-            let Some(got) = run_paired(&shader, [split, base, bound, 0], 256) else { return };
-            if let Some(fault) = list_faults(&got, base, bound) {
-                wrong.push(format!("lanes below {split} a round more, {bound} in bounds, run {round}: {fault}"));
-                break;
+    let faults = |shader: &HostShader| -> Option<Vec<String>> {
+        let mut wrong = Vec::new();
+        for (split, bound) in [(0u32, 64u32), (6, 64), (19, 64), (40, 64), (0, 16), (4, 16)] {
+            let base = 10;
+            for run in 0..4 {
+                let got = run_paired(shader, [split, base, bound, 0], 256)?;
+                if let Some(fault) = list_faults(&got, base, bound) {
+                    wrong.push(format!("lanes below {split} a round more, {bound} in bounds, run {run}: {fault}"));
+                    break;
+                }
             }
         }
-    }
+        Some(wrong)
+    };
+    let Some(wrong) = faults(&shader) else { return };
     assert!(wrong.is_empty(), "the console's list holds every lane in bounds:\n{}", wrong.join("\n"));
     eprintln!("ran on the hardware device: every lane in the list, whatever round it left the loop in");
+    // What the limit's way out of the program gave: the water's missing tiles.
+    let old = faults(&before).unwrap_or_default();
+    eprintln!("  with the loop's way out of the program, as before: {}", as_before(&old));
 }
