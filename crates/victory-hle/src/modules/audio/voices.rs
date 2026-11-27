@@ -22,6 +22,11 @@ pub(crate) enum Count {
     XmaSilent,
     /// The input ran out before one frame.
     XmaEmpty,
+    /// The input ran out, the title gave the voice more, and none of it was
+    /// decoded (`VICTORY_XMA_REFILL` off): silent from there.
+    XmaCutShort,
+    /// Voices that went on after their input ran out (`VICTORY_XMA_REFILL=1`).
+    XmaResumed,
     OpusStreams,
     OpusPackets,
     /// A packet the decoder refused, one for a stream not active, or one
@@ -48,7 +53,7 @@ pub(crate) enum Count {
     MediaFailed,
 }
 
-const COUNTS: usize = 16;
+const COUNTS: usize = 18;
 
 impl Count {
     const ALL: [Count; COUNTS] = [
@@ -56,6 +61,8 @@ impl Count {
         Count::XmaBad,
         Count::XmaSilent,
         Count::XmaEmpty,
+        Count::XmaCutShort,
+        Count::XmaResumed,
         Count::OpusStreams,
         Count::OpusPackets,
         Count::OpusBad,
@@ -75,6 +82,7 @@ impl Count {
         !matches!(
             self,
             Count::XmaVoices
+                | Count::XmaResumed
                 | Count::OpusStreams
                 | Count::OpusPackets
                 | Count::DspConvolutionSound
@@ -89,6 +97,8 @@ impl Count {
             Count::XmaBad => "xma bad",
             Count::XmaSilent => "xma silent",
             Count::XmaEmpty => "xma empty",
+            Count::XmaCutShort => "xma cut short",
+            Count::XmaResumed => "xma resumed (VICTORY_XMA_REFILL)",
             Count::OpusStreams => "opus streams",
             Count::OpusPackets => "opus packets",
             Count::OpusBad => "opus bad",
@@ -199,9 +209,15 @@ mod tests {
         now[Count::OpusBad as usize] = 2;
         let line = line(&now, &last);
         let (counted, zero) = line.split_once("MUST BE 0: ").unwrap();
-        assert!(counted.contains("xma voices 7 (+2), opus streams 0,"), "{line}");
+        assert!(
+            counted.contains("xma voices 7 (+2), xma resumed (VICTORY_XMA_REFILL) 0, opus streams 0,"),
+            "{line}"
+        );
         assert!(counted.ends_with("media files opened 0; "), "{line}");
-        assert!(zero.starts_with("xma bad 0, xma silent 0, xma empty 0, opus bad 2 (+2),"), "{line}");
+        assert!(
+            zero.starts_with("xma bad 0, xma silent 0, xma empty 0, xma cut short 0, opus bad 2 (+2),"),
+            "{line}"
+        );
         assert!(zero.ends_with("coprocessor messages dropped 0, media files that did not open 0"), "{line}");
         for count in Count::ALL {
             assert_eq!(line.matches(count.name()).count(), 1, "{line}");

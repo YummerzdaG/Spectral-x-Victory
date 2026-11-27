@@ -5,7 +5,8 @@
 //! * the audio coprocessor's command and message queues, where every
 //!   command completes at once and is acknowledged as the hardware would;
 //! * the XMA decoder: enabled XMA contexts are decoded on a thread of ours
-//!   into their output rings, like the hardware does.
+//!   into their output rings, like the hardware does. A voice whose input
+//!   ran out goes on when fed again only with `VICTORY_XMA_REFILL=1`.
 //!
 //! SHAPE's other units (rate conversion, EQ, filters, mixing through
 //! flowgraphs) are not emulated, so voices that need them stay silent.
@@ -330,6 +331,24 @@ const XMA_RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
 /// Frames a voice decodes before all-zero output counts as a lost voice.
 const SILENT_FRAMES: u32 = 16;
 
+/// `VICTORY_XMA_REFILL=1` (off by default): a voice whose input ran out goes
+/// on when the title marks an input valid again, as a stream it could not
+/// feed in time (a long frame) needs. Off, the voice stays silent until the
+/// title enables it anew. Whether the hardware goes on by itself is not
+/// known. After proneonn/Vertex 2880020 and codec-d/cool_fox fabb872a
+/// (GPL-3.0-or-later), whose switch name this keeps.
+fn xma_refill() -> bool {
+    #[cfg(test)]
+    if REFILL_IN_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| matches!(std::env::var("VICTORY_XMA_REFILL").as_deref(), Ok("1")))
+}
+
+#[cfg(test)]
+static REFILL_IN_TESTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct Voice {
     decoder: Option<xma::Decoder>,
     pcm: VecDeque<i16>,
@@ -355,6 +374,11 @@ struct Trace {
     peak: i16,
     /// Milliseconds after enabling when the input ran out.
     ended_ms: Option<u128>,
+    /// The title marked input valid again after it ran out, and the voice
+    /// did not go on (`VICTORY_XMA_REFILL` off): silent from there.
+    cut_short: bool,
+    /// Times it went on after its input ran out (`VICTORY_XMA_REFILL=1`).
+    resumed: u32,
 }
 
 impl Trace {
@@ -363,6 +387,8 @@ impl Trace {
     fn lost(&self) -> Option<Count> {
         if self.bad_frames > 0 {
             Some(Count::XmaBad)
+        } else if self.cut_short {
+            Some(Count::XmaCutShort)
         } else if self.frames == 0 && self.ended_ms.is_some() {
             Some(Count::XmaEmpty)
         } else if self.frames >= SILENT_FRAMES && self.peak == 0 {
@@ -461,6 +487,8 @@ impl Xma {
                 bad_frames: 0,
                 peak: 0,
                 ended_ms: None,
+                cut_short: false,
+                resumed: 0,
             },
         });
         drop(slot);
@@ -494,7 +522,7 @@ impl Xma {
             voices::lost(count, || {
                 format!(
                     "XMA context {index}, {} channels, {} Hz, {} frames ({} did not decode), \
-                     enabled {} ms, loudest sample {}, input ran out: {}",
+                     enabled {} ms, loudest sample {}, input ran out: {}{}",
                     context.channels(),
                     XMA_RATES[context.field(1, 27, 2) as usize],
                     t.frames,
@@ -502,6 +530,11 @@ impl Xma {
                     t.since.elapsed().as_millis(),
                     t.peak,
                     t.ended_ms.map_or_else(|| "no".to_string(), |ms| format!("after {ms} ms")),
+                    if t.cut_short {
+                        ", then the title gave it more input, which was not decoded"
+                    } else {
+                        ""
+                    },
                 )
             });
         }
@@ -551,6 +584,10 @@ impl Xma {
 }
 
 fn pump(context: Context, voice: &mut Voice) {
+    if voice.ended && !voice.trace.cut_short && !xma_refill() && context.field(0, 20, 2) != 0 {
+        // The title fed a voice whose input had run out: it stays silent.
+        voice.trace.cut_short = true;
+    }
     let size = context.field(0, 22, 5);
     if size == 0 {
         return;
@@ -583,7 +620,17 @@ fn pump(context: Context, voice: &mut Voice) {
 /// when there is nothing left to decode.
 fn decode(context: Context, voice: &mut Voice) -> bool {
     if voice.ended {
-        return false;
+        if !xma_refill() || context.field(0, 20, 2) == 0 {
+            return false;
+        }
+        // `VICTORY_XMA_REFILL=1`: the title marked an input valid since the
+        // voice ran out; it goes on, its error cleared (the flush at its end
+        // emptied the decoder's overlap).
+        voice.ended = false;
+        context.set_field(2, 26, 5, 0);
+        context.set_field(2, 31, 1, 0);
+        voice.trace.resumed += 1;
+        voices::add(Count::XmaResumed, 1);
     }
     let channels = context.channels();
     let mut current = context.field(4, 31, 1);
@@ -1107,6 +1154,41 @@ mod tests {
         assert_eq!(context.field(0, 20, 2), 0, "input used up");
         assert_eq!(context.field(2, 26, 5), INPUT_INVALID);
 
+        // The same input given once more, as a stream the title fed late:
+        // without `VICTORY_XMA_REFILL` the voice stays silent and is cut short.
+        let cut = voices::total(Count::XmaCutShort);
+        context.set_field(2, 0, 26, 32);
+        context.set_field(0, 20, 1, 1);
+        for _ in 0..4 {
+            submit(ADVANCE_XMA_READ, &[1, 4]);
+            xma().pump();
+        }
+        assert_eq!(produced(&xma()), Some(26 * SAMPLES_PER_BLOCK));
+        let cut_short = |x: &Xma| lock(&x.voices[1]).as_ref().map(|v| v.trace.cut_short);
+        assert_eq!(cut_short(&xma()), Some(true));
+        // With it, the voice goes on by itself, its error cleared, and runs
+        // out again at the end of that input.
+        let resumed = voices::total(Count::XmaResumed);
+        REFILL_IN_TESTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..40 {
+            submit(ADVANCE_XMA_READ, &[1, 4]);
+            xma().pump();
+            if context.field(0, 20, 2) == 0
+                && context.field(2, 31, 1) == 1
+                && context.field(1, 31, 1) == 1
+            {
+                break;
+            }
+        }
+        REFILL_IN_TESTS.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            produced(&xma()).is_some_and(|n| n >= 48 * SAMPLES_PER_BLOCK),
+            "{:?}",
+            produced(&xma())
+        );
+        assert_eq!(context.field(2, 26, 5), INPUT_INVALID, "out of input again");
+        assert!(voices::total(Count::XmaResumed) > resumed);
+
         // A count near `u32::MAX` wraps the read block like any other
         // (3 + 0xffff_ffff blocks on a ring of four is block 2); the sum
         // used to overflow.
@@ -1116,6 +1198,7 @@ mod tests {
 
         submit(DISABLE_XMA, &[1]);
         assert_eq!(produced(&xma()), None);
+        assert!(voices::total(Count::XmaCutShort) > cut, "judged when disabled");
         (m.release)(acp);
         ApuFree(input);
         ApuFree(output);
@@ -1179,9 +1262,17 @@ mod tests {
             bad_frames,
             peak,
             ended_ms,
+            cut_short: false,
+            resumed: 0,
         };
         assert_eq!(trace(40, 0, 1200, Some(900)).lost(), None);
         assert_eq!(trace(40, 1, 1200, Some(900)).lost(), Some(Count::XmaBad));
+        // Fed again after running out, even before its first frame.
+        let fed_late = Trace {
+            cut_short: true,
+            ..trace(0, 0, 0, Some(2))
+        };
+        assert_eq!(fed_late.lost(), Some(Count::XmaCutShort));
         assert_eq!(trace(0, 0, 0, Some(3)).lost(), Some(Count::XmaEmpty));
         assert_eq!(trace(SILENT_FRAMES, 0, 0, None).lost(), Some(Count::XmaSilent));
         // Short silent voices and voices stopped before their first frame
