@@ -364,6 +364,8 @@ pub(crate) fn last_write(page: usize) -> u64 {
 /// that holds them takes at its next refresh. Returns the asking that had
 /// last found `page` written (0: never) and the new one, for the copy
 /// that wrote to note itself current.
+// (The tests' since the relay merge asks with [`wrote_own_pages`].)
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wrote_own(page: usize, others: &[usize]) -> (u64, u64) {
     let mut pages = Vec::with_capacity(others.len() + 1);
     pages.push(page);
