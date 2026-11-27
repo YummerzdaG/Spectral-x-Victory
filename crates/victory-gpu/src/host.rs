@@ -5321,10 +5321,36 @@ pub(crate) fn settle_for_fence() {
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    // Counted from before the lists leave the line until their slots are
+    // back, so that [`tables_in_air`] never says "nothing" between the two.
+    RECYCLING.fetch_add(1, Ordering::Relaxed);
     let landed = std::mem::take(&mut line().landed);
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
     }
+    RECYCLING.fetch_sub(1, Ordering::Relaxed);
+    // Once a batch, with no lock: refused tables waiting for slots ask again (`VICTORY_TABLE_WAIT`).
+    crate::descriptor::host::slots_freed();
+}
+
+/// [`land`]s under way.
+static RECYCLING: AtomicU32 = AtomicU32::new(0);
+
+/// Whether anything in the air will give dynamic descriptor slots back
+/// without the title: flights on the card, lists landed and not yet
+/// recycled, a [`land`] under way. Submissions a queue still holds are not
+/// counted: one may stand behind a fence the asking thread would signal
+/// (parts our submit thread is about to send are added by the caller,
+/// `crate::queue::sends_coming`). For `crate::descriptor::host`'s room and
+/// table waits, whose threads hold only the room's lock or their list's
+/// state lock; this one takes the line's briefly
+/// (`face\DESIGN_table_room.md` sections 3 and 10.4).
+pub(crate) fn tables_in_air() -> bool {
+    if RECYCLING.load(Ordering::Relaxed) > 0 {
+        return true;
+    }
+    let line = line();
+    line.lists > 0 || !line.landed.is_empty() || line.settling || line.poke
 }
 
 fn fence_reached(completed: u64, target: u64) -> bool {
@@ -5596,6 +5622,7 @@ fn late_line(frames: f64) {
         );
     }
     crate::texture::after_copy_line();
+    crate::descriptor::host::room_line(frames);
     if !late() {
         return;
     }
