@@ -18,6 +18,8 @@
 #[cfg(windows)]
 pub mod bvh_build;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod bvh_trace;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod backreads;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;

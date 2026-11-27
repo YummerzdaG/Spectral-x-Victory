@@ -1807,6 +1807,9 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        // The shader writes declared from here on are this program's.
+        #[cfg(feature = "diagnostics")]
+        let _binding = crate::bvh_trace::Binding::new(compute.then_some(p.name.as_str()));
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);

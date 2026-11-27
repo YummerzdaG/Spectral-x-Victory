@@ -2889,6 +2889,10 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        #[cfg(feature = "diagnostics")]
+        if crate::bvh_trace::on() {
+            crate::bvh_trace::declaring(self, address as usize, len as usize);
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
@@ -2903,6 +2907,10 @@ impl Shadow {
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.place.is_some() {
             return;
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::bvh_trace::on() {
+            crate::bvh_trace::submitted(self.id, address, len, PREPARED.load(Ordering::Relaxed));
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -3085,6 +3093,11 @@ impl Shadow {
             // view memory, each a walk of its guards.
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::BackSyncUs, syncing.elapsed().as_micros() as u64);
+        }
+        drop(snapshot);
+        #[cfg(feature = "diagnostics")]
+        if crate::bvh_trace::on() && from < to {
+            crate::bvh_trace::merged(self, from, to - from, written, 0);
         }
         written
     }
@@ -3814,6 +3827,13 @@ impl Shadow {
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
+        // Outside the card's memory this copy is what shaders read: the
+        // refresh is the send-up (a copy in the card's memory sends at
+        // submission, `card_dirty`).
+        #[cfg(feature = "diagnostics")]
+        if self.card.is_none() && from < to && crate::bvh_trace::on() {
+            crate::bvh_trace::sent(self, &[(from - start, to - start)], 0);
+        }
         to - from
     }
 
