@@ -56,7 +56,11 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
     LoadLibraryExA,
 };
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+    VirtualAlloc, VirtualQuery,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     K32EnumProcessModules, K32GetModuleInformation, MODULEINFO,
 };
@@ -608,15 +612,50 @@ struct Sampler {
     held_longest: u64,
     held_by: [u64; 256],
     nodes: usize,
+    /// Walks that ended at a frame whose unwinding could have read
+    /// outside the copy ([`frame_fits`]).
+    refused: u64,
     symbols: Option<Symbols>,
+}
+
+/// Memory for the copy of a stack: `room` bytes that read as zero, kept for
+/// the process's life.
+///
+/// In the tests two gigabytes that cannot be read lie directly below it and
+/// above it (address space only): a read of the walk outside the copy then
+/// ends the test with an access violation whatever else the process has
+/// mapped, and however far an `add rsp, n` took it.
+fn room_for_copy(room: usize) -> *mut u8 {
+    #[cfg(not(test))]
+    // SAFETY: fresh memory of ours.
+    let copy = unsafe { VirtualAlloc(null(), room, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
+    #[cfg(test)]
+    // SAFETY: fresh address space of ours, and the middle of it committed.
+    let copy = unsafe {
+        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+        const FENCE: usize = 2 << 30;
+        let all = VirtualAlloc(
+            null(),
+            FENCE + room.next_multiple_of(4096) + FENCE,
+            MEM_RESERVE,
+            PAGE_NOACCESS,
+        );
+        assert!(!all.is_null(), "no room for the profiler's stack copy");
+        VirtualAlloc(
+            all.cast::<u8>().add(FENCE).cast(),
+            room,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    assert!(!copy.is_null(), "no memory for the profiler's stack copy");
+    copy.cast()
 }
 
 impl Sampler {
     fn new(config: Config) -> Sampler {
         let room = config.stack + 16 + SLACK;
-        // SAFETY: fresh zeroed memory of ours, kept for the process's life.
-        let copy = unsafe { VirtualAlloc(null(), room, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
-        assert!(!copy.is_null(), "no memory for the profiler's stack copy");
+        let copy = room_for_copy(room);
         let clock = Instant::now();
         let cycles_per_us = cycles_per_us();
         // SAFETY: a zeroed CONTEXT is valid.
@@ -630,7 +669,7 @@ impl Sampler {
             round: 0,
             scanned: clock,
             context,
-            copy: copy.cast(),
+            copy,
             room,
             dirty: 0,
             frames: [0; MAX_DEPTH],
@@ -649,6 +688,7 @@ impl Sampler {
             held_longest: 0,
             held_by: [0; 256],
             nodes: 0,
+            refused: 0,
             symbols: None,
         }
     }
@@ -925,6 +965,7 @@ impl Sampler {
                 blind = 0;
                 // SAFETY: `entry` is `image`'s, as just looked up.
                 if !unsafe { frame_fits(image, entry.cast(), context, start, end, limit) } {
+                    self.refused += 1;
                     break;
                 }
                 let (mut data, mut frame) = (null_mut(), 0);
@@ -1170,13 +1211,19 @@ impl Sampler {
 /// Whether unwinding one frame of the function `entry` of the image at
 /// `image` from `context` reads only our copy of a stack (`start..end`)
 /// and the zeroes after it (to `limit`): the stack pointer, and the frame
-/// pointer if the function has set one up, must lie in the copy, and what
-/// the function's unwind codes take off the stack must fit in the zeroes.
+/// pointer if the function has set one up, must lie in the copy; what the
+/// function's unwind codes take off the stack, and how far above the
+/// frame's base they read a saved register, must fit in the zeroes; and
+/// what the instructions at the control address do to the stack pointer,
+/// if the unwinder runs them, must stay in the copy ([`end_fits`]).
 ///
 /// `RtlVirtualUnwind` trusts the registers it is given. Ours come from a
 /// thread stopped anywhere, and a return address may be none (code
 /// without unwind data in the middle of a stack): a frame pointer that
-/// points nowhere would be read through.
+/// points nowhere would be read through. It trusts the unwind data as
+/// well: data that takes the stack pointer itself from a word of the
+/// stack is not followed (no function of the system's modules, the
+/// graphics driver or ours has such data).
 ///
 /// # Safety
 /// `entry` is the function table entry of `image` for `context.Rip`.
@@ -1203,6 +1250,8 @@ unsafe fn frame_fits(
         // Bytes above the frame's base that unwinding may read: the
         // return address, a machine frame's tail.
         let mut reach = 64usize;
+        // How far above the frame's base a saved register is read.
+        let mut saved = 0usize;
         // Bases other than the stack pointer: frame pointers set up.
         let mut bases = [0usize; 4];
         let mut based = 0;
@@ -1228,6 +1277,9 @@ unsafe fn frame_fits(
                 let [offset, op] = codes.add(2 * i).cast::<[u8; 2]>().read();
                 let (op, op_info) = (op & 15, usize::from(op >> 4));
                 i += match op {
+                    // The stack pointer pushed, or saved in the frame: the
+                    // unwinder would take it from a word of the stack.
+                    0 | 4 | 5 if op_info == 4 => return false,
                     // A register pushed.
                     0 => {
                         reach += 8;
@@ -1254,12 +1306,29 @@ unsafe fn frame_fits(
                         set = part > 0 || chained || at >= u64::from(offset);
                         1
                     }
-                    // Registers saved in the frame (near, far), an epilogue
-                    // note and a spare code, vector registers saved.
-                    4 | 8 => 2,
-                    5 | 9 => 3,
+                    // Registers saved in the frame, near and far.
+                    4 => {
+                        saved = saved.max(usize::from(slot(i + 1)) * 8 + 8);
+                        2
+                    }
+                    5 => {
+                        let far = usize::from(slot(i + 1)) | usize::from(slot(i + 2)) << 16;
+                        saved = saved.max(far + 8);
+                        3
+                    }
+                    // An epilogue's note, a spare code.
                     6 => 1,
                     7 => 2,
+                    // Vector registers saved, near and far.
+                    8 => {
+                        saved = saved.max(usize::from(slot(i + 1)) * 16 + 16);
+                        2
+                    }
+                    9 => {
+                        let far = usize::from(slot(i + 1)) | usize::from(slot(i + 2)) << 16;
+                        saved = saved.max(far + 16);
+                        3
+                    }
                     // A machine frame.
                     10 => {
                         reach += 48;
@@ -1279,13 +1348,15 @@ unsafe fn frame_fits(
             }
             if !chained {
                 let rsp = context.Rsp as usize;
-                let code = image + u64::from(finish) - context.Rip;
+                let reach = reach.max(saved);
+                // The last byte of the function's entry (its first part's).
+                let last = image.wrapping_add(u64::from(finish)).wrapping_sub(1);
                 return rsp >= start
                     && rsp < end
                     && reach <= SLACK
                     && rsp + reach <= limit
                     && bases[..based].iter().all(|base| base + reach <= limit)
-                    && epilogue_fits(context, code as usize, pointer, start, end);
+                    && end_fits(context, last as usize, pointer, start, end);
             }
             let parent = codes
                 .add(2 * ((count + 1) & !1))
@@ -1297,60 +1368,146 @@ unsafe fn frame_fits(
     }
 }
 
-/// Whether the instructions at `context.Rip` (`code` bytes of them are the
-/// function's), if the unwinder takes them for the end of a function,
-/// leave the stack pointer inside our copy of a stack (`start..end`).
-/// `pointer` is the function's frame register (0: none).
+/// The bytes of code at a control address, as far as they can be read for
+/// certain: to the end of the page that holds the function's last byte,
+/// and beyond it while the system says the pages there are committed and
+/// can be read.
+///
+/// The unwinder reads a function's last instructions wherever the
+/// function's entry ends (a `ret` that has an entry of its own belongs to
+/// the `pop`s before it all the same), so the walk reads them there too;
+/// and what the walk cannot read, it does not let the unwinder read.
+struct Code {
+    at: usize,
+    /// Bytes from `at` that can be read.
+    sure: usize,
+    /// A byte was asked for that cannot be read.
+    short: bool,
+}
+
+impl Code {
+    /// The code at `at`.
+    ///
+    /// # Safety
+    /// `last` is a byte of a function of a loaded image, at `at` or after
+    /// it: the bytes from `at` to the end of its page are then read.
+    unsafe fn new(at: usize, last: usize) -> Code {
+        Code {
+            at,
+            sure: ((last | 0xfff) + 1).saturating_sub(at),
+            short: false,
+        }
+    }
+
+    /// The byte `i` bytes on; a breakpoint's where it cannot be read
+    /// (`short` then says so).
+    fn byte(&mut self, i: usize) -> u8 {
+        if i >= self.sure && !self.short {
+            let more = readable_to(self.at + self.sure).saturating_sub(self.at);
+            self.sure = self.sure.max(more);
+        }
+        if i < self.sure {
+            // SAFETY: a page of the function, or pages the system just
+            // said can be read.
+            unsafe { (self.at as *const u8).add(i).read() }
+        } else {
+            self.short = true;
+            0xcc
+        }
+    }
+
+    /// The four bytes from `i` on as a number.
+    fn number(&mut self, i: usize) -> i32 {
+        i32::from_le_bytes([
+            self.byte(i),
+            self.byte(i + 1),
+            self.byte(i + 2),
+            self.byte(i + 3),
+        ])
+    }
+}
+
+/// Where the memory that can be read from `address` on ends (the end of
+/// the committed pages of one protection it lies in); 0 if `address`
+/// cannot be read.
+fn readable_to(address: usize) -> usize {
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid; the query reads
+    // the address space's bookkeeping, not `address`.
+    let (known, info) = unsafe {
+        let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        let known = VirtualQuery(address as *const c_void, &mut info, size_of_val(&info));
+        (known != 0, info)
+    };
+    let read = [
+        PAGE_READONLY,
+        PAGE_READWRITE,
+        PAGE_WRITECOPY,
+        PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY,
+    ]
+    .contains(&(info.Protect & 0xff));
+    if known && info.State == MEM_COMMIT && read && info.Protect & PAGE_GUARD == 0 {
+        info.BaseAddress as usize + info.RegionSize
+    } else {
+        0
+    }
+}
+
+/// Whether the instructions at `context.Rip`, if the unwinder runs them
+/// as the end of a function, read only our copy of a stack
+/// (`start..end`). `last` is the last byte of the function's entry,
+/// `pointer` the function's frame register (0: none).
 ///
 /// Where a thread stands at a function's last instructions, the
 /// unwinder does not use the unwind codes: it runs those instructions
 /// itself, an `add rsp, n` or a `lea rsp, [frame register + n]`, then the
 /// `pop`s, then the return. An address that is no instruction's start can
 /// read as a `pop rsp`, or as an `add` of any number: this reads the
-/// bytes as the unwinder does and refuses what would take the stack
-/// pointer out of the copy. It takes a little more for a function's end
-/// than the unwinder does (any jump after the `pop`s, wherever it goes).
+/// bytes as the unwinder does, and takes the step only if the stack
+/// pointer they leave, every `pop` and the return address behind them lie
+/// in the copy, and none of the `pop`s is of the stack pointer.
+///
+/// It does not ask whether the unwinder will take the bytes for a
+/// function's end (a return or a jump out of the function has to follow
+/// the `pop`s, behind a `repne` prefix or not). That question is where
+/// this check was wrong once: it read the bytes past the function's entry
+/// as nothing, the unwinder reads them, and a `ret` with an entry of its
+/// own let a `pop rsp` through. So a step that begins with such
+/// instructions has to fit whatever follows them. What that costs: a
+/// thread stopped at the `add rsp, -128` of a prologue is not walked
+/// further (its stack is counted as cut).
+///
+/// The unwinder reads on to the first byte that is no `pop` and up to six
+/// more (a prefix, a jump and where it goes), in whatever page they lie:
+/// the step is not taken if one of those cannot be read ([`Code`]).
 ///
 /// # Safety
-/// `code` bytes at `context.Rip` are readable.
-unsafe fn epilogue_fits(
-    context: &CONTEXT,
-    code: usize,
-    pointer: u8,
-    start: usize,
-    end: usize,
-) -> bool {
-    let rip = context.Rip as *const u8;
-    // Past the function's end reads as a breakpoint: nothing of an epilogue.
-    let byte = |i: usize| {
-        if i < code {
-            // SAFETY: inside the `code` bytes the caller says are readable.
-            unsafe { rip.add(i).read() }
-        } else {
-            0xcc
-        }
-    };
-    let number = |i: usize| i32::from_le_bytes([byte(i), byte(i + 1), byte(i + 2), byte(i + 3)]);
+/// `last` is a byte of a function of a loaded image, at `context.Rip` or
+/// after it.
+unsafe fn end_fits(context: &CONTEXT, last: usize, pointer: u8, start: usize, end: usize) -> bool {
+    // SAFETY: as the caller says.
+    let mut code = unsafe { Code::new(context.Rip as usize, last) };
     let moved = |from: u64, by: i32| (from as usize).wrapping_add(by as isize as usize);
     let mut rsp = context.Rsp as usize;
     let mut at = 0;
-    if byte(0) == 0x48 && byte(1) == 0x83 && byte(2) == 0xc4 {
+    if code.byte(0) == 0x48 && code.byte(1) == 0x83 && code.byte(2) == 0xc4 {
         // add rsp, n (a byte).
-        rsp = moved(context.Rsp, i32::from(byte(3) as i8));
+        rsp = moved(context.Rsp, i32::from(code.byte(3) as i8));
         at = 4;
-    } else if byte(0) == 0x48 && byte(1) == 0x81 && byte(2) == 0xc4 {
+    } else if code.byte(0) == 0x48 && code.byte(1) == 0x81 && code.byte(2) == 0xc4 {
         // add rsp, n.
-        rsp = moved(context.Rsp, number(3));
+        rsp = moved(context.Rsp, code.number(3));
         at = 7;
-    } else if byte(0) & 0xfe == 0x48 && byte(1) == 0x8d {
+    } else if code.byte(0) & 0xfe == 0x48 && code.byte(1) == 0x8d {
         // lea rsp, [register + n]: taken only from the frame register.
-        let register = (byte(0) & 1) << 3 | byte(2) & 7;
-        let (near, far) = (byte(2) & 0xf8 == 0x60, byte(2) & 0xf8 == 0xa0);
+        let register = (code.byte(0) & 1) << 3 | code.byte(2) & 7;
+        let (near, far) = (code.byte(2) & 0xf8 == 0x60, code.byte(2) & 0xf8 == 0xa0);
         if register != 0 && register == pointer && (near || far) {
             let by = if near {
-                i32::from(byte(3) as i8)
+                i32::from(code.byte(3) as i8)
             } else {
-                number(3)
+                code.number(3)
             };
             rsp = moved(gpr(context, register), by);
             at = if near { 4 } else { 7 };
@@ -1359,8 +1516,9 @@ unsafe fn epilogue_fits(
     // The `pop`s.
     let (mut pops, mut pops_rsp) = (0, false);
     loop {
-        let (op, rex) = (byte(at), byte(at) & 0xf0 == 0x40);
-        let register = if rex { byte(at + 1) } else { op };
+        let op = code.byte(at);
+        let rex = op & 0xf0 == 0x40;
+        let register = if rex { code.byte(at + 1) } else { op };
         if register & 0xf8 != 0x58 || pops == 64 {
             break;
         }
@@ -1368,12 +1526,15 @@ unsafe fn epilogue_fits(
         at += if rex { 2 } else { 1 };
         pops += 1;
     }
-    // A return or a jump: only then are the instructions before it run.
-    let leaves = matches!(byte(at), 0xc3 | 0xc2 | 0xeb | 0xe9)
-        || byte(at) == 0xf3 && byte(at + 1) == 0xc3
-        || byte(at) == 0xff && byte(at + 1) == 0x25
-        || byte(at) & 0xf0 == 0x40 && byte(at + 1) == 0xff && byte(at + 2) & 0x38 == 0x20;
-    !leaves || (!pops_rsp && pops < 64 && rsp >= start && rsp + 8 * (pops + 1) <= end)
+    // What the unwinder reads to tell what follows them.
+    let _ = code.byte(at + 5);
+    !code.short
+        && !pops_rsp
+        && pops < 64
+        && rsp >= start
+        && rsp
+            .checked_add(8 * (pops + 1))
+            .is_some_and(|top| top <= end)
 }
 
 /// The class of a time in nanoseconds: four to a power of two (the
@@ -2443,7 +2604,10 @@ impl Sampler {
             w,
             "  looks    times a thread was sampled; not susp: of those, the ones answered without \
              suspending it (it had not run since the look before); cut: stacks that did not reach \
-             the thread's first frame; look us: what a suspension of it takes"
+             the thread's first frame ({} of them, all threads together, ended at a frame the \
+             unwinder was not let at: it could have read outside the copy of the stack); look us: \
+             what a suspension of it takes",
+            self.refused
         );
         let _ = writeln!(
             w,
