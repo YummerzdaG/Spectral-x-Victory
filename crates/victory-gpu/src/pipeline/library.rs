@@ -401,6 +401,9 @@ struct Library {
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+    /// With [`save_apart`]: pipelines made while a save held the library,
+    /// handed out already and stored once the save is done.
+    later: Mutex<Vec<(HSTRING, ID3D12PipelineState)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
@@ -418,6 +421,36 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     static LOADING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let at = name.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(usize::from(b)));
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `VICTORY_LIBRARY_SAVE_APART=1` (off by default): a pipeline made while
+/// the library is being saved is handed out at once and stored after the
+/// save ([`Library::later`]). Otherwise its worker waits for the save, which
+/// holds the library alone while it serialises all of it (1,352 MB in run
+/// 60), and so does every other worker that finishes a pipeline meanwhile:
+/// no new pipeline reaches a draw until the save is done, in the middle of
+/// play when pipelines are being made. (Dolberthi's fork saves every 60 s
+/// instead of 20 for the same stalls.)
+fn save_apart() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_SAVE_APART").is_some_and(|v| v == "1"))
+}
+
+/// ([`save_apart`]) Pipelines handed out before they were stored, since the
+/// start.
+static LATER: AtomicU64 = AtomicU64::new(0);
+
+/// Stores what [`save_apart`] kept back ([`Library::later`]), the caller
+/// holding the library's store lock.
+fn store_later(library: &Library) {
+    let later = std::mem::take(&mut *library.later.lock().unwrap_or_else(|e| e.into_inner()));
+    for (name, pso) in later {
+        // SAFETY: a live pipeline; a name already stored is refused, which
+        // leaves the library as it was.
+        if unsafe { library.library.StorePipeline(PCWSTR(name.as_ptr()), &pso) }.is_ok() {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
@@ -511,6 +544,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     _blob: blob,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
+                    later: Mutex::new(Vec::new()),
                 });
             }
             Err(e) => {
@@ -539,6 +573,7 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         _blob: Blob::None,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
+        later: Mutex::new(Vec::new()),
     })
 }
 
@@ -606,7 +641,26 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    let _stores = if save_apart() {
+        match library.saving.try_read() {
+            Ok(stores) => {
+                store_later(&library);
+                stores
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // A save holds the library: stored after it.
+                library.later.lock().unwrap_or_else(|e| e.into_inner()).push((wide, pso.clone()));
+                let n = LATER.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(n, "pipelines handed out while the library was being saved, stored after (VICTORY_LIBRARY_SAVE_APART=1)");
+                }
+                return Ok(pso);
+            }
+        }
+    } else {
+        library.saving.read().unwrap_or_else(|e| e.into_inner())
+    };
     let _call = call("store", name);
     // SAFETY: a live pipeline; a name already stored (a description that
     // differs) is refused, which leaves the library as it was.
@@ -662,6 +716,12 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
+    // What was handed out while the library was being serialised goes in now
+    // (written at the next save).
+    if save_apart() {
+        let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+        store_later(library);
+    }
     // With what earlier runs listed: a run that asks for no title pipeline
     // (`victory warm`) wrote an empty list over theirs, and the next world
     // began with every pipeline still to be asked for.
