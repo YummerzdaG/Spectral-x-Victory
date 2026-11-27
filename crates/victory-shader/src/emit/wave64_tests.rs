@@ -1765,3 +1765,125 @@ fn a_list_written_after_a_lane_loop_holds_every_lane() {
     let old = faults(&before).unwrap_or_default();
     eprintln!("  with the loop's way out of the program, as before: {}", as_before(&old));
 }
+
+// ---- the title's own wave64 programs a 32-lane host refuses, by hash ----
+//
+// The title's code is not in this tree: each test reads its program's container from the folder
+// `VICTORY_TITLE_CONTAINERS` (loose files `<...><16-digit hash>.cdxil`, as a run's log names a shader; the pack
+// tool writes one: `VICTORY_TRANSLATE_ONLY=<hash> VICTORY_DUMP_MATCH='<folder>;#<hash>' victory translate <the
+// title's shaders.rpf>`). So they are asked for by name (`--ignored`) and fail without their file. With
+// `VICTORY_WARP=1` they translate and validate; without it they also make the pipeline on the hardware device,
+// which is what the host refused (only through `gpu_slot.sh`).
+
+/// The title's container named for `hash` in `VICTORY_TITLE_CONTAINERS`.
+fn title_container(hash: &str) -> Vec<u8> {
+    let dir = std::env::var_os("VICTORY_TITLE_CONTAINERS")
+        .expect("VICTORY_TITLE_CONTAINERS: the folder of the title's loose shader containers");
+    let path = std::fs::read_dir(&dir)
+        .expect("the folder of VICTORY_TITLE_CONTAINERS")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension().is_some_and(|e| e == "cdxil") && path.file_name().is_some_and(|n| n.to_string_lossy().contains(hash))
+        })
+        .unwrap_or_else(|| panic!("no container named for {hash} in VICTORY_TITLE_CONTAINERS"));
+    std::fs::read(&path).expect("the container's bytes")
+}
+
+/// The title's compute program `hash` (a console wave64 program of `group` threads a group) as a host of 32-lane
+/// waves gets it when the program is on `VICTORY_WAVE_PAIRS_ONLY`: the forms tried first, then the paired form, as
+/// `emit` goes; with `one_exit`, also on `VICTORY_LOOP_ONE_EXIT_ONLY`. The paired form must be made, with waves of
+/// 32, and validate; returned with what the other forms gave (their wave, or why not).
+fn title_in_pairs(hash: &str, group: u32, one_exit: bool) -> (HostShader, String) {
+    let bytes = title_container(hash);
+    let c = super::Container::parse(&bytes).expect("a shader container");
+    let dxil = c.part(super::FourCC::DXIL).expect("its DXIL part");
+    let native = crate::native_programs(dxil.data)
+        .expect("the console's programs")
+        .into_iter()
+        .find(|p| p.stage == HwStage::Cs)
+        .expect("a compute program");
+    assert!(native.wave64, "{hash}: a console wave64 program");
+    let StageIo::Cs(cs) = &native.io else {
+        panic!("{hash}: a compute program's description");
+    };
+    assert_eq!(cs.threads.iter().product::<u32>(), group, "{hash}: threads a group ({:?})", cs.threads);
+    let p = crate::spill::build(&native).expect("the program's IR");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    // (2: the paired form tried last, which is what the list asks for.)
+    let pairs = super::TEST_PAIRS.replace(Some(2));
+    let (others, made) = super::with_loop_one_exit(one_exit, || {
+        let others = match super::emit_forms(&c, &native, &p, &st, &io, &res) {
+            Ok((_, wave)) => format!("waves of {wave:?}"),
+            Err(e) => format!("none ({e})"),
+        };
+        (others, super::paired(&c, &native, &p, &io, &res))
+    });
+    super::TEST_PAIRS.set(pairs);
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = made.unwrap_or_else(|e| panic!("{hash}: the paired form is not made: {e}"));
+    assert_eq!(wave, Some(32), "{hash}: the paired form in waves of 32");
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).unwrap_or_else(|e| panic!("{hash}: DXIL validation failed: {e}"));
+        }
+        Err(_) => eprintln!("{hash}: no dxil.dll: not validated"),
+    }
+    (shader, others)
+}
+
+/// One of the title's refused wave64 programs: the paired form takes it, kept to one loop exit or not (said: whether
+/// that changes the program), and the hardware device makes its pipeline.
+fn the_paired_form_takes(name: &str, hash: &str, group: u32) {
+    let (plain, others) = title_in_pairs(hash, group, false);
+    let (one_exit, _) = title_in_pairs(hash, group, true);
+    eprintln!(
+        "{name} {hash}: the other forms give a 32-lane host {others}; the paired form: waves of 32, {} bytes of DXIL; with \
+         loops kept to one exit: {}",
+        plain.dxil.len(),
+        if one_exit.dxil == plain.dxil { "the same program (no loop of that shape)" } else { "another program (it has such a loop)" }
+    );
+    if std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") {
+        eprintln!("  software adapter: translated and validated only; the pipeline is the card's to make (gpu_slot.sh)");
+        return;
+    }
+    let host = Host::new(false).expect("a hardware device");
+    for (form, shader) in [("the paired form", &plain), ("the paired form with loops kept to one exit", &one_exit)] {
+        if let Err(e) = host.compute_pipeline(shader) {
+            panic!("{name} {hash}: the hardware device does not take {form}: {e}");
+        }
+    }
+    eprintln!("  the hardware device makes both pipelines");
+}
+
+/// GPU particle visibility: a group of 64, LDS read and written in one lane-branch region.
+#[test]
+#[ignore = "the title's container 369cbe906ea72764 (VICTORY_TITLE_CONTAINERS); without VICTORY_WARP=1 only through gpu_slot.sh"]
+fn the_paired_form_takes_the_titles_particle_visibility() {
+    the_paired_form_takes("GpuParticleUpdate:CS_Visibility", "369cbe906ea72764", 64);
+}
+
+/// The reflection tiles of opaque surfaces: a group of 64, LDS, a mask used as data, `v_mbcnt`.
+#[test]
+#[ignore = "the title's container 2cc4c197ee29e291 (VICTORY_TITLE_CONTAINERS); without VICTORY_WARP=1 only through gpu_slot.sh"]
+fn the_paired_form_takes_the_titles_reflection_tiling() {
+    the_paired_form_takes("sr_tracing:CS_Tiling_Generate_Opaque", "2cc4c197ee29e291", 64);
+}
+
+/// The VFX heap's defrag: a group of 128, two console waves, LDS, a mask used as data, `v_mbcnt`, `v_readlane`.
+#[test]
+#[ignore = "the title's container 02384a60fda6f2d0 (VICTORY_TITLE_CONTAINERS); without VICTORY_WARP=1 only through gpu_slot.sh"]
+fn the_paired_form_takes_the_titles_vfx_heap_defrag() {
+    the_paired_form_takes("vfx_triangleClip:CS_DefragHeap_ComputeRelocations", "02384a60fda6f2d0", 128);
+}
+
+/// The water's transmission volumetrics under water: a group of 64, LDS, `v_readlane`.
+#[test]
+#[ignore = "the title's container 926c46bab3b86bd6 (VICTORY_TITLE_CONTAINERS); without VICTORY_WARP=1 only through gpu_slot.sh"]
+fn the_paired_form_takes_the_titles_underwater_volumetrics() {
+    the_paired_form_takes("water_shading:CS_TransmissionVolumetricsSubmerged", "926c46bab3b86bd6", 64);
+}
