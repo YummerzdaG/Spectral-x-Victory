@@ -75,9 +75,12 @@ fn build() -> [u8; 32] {
     h.update(&victory_shader::emit::translation_fingerprint());
     // The list this file reads for the translator (`translate_listed`): the
     // shader crate's fingerprint does not see it.
-    h.update(b"VICTORY_WAVE_WIDE_ONLY=");
-    if let Some(value) = std::env::var_os("VICTORY_WAVE_WIDE_ONLY") {
-        h.update(value.as_encoded_bytes());
+    for name in ["VICTORY_WAVE_WIDE_ONLY", "VICTORY_WAVE_PAIRS_ONLY", "VICTORY_LOOP_ONE_EXIT_ONLY"] {
+        h.update(name.as_bytes());
+        h.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            h.update(value.as_encoded_bytes());
+        }
     }
     h.update(include_bytes!("shader_cache.rs"));
     *h.finalize().as_bytes()
@@ -93,19 +96,37 @@ fn build() -> [u8; 32] {
 /// volumetrics), 369cbe906ea72764 (particle visibility) and
 /// 2cc4c197ee29e291 (the reflection pass's tiling). For runs and the offline
 /// warm-up alike, which share the cache.
+/// The same for the paired form tried last (`VICTORY_WAVE_PAIRS_ONLY`, the
+/// shader crate's `with_wave_pairs`): for 5dc3b25986622949 and
+/// 6f225b641c5b0708, whose dropped dispatches leave the water without its
+/// transmitted colour (the wave-wide form draws dark rectangles there).
+/// And for loops kept to one exit (`VICTORY_LOOP_ONE_EXIT_ONLY`, the shader crate's
+/// `with_loop_one_exit`): for 1aa247ed3653b616, which writes the tile list those two are
+/// dispatched over and lost entries of it on a 32-lane host (the dark tiles of the water),
+/// before the form is asked for more widely (`VICTORY_LOOP_ONE_EXIT`).
 fn translate_listed(c: &[u8]) -> Result<HostShader, String> {
-    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let list = LIST.get_or_init(|| {
-        std::env::var("VICTORY_WAVE_WIDE_ONLY")
+    fn list(name: &str) -> Vec<String> {
+        std::env::var(name)
             .unwrap_or_default()
             .split(',')
             .map(|h| h.trim().to_lowercase())
             .filter(|h| !h.is_empty() && h != "none")
             .collect()
-    });
+    }
+    static WIDE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static PAIRS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let hash = blake3::hash(c).to_hex();
-    let wide = list.iter().any(|h| hash.starts_with(h.as_str()));
-    victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+    let listed = |l: &[String]| l.iter().any(|h| hash.starts_with(h.as_str()));
+    let wide = listed(WIDE.get_or_init(|| list("VICTORY_WAVE_WIDE_ONLY")));
+    let pairs = listed(PAIRS.get_or_init(|| list("VICTORY_WAVE_PAIRS_ONLY")));
+    static ONE_EXIT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let one_exit = listed(ONE_EXIT.get_or_init(|| list("VICTORY_LOOP_ONE_EXIT_ONLY")));
+    victory_shader::emit::with_loop_one_exit(one_exit, || {
+        victory_shader::emit::with_wave_pairs(pairs, || {
+            victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+        })
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// The offline warm-up (`victory translate --warm`): `container` is
