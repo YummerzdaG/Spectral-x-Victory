@@ -5030,6 +5030,7 @@ fn late_line(frames: f64) {
     crate::shadow::refresh_parts_line(frames);
     crate::shadow::merge_parts_line(frames);
     crate::texture::hash_fast_line(frames);
+    crate::texture::mapped_once_line(frames);
     crate::watch::guard_open_line(frames);
     #[cfg(feature = "diagnostics")]
     crate::shadow::census_line(frames);

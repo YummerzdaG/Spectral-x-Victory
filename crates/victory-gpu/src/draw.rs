@@ -3209,6 +3209,9 @@ impl State {
                 }
             }
             let mut partly = None;
+            // The memory of a placed view every block of which this look
+            // found mapped (`texture::staged_after`).
+            let mut looked = None;
             if let Some((View::Placed(false, resource, desc), _)) = &record {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 // Of the mips the view shows: what lies behind them is
@@ -3245,6 +3248,8 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                } else {
+                    looked = Some((address, len));
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -3350,7 +3355,7 @@ impl State {
                 crate::host::log_removal_context();
                 return;
             }
-            let (bytes, whole) = crate::texture::staged(resource).unwrap_or((0, true));
+            let (bytes, whole) = crate::texture::staged_after(resource, looked).unwrap_or((0, true));
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
