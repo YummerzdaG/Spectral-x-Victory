@@ -62,6 +62,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/own_bits.rs"),
         include_str!("emit/pops_tests.rs"),
         include_str!("emit/paired.rs"),
+        include_str!("emit/quad_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),

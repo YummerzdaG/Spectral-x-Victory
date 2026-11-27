@@ -93,6 +93,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Calls the lowering made of each `dx.op`, by its number (before the clean-up passes).
+    #[cfg(test)]
+    pub op_calls: HashMap<u32, u32>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -329,6 +332,9 @@ struct Lower<'a> {
     own_bits: super::own_bits::OwnBits,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
+    /// Pixel: this pixel's place in its quad (0..3), made in the entry block
+    /// ([`Self::own_quad_lane`]).
+    quad_own: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
@@ -782,7 +788,19 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
             }
         }
     }
-    if (0..n).any(|r| reads[r] && writes[r]) {
+    // A region that reads and writes LDS is still taken when it only raises flags
+    // (`lds_flag_region`): a read that misses the other host wave's write changes nothing
+    // the region leaves behind. (fxceless c005a245, after DrTardis1963 1b5c3a1e; here behind
+    // `VICTORY_LDS_FLAGS=1`, off by default.)
+    let flags_on = lds_flags_on();
+    let unflagged: Vec<usize> = (0..n)
+        .filter(|&r| reads[r] && writes[r])
+        .filter(|&r| {
+            let blocks: Vec<usize> = (0..n).filter(|&b| !all[b] && find(&mut region, b) == r).collect();
+            !(flags_on && lds_flag_region(p, st, &blocks))
+        })
+        .collect();
+    if !unflagged.is_empty() {
         if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
             for r in (0..n).filter(|&r| reads[r] && writes[r]) {
                 let mut list = Vec::new();
@@ -830,6 +848,271 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
         }
     }
     Some(meet)
+}
+
+/// `VICTORY_LDS_FLAGS=1`: a lane-branch region that reads and writes LDS is still run as two
+/// host waves when it only raises flags ([`lds_flag_region`]). Off by default here: such a
+/// region is refused, as before, and its program keeps asking for the console's wave size
+/// (the title's reflection tiling, sr_tracing CS_Tiling_Generate_Opaque 2cc4c197ee29e291, is
+/// the one program of the pack it decides).
+fn lds_flags_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_FLAGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_FLAGS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lds_flags_on`], for its thread only.
+    pub(super) static TEST_LDS_FLAGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a lane-branch region (`blocks`, see [`lds_meetings`]) that both reads and writes
+/// LDS only raises flags, so that it may run as two host waves with group barriers at its
+/// edges alone. The console runs such a region as one wave, where a lane's read sees every
+/// write before it; split in two, a read may miss the other half's write. That changes nothing
+/// the region leaves behind when:
+/// - every LDS access in it is a `ds_read_b32` or `ds_write_b32` at a constant address, and
+///   every write stores the same constant;
+/// - one address at most is both read and written in it (the flag), and every write a lane
+///   can reach after one of its reads goes to that flag;
+/// - it has no other effect (no store, atomic, export, message or barrier);
+/// - no value it computes is used after it.
+///
+/// A missed write only makes a lane go on as if the flag were still down; whatever that lane
+/// writes is the flag's own constant, which the write it missed has already put there. So the
+/// flag ends up raised exactly when some lane raises it, as on the console, and no other word
+/// or register depends on when it was seen.
+fn lds_flag_region(p: &Program, st: &Structured, blocks: &[usize]) -> bool {
+    let inside: HashSet<usize> = blocks.iter().copied().collect();
+    // where each value is written: (block, instruction)
+    let mut def: HashMap<Value, (usize, usize)> = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def.insert(v, (b, i));
+            }
+        }
+    }
+    let inline = |op: &Operand| -> Option<u32> {
+        match *op {
+            Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+            Operand::Const(c @ 193..=208) => Some((-(i32::from(c) - 192)) as u32),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        }
+    };
+    // a VGPR value a `v_mov_b32` of a constant wrote, unguarded or under the same guard as `at`
+    let constant = |v: Option<Value>, at: (usize, usize)| -> Option<u32> {
+        let (b, i) = *def.get(&v?)?;
+        let inst = &p.blocks[b].insts[i];
+        if inst.name() != "v_mov_b32" {
+            return None;
+        }
+        let guard = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten();
+        let same = guard.is_none() || (b == at.0 && guard == st.guards[at.0][at.1]);
+        let Fields::Valu(valu) = &inst.fields else { return None };
+        if !same || valu.dpp.is_some() || valu.sdwa.is_some() {
+            return None;
+        }
+        inline(valu.src.first()?)
+    };
+    // every LDS access: (block, index, is_read, address)
+    let mut access: Vec<(usize, usize, bool, u32)> = Vec::new();
+    let mut stored: Option<u32> = None;
+    for &b in blocks {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let name = inst.name();
+            if name.contains("store")
+                || name.contains("atomic")
+                || name.starts_with("exp")
+                || name.starts_with("s_sendmsg")
+                || name == "s_barrier"
+            {
+                return false;
+            }
+            let Fields::Ds { addr, data, offset0, offset1, gds, .. } = &inst.fields else {
+                if name.starts_with("ds_") {
+                    return false;
+                }
+                continue;
+            };
+            if name.starts_with("ds_swizzle") || name.contains("permute") {
+                continue;
+            }
+            let is_read = match name {
+                "ds_read_b32" => true,
+                "ds_write_b32" => false,
+                _ => return false,
+            };
+            if *gds {
+                return false;
+            }
+            let Some(Operand::Vector { reg, .. }) = *addr else { return false };
+            let Some(base) = constant(inst.read(Reg::V(reg)), (b, i)) else { return false };
+            let at = base.wrapping_add(u32::from(*offset0) | u32::from(*offset1) << 8);
+            if !is_read {
+                let Some(&Operand::Vector { reg, .. }) = data.first() else { return false };
+                let Some(k) = constant(inst.read(Reg::V(reg)), (b, i)) else { return false };
+                if stored.is_some_and(|s| s != k) {
+                    return false;
+                }
+                stored = Some(k);
+            }
+            access.push((b, i, is_read, at));
+        }
+    }
+    let read_at: HashSet<u32> = access.iter().filter(|a| a.2).map(|a| a.3).collect();
+    let written_at: HashSet<u32> = access.iter().filter(|a| !a.2).map(|a| a.3).collect();
+    let flags: Vec<u32> = read_at.intersection(&written_at).copied().collect();
+    if flags.len() > 1 {
+        return false;
+    }
+    if let Some(&flag) = flags.first() {
+        // the blocks of the region a lane can reach from `b` along one edge or more
+        let succ = |b: usize| -> Vec<usize> {
+            match st.exits[b] {
+                LaneExit::Jump(t) => vec![t],
+                LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+                LaneExit::End | LaneExit::Indirect => Vec::new(),
+            }
+        };
+        for &(rb, ri, is_read, _) in &access {
+            if !is_read {
+                continue;
+            }
+            let mut seen: HashSet<usize> = HashSet::new();
+            let mut work: Vec<usize> = succ(rb).into_iter().filter(|t| inside.contains(t)).collect();
+            while let Some(b) = work.pop() {
+                if seen.insert(b) {
+                    work.extend(succ(b).into_iter().filter(|t| inside.contains(t)));
+                }
+            }
+            let after = access.iter().any(|&(wb, wi, w_read, at)| {
+                !w_read && at != flag && ((wb == rb && wi > ri) || seen.contains(&wb))
+            });
+            if after {
+                return false;
+            }
+        }
+    }
+    // Nothing the region computes is used after it: no register it writes is live, lane by
+    // lane, where a lane leaves it. A lane's own write kills a register for that lane (an
+    // unguarded instruction that writes the whole dword); what an instruction reads of a VGPR
+    // only for the lanes outside EXEC (the old value of the one it writes) is no use.
+    let succ = |b: usize| -> Option<Vec<usize>> {
+        match st.exits[b] {
+            LaneExit::Jump(t) => Some(vec![t]),
+            LaneExit::Branch { taken, not_taken, .. } => Some(vec![taken, not_taken]),
+            LaneExit::End => Some(Vec::new()),
+            LaneExit::Indirect => None,
+        }
+    };
+    let n = st.exits.len().min(p.blocks.len());
+    if (0..n).any(|b| succ(b).is_none()) {
+        return false;
+    }
+    let exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let covers = |ops: &[Operand], r: Reg| {
+        let Reg::V(x) = r else { return false };
+        ops.iter().any(|op| {
+            matches!(*op, Operand::Vector { reg, dwords }
+                if (u16::from(reg)..u16::from(reg) + u16::from(dwords.max(1))).contains(&u16::from(x)))
+        })
+    };
+    // per instruction: the registers it reads for its lanes, and those it writes in full
+    let effect = |b: usize, i: usize| -> (Vec<Reg>, Vec<Reg>) {
+        let inst = &p.blocks[b].insts[i];
+        let name = inst.name();
+        let partial = name.contains("16") || name.contains("mac") || name.contains("lane")
+            || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some() || v.sdwa.is_some());
+        // the operands it reads explicitly, where its old destination is not one of them
+        let sources: Option<Vec<Operand>> = match &inst.fields {
+            Fields::Valu(v) if !partial => Some(v.src.clone()),
+            Fields::Ds { addr, data, .. } if !partial => Some(addr.iter().copied().chain(data.iter().copied()).collect()),
+            Fields::Buffer { addr, data, .. } if !partial && !name.contains("store") && !name.contains("atomic") => {
+                let _ = data;
+                Some(vec![*addr])
+            }
+            Fields::Image { addr, .. } if !partial && !name.contains("store") && !name.contains("atomic") => {
+                Some(addr.clone())
+            }
+            _ => None,
+        };
+        let mut reads = Vec::new();
+        for &(r, _) in &inst.reads {
+            if exec(r) {
+                continue;
+            }
+            let old_only = matches!(r, Reg::V(_))
+                && inst.write(r).is_some()
+                && sources.as_ref().is_some_and(|src| !covers(src, r));
+            if !old_only {
+                reads.push(r);
+            }
+        }
+        let whole = st.guards.get(b).and_then(|g| g.get(i)).copied().flatten().is_none();
+        let kills: Vec<Reg> = if whole && (sources.is_some() || !matches!(inst.fields, Fields::Valu(_) | Fields::Ds { .. } | Fields::Buffer { .. } | Fields::Image { .. })) {
+            inst.writes.iter().map(|w| w.0).filter(|&r| !exec(r) && !(partial && matches!(r, Reg::V(_)))).collect()
+        } else {
+            Vec::new()
+        };
+        (reads, kills)
+    };
+    let mut live_in: Vec<HashSet<Reg>> = vec![HashSet::new(); n];
+    loop {
+        let mut changed = false;
+        for b in (0..n).rev() {
+            let mut live: HashSet<Reg> = HashSet::new();
+            for t in succ(b).unwrap_or_default() {
+                if let Some(l) = live_in.get(t) {
+                    live.extend(l.iter().copied());
+                }
+            }
+            for i in (0..p.blocks[b].insts.len()).rev() {
+                let (reads, kills) = effect(b, i);
+                for r in kills {
+                    live.remove(&r);
+                }
+                live.extend(reads);
+            }
+            if live != live_in[b] {
+                live_in[b] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let written: HashSet<Reg> = blocks
+        .iter()
+        .flat_map(|&b| p.blocks[b].insts.iter().flat_map(|i| i.writes.iter().map(|w| w.0)))
+        .filter(|&r| !exec(r))
+        .collect();
+    let mut leaks: Vec<(usize, Reg)> = Vec::new();
+    for &b in blocks {
+        for t in succ(b).unwrap_or_default() {
+            if inside.contains(&t) {
+                continue;
+            }
+            for r in &live_in[t] {
+                if written.contains(r) {
+                    leaks.push((t, *r));
+                }
+            }
+        }
+    }
+    // (the same diagnostic switch as the refusal's own lines above: no further name in the key)
+    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+        eprintln!(
+            "WAVE64-LDS-FLAGS blocks={blocks:?} flag={flags:?} stored={stored:?} leaks={leaks:?}"
+        );
+    }
+    leaks.is_empty()
 }
 
 /// Masks held as numbers or constant lane sets in guards or lane branches: the lane tests its
@@ -1153,6 +1436,45 @@ fn early_depth_on() -> bool {
 thread_local! {
     /// A test's choice for [`early_depth_on`], for its thread only.
     pub(super) static TEST_EARLY_DEPTH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_PIXEL_QUAD_READS=1`: a pixel program's quad-local reads (quad-mode
+/// `ds_swizzle_b32`, DPP `quad_perm`) go through quad operations, which see
+/// the helper pixels at a triangle's edge ([`Lower::pixel_quad_read`]); a
+/// swizzle reads 0 from a lane outside EXEC. Off by default here: they stay
+/// wave reads by the host lane index, as before. (6,191 of the title's 12,103
+/// pixel programs hold such reads.)
+fn pixel_quad_reads_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PIXEL_QUAD_READS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIXEL_QUAD_READS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`pixel_quad_reads_on`], for its thread only.
+    pub(super) static TEST_PIXEL_QUAD_READS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_HELPER_FIRST_LANE=1`: in a pixel program a helper lane's
+/// `v_readfirstlane_b32` is its own value ([`Lower::helper_reads_own`]). Off
+/// by default here: it is the host wave's first lane's, as before.
+fn helper_first_lane_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HELPER_FIRST_LANE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_FIRST_LANE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`helper_first_lane_on`], for its thread only.
+    pub(super) static TEST_HELPER_FIRST_LANE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_D16_BITS=1`: d16 loads and gathers through views whose format
@@ -1611,6 +1933,7 @@ impl<'a> Lower<'a> {
             },
             exchange,
             clane: None,
+            quad_own: None,
             pair: None,
             halves,
             wave_base: None,
@@ -2354,6 +2677,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            op_calls: self.s.op_calls.clone(),
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -4521,6 +4846,117 @@ impl<'a> Lower<'a> {
         r
     }
 
+    /// Pixel: this pixel's place in its quad, 0..3 as quad reads number them
+    /// (0 top left, 1 top right, 2 bottom left, 3 bottom right: the console's
+    /// lanes 4n..4n+3 of a quad). Asked of the host itself: the quad lane
+    /// whose lane index is this lane's own. Nothing is taken for granted of
+    /// how the host numbers the lanes of a wave. Made once, in the entry
+    /// block, which every lane of a quad runs.
+    fn own_quad_lane(&mut self) -> V {
+        if let Some(own) = self.quad_own {
+            return own;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let e = self.s.entry;
+        let i32t = self.s.t.i32;
+        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let mut own = self.s.m.i32(0);
+        for k in 1..4 {
+            let kk = self.s.m.i32(k);
+            let at = self.s.op(e, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[lane, kk]);
+            let is = self.s.m.cmp(e, pred::EQ, at, lane);
+            own = self.s.m.select(e, is, kk, own);
+        }
+        self.quad_own = Some(own);
+        own
+    }
+
+    /// Pixel (`VICTORY_PIXEL_QUAD_READS=1`): `x` of the quad lane `pattern`
+    /// gives this pixel (quad lane q reads quad lane `pattern[q]`), for a
+    /// quad-local swizzle or a DPP `quad_perm`, through quad operations.
+    ///
+    /// The quad's other pixels at a triangle's edge are helper lanes. The
+    /// console runs them in whole-quad mode and its compiler takes
+    /// derivatives of computed values by exactly these reads; host wave
+    /// operations leave helper lanes out (DXIL without
+    /// `WaveOpsIncludeHelperLanes`), so a wave read of one is undefined (0 on
+    /// AMD: the derivative was the whole value there and the texture read
+    /// that used it took a wrong level along every triangle edge). Quad
+    /// operations see helper lanes.
+    ///
+    /// A broadcast takes one quad read, a swap across x, y or the diagonal
+    /// one quad operation (fxceless b1d777a8's `quad_read`, after Belobug
+    /// 03629f3f and upstream 4015a182; the table is DexNom 921d8d3b's through
+    /// fxceless pull request 1408). Any other pattern (the fine derivatives)
+    /// reads the lane its own place names ([`Self::own_quad_lane`]): that is
+    /// ours; theirs takes the host lane index's low two bits for the place.
+    fn pixel_quad_read(&mut self, x: V, pattern: [u32; 4]) -> V {
+        let p = pattern.map(|k| k & 3);
+        if p == [0, 1, 2, 3] {
+            return x;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        if p.iter().all(|&k| k == p[0]) {
+            let k = self.s.m.i32(p[0]);
+            return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+        }
+        // QuadOpKind: 0 across x (lane ^ 1), 1 across y (^ 2), 2 the diagonal (^ 3).
+        for (kind, flip) in [(0u8, 1u32), (1, 2), (2, 3)] {
+            if (0..4u32).all(|q| p[q as usize] == q ^ flip) {
+                let k = self.s.m.i8(kind);
+                return self.s.op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, k]);
+            }
+        }
+        let own = self.own_quad_lane();
+        // One read a lane named; the pixel's own place picks among them.
+        let mut reads: [Option<V>; 4] = [None; 4];
+        let mut r: Option<V> = None;
+        for q in (0..4u32).rev() {
+            let k = p[q as usize];
+            let read = match reads[k as usize] {
+                Some(v) => v,
+                None => {
+                    let kk = self.s.m.i32(k);
+                    let v = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, kk]);
+                    reads[k as usize] = Some(v);
+                    v
+                }
+            };
+            r = Some(match r {
+                None => read,
+                Some(rest) => {
+                    let qq = self.s.m.i32(q);
+                    let is = self.s.m.cmp(c, pred::EQ, own, qq);
+                    self.s.m.select(c, is, read, rest)
+                }
+            });
+        }
+        r.expect("four lanes")
+    }
+
+    /// Pixel (`VICTORY_HELPER_FIRST_LANE=1`): `v_readfirstlane_b32`'s result
+    /// `first` of `own`, where a helper lane takes its own value instead
+    /// (upstream 06019553's `helper_reads_own`, as fxceless b1d777a8 has it).
+    ///
+    /// On the console, whole-quad mode puts helper lanes in EXEC, so a loop
+    /// that reads the first lane's value, runs the lanes holding it and takes
+    /// them out of EXEC serves helper lanes too. Host wave operations leave
+    /// them out: `WaveReadLaneFirst` never gives a helper lane its own value,
+    /// it matches in no turn, runs to the loop limit and is cut off, and what
+    /// it leaves for its quad's derivatives is wrong. With its own value it
+    /// matches in the first turn. What a helper lane computes only feeds
+    /// derivatives; its stores are dropped.
+    fn helper_reads_own(&mut self, own: V, first: V) -> V {
+        if !self.s.pixel || !helper_first_lane_on() {
+            return first;
+        }
+        let c = self.cur;
+        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        self.s.m.select(c, helper, own, first)
+    }
+
     /// Whether every lane running an instruction that reads `v` holds the same
     /// VGPR value: made, by instructions all of those lanes ran, of
     /// scalars, constants and shared memory read at such an address (the
@@ -4677,11 +5113,37 @@ impl<'a> Lower<'a> {
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
             let mesh_quad = self.s.mesh.is_some() && quad;
-            if !mesh_quad {
+            // Pixel, with `VICTORY_PIXEL_QUAD_READS=1`: through quad
+            // operations too, which see the helper pixels of the quad.
+            let pixel_quad = quad && self.s.pixel && pixel_quad_reads_on();
+            if !mesh_quad && !pixel_quad {
                 self.cross_lane(quad)?;
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
+            if pixel_quad {
+                // Quad lane q reads quad lane pattern[q].
+                let pattern = if offset & 0x8000 != 0 {
+                    [0, 1, 2, 3].map(|q| offset >> (2 * q) & 3)
+                } else {
+                    let (and, or, xor) = (offset & 0x1F, offset >> 5 & 0x1F, offset >> 10 & 0x1F);
+                    [0, 1, 2, 3].map(|q| ((q & and) | or) ^ xor)
+                };
+                // A lane outside EXEC is read as 0 (the console's swizzle:
+                // `thread_valid[j] ? thread_in[j] : 0`; the form is fxceless
+                // pull request 1408's).
+                let x = match guard {
+                    Some(on) => {
+                        let z = self.s.m.i32(0);
+                        self.s.m.select(c, on, x, z)
+                    }
+                    None => x,
+                };
+                let r = self.pixel_quad_read(x, pattern);
+                let reg = dst_reg.ok_or("a swizzle result")?;
+                self.write(inst, Reg::V(reg), r, guard);
+                return Ok(());
+            }
             let lane = self.lane_index();
             let k = |l: &mut Self, v: u32| l.s.m.i32(v);
             let src = if offset & 0x8000 != 0 {
@@ -7228,6 +7690,19 @@ impl<'a> Lower<'a> {
         // Quad permutations and DPP8 stay in groups the pixel layout shares.
         let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
         let mesh_quad = self.s.mesh.is_some() && quad;
+        // Pixel, with `VICTORY_PIXEL_QUAD_READS=1`: a quad permutation that
+        // writes every lane reads through quad operations, which see the
+        // helper pixels of the quad ([`Self::pixel_quad_read`]). The lane's
+        // value is read as it stands, in EXEC or not: every `quad_perm` of
+        // the title's pixel programs fetches inactive lanes (`fi:1`).
+        if let Dpp::Row { ctrl: ctrl @ 0..=0xFF, row_mask: 0xF, bank_mask: 0xF, .. } = dpp
+            && self.s.pixel
+            && pixel_quad_reads_on()
+        {
+            let ctrl = u32::from(ctrl);
+            let r = self.pixel_quad_read(x, [0, 1, 2, 3].map(|q| ctrl >> (2 * q) & 3));
+            return Ok((r, None));
+        }
         if !mesh_quad {
             self.cross_lane(quad)?;
         }
@@ -8218,6 +8693,8 @@ impl<'a> Lower<'a> {
                 } else {
                     mine
                 };
+                // Pixel, with `VICTORY_HELPER_FIRST_LANE=1`: a helper lane's own.
+                let r = self.helper_reads_own(a, r);
                 int(self, r)
             }
             _ => {
