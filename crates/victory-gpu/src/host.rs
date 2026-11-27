@@ -11522,6 +11522,14 @@ impl Meter {
                 crate::draw::EARLY_CATCH_UPS[0].load(Ordering::Relaxed),
                 crate::draw::EARLY_CATCH_UPS[1].load(Ordering::Relaxed) as f64 / 1e3
             );
+            let [samplers, invalid] = [0, 1].map(|i| crate::sampler::INVALID[i].load(Ordering::Relaxed));
+            if invalid > 0 {
+                tracing::info!(
+                    "sampler descriptions with a field the host calls invalid as we pass it on (an address mode outside 1 to \
+                     5, a bias or a level-of-detail bound that is not a number or out of range), since the start: {invalid} of \
+                     {samplers} (upstream VIctory e6fe8ecb makes them valid: counted first, not ported)"
+                );
+            }
             let [rects, left, unknown] = [0, 1, 2].map(|i| crate::primitive::RECTS_ON_CPU[i].load(Ordering::Relaxed));
             if left > 0 || unknown > 0 {
                 tracing::info!(

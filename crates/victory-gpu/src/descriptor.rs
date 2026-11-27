@@ -276,6 +276,15 @@ pub(crate) fn sync_heaps() {
                             mirrored += 1;
                         }
                     }
+                } else {
+                    // The read failed (the title unmapped some of the page
+                    // meanwhile): none of its changed records is looked at,
+                    // and their changes were taken above, so they are not
+                    // seen again until written again. Upstream VIctory pull
+                    // request #2447 reads such a page 4 KiB at a time;
+                    // counted first ([`SYNC_UNREAD`]).
+                    SYNC_UNREAD[0].fetch_add(1, Relaxed);
+                    SYNC_UNREAD[1].fetch_add(slots.end - slots.start, Relaxed);
                 }
             }
         }
@@ -454,6 +463,10 @@ fn sync_cut() -> bool {
 /// 286).
 pub(crate) static SYNC_PARTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last line: changed pages of a view heap whose read failed in
+/// [`sync_heaps`], and the slots of theirs that were due and not looked at.
+static SYNC_UNREAD: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Since the last frame line, of [`sync_heaps`]: changed pages of placed
 /// shader-visible heaps looked at, slots on them, slots whose record was
 /// not the one last seen (mirrored), and the microseconds it took.
@@ -494,6 +507,14 @@ pub(crate) fn sync_line(frames: f64) {
         parts[2],
         parts[3]
     );
+    let [unread, unread_slots] = [0, 1].map(|i| SYNC_UNREAD[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if unread > 0.0 {
+        tracing::info!(
+            "the pass over the title's view heap, per frame: {unread:.2} changed pages could not be read (the title unmapped \
+             some of the page meanwhile), {unread_slots:.1} slots of theirs were not looked at and are not seen again until \
+             written again (upstream VIctory pull request #2447 reads such a page 4 KiB at a time: counted first, not ported)"
+        );
+    }
     let ring = host::sync_ring();
     if ring != 0 {
         use std::sync::atomic::Ordering::Relaxed;

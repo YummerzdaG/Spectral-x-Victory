@@ -26,8 +26,32 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// Since the start: sampler descriptions turned into host ones
+/// ([`Fields::host`]), and of them those with a field the host calls
+/// invalid as it is passed on ([`Fields::invalid`]). Upstream VIctory
+/// e6fe8ecb makes such fields valid; here they are counted first and passed
+/// on as before.
+pub(crate) static INVALID: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 impl Fields {
+    /// Whether a field is one the host calls invalid as [`Fields::host`]
+    /// passes it on: an address mode outside 1..=5, a bias that is not a
+    /// number or outside the host's range, a level-of-detail bound that is
+    /// not a number, or (with a mip filter) the largest level under the
+    /// smallest.
+    fn invalid(&self) -> bool {
+        self.address.iter().any(|a| !(1..=5).contains(a))
+            || self.bias.is_nan()
+            || !(D3D12_MIP_LOD_BIAS_MIN..=D3D12_MIP_LOD_BIAS_MAX).contains(&self.bias)
+            || self.min_lod.is_nan()
+            || (self.mip != 0 && (self.max_lod.is_nan() || self.max_lod < self.min_lod))
+    }
+
     fn host(&self) -> D3D12_SAMPLER_DESC {
+        INVALID[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.invalid() {
+            INVALID[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -76,6 +100,11 @@ impl Fields {
 /// minimum and maximum LOD, LOD bias, secondary bias, anisotropy, its bias
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    fields(words).host()
+}
+
+/// The description's fields.
+fn fields(words: &[u32; 27]) -> Fields {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -90,7 +119,6 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
 }
 
 #[cfg(test)]
@@ -115,5 +143,41 @@ mod tests {
         assert_eq!(console(&w).ComparisonFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
         w[16] = 1;
         assert_eq!(console(&w).Filter.0, 0x5);
+    }
+
+    /// The descriptions with a field the host calls invalid as we pass it
+    /// on are told apart and counted; nothing about them is changed (the
+    /// fields upstream VIctory e6fe8ecb makes valid: counted first).
+    #[test]
+    fn descriptions_with_a_field_the_host_calls_invalid_are_told_apart() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut w = [0u32; 27];
+        w[3] = 2; // linear mips
+        w[6..9].copy_from_slice(&[3, 3, 3]);
+        w[10] = 1000.0f32.to_bits();
+        assert!(!fields(&w).invalid(), "clamp, linear mips, levels 0 to 1000, no bias");
+        let with = |i: usize, v: u32| {
+            let mut w = w;
+            w[i] = v;
+            fields(&w).invalid()
+        };
+        assert!(with(7, 0) && with(8, 6), "an address mode outside 1..=5");
+        assert!(with(11, f32::NAN.to_bits()) && with(11, 32.0f32.to_bits()), "a bias that is no number, or too large");
+        assert!(with(9, f32::NAN.to_bits()) && with(10, f32::NAN.to_bits()), "a level bound that is no number");
+        assert!(with(9, 2000.0f32.to_bits()), "the largest level under the smallest");
+        // An infinite largest level is the host's "no limit".
+        assert!(!with(10, f32::INFINITY.to_bits()));
+        // Without a mip filter the largest level is not passed on (the smallest is, twice).
+        let mut none = w;
+        none[3] = 0;
+        none[9] = 4.0f32.to_bits();
+        none[10] = 1.0f32.to_bits();
+        assert!(!fields(&none).invalid());
+        // Counted where the host description is made, and passed on as it is.
+        let before = [0, 1].map(|i| INVALID[i].load(Relaxed));
+        let mut bad = w;
+        bad[7] = 0;
+        assert_eq!(console(&bad).AddressV.0, 0, "not changed");
+        assert!(INVALID[0].load(Relaxed) > before[0] && INVALID[1].load(Relaxed) > before[1]);
     }
 }
