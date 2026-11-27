@@ -89,6 +89,12 @@ mod texture;
 mod watch;
 #[cfg(windows)]
 mod texback;
+#[cfg(windows)]
+mod lazy;
+#[cfg(windows)]
+pub use lazy::{
+    kernel_will_read, title_memory_lazy, title_memory_lazy_wanted, title_memory_query, title_memory_reserving,
+};
 mod wc;
 
 #[cfg(windows)]

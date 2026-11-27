@@ -10269,6 +10269,9 @@ fn writable(at: *const u8, len: usize) -> bool {
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
         PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
     };
+    // Title memory whose commit waits for a touch is committed title memory
+    // (`VICTORY_XMEM_LAZY_COMMIT`): committed now, before Windows is asked.
+    crate::lazy::before_asking(at as usize, len);
     let mut p = at as usize;
     let Some(end) = p.checked_add(len) else {
         return false;
@@ -10680,6 +10683,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::backreads::line(frames);
         crate::shadow::placed_line();
+        crate::lazy::line();
         if let Some(host) = host() {
             host.drain_messages();
         }
