@@ -235,6 +235,8 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::hotcensus::submission();
     // The light refresh: a few of the holes known by their bits are asked
     // of Windows again, a submission at a time ([`look_at_holes`]).
     if light_kept() {
@@ -1061,6 +1063,8 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
+        #[cfg(feature = "diagnostics")]
+        crate::hotcensus::asked(crate::hotcensus::HEAP, from, to, false, 0);
         let Some((_, pages)) = writes(from, to, true) else {
             return Vec::new();
         };
@@ -1084,6 +1088,10 @@ impl Tracked {
                 Some((_, last)) if *last == start => *last = end,
                 _ => ranges.push((start, end)),
             }
+        }
+        #[cfg(feature = "diagnostics")]
+        for &(start, end) in &ranges {
+            crate::hotcensus::took(crate::hotcensus::HEAP, start, end, false);
         }
         ranges
     }
@@ -1420,13 +1428,13 @@ const BITS_PIECES: usize = 1 << 15;
 
 /// A bit per 64 KiB block of the address space, read and cleared with no
 /// lock; in pieces made when first needed and never let go.
-struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; BITS_PIECES]);
+pub(crate) struct Bits([std::sync::atomic::AtomicPtr<BitsPiece>; BITS_PIECES]);
 
 /// The bits of 4 GiB.
 type BitsPiece = [std::sync::atomic::AtomicU64; BITS_WORDS];
 
 impl Bits {
-    const fn new() -> Bits {
+    pub(crate) const fn new() -> Bits {
         Bits([const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; BITS_PIECES])
     }
 
@@ -1438,7 +1446,7 @@ impl Bits {
     }
 
     /// Sets `block`'s bit (nothing past the address space).
-    fn set(&self, block: usize) {
+    pub(crate) fn set(&self, block: usize) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, SeqCst};
         let word = block / 64;
         let Some(place) = self.0.get(word / BITS_WORDS) else {
@@ -1459,7 +1467,7 @@ impl Bits {
 
     /// Clears `block`'s bit: ahead of what makes the block writable, and
     /// seen by whoever looks after it.
-    fn clear(&self, block: usize) {
+    pub(crate) fn clear(&self, block: usize) {
         let word = block / 64;
         if let Some(piece) = self.piece(word) {
             piece[word % BITS_WORDS].fetch_and(!(1u64 << (block % 64)), std::sync::atomic::Ordering::SeqCst);
@@ -1479,6 +1487,62 @@ impl Bits {
             while unset != 0 {
                 out.push(word * 64 + unset.trailing_zeros() as usize);
                 unset &= unset - 1;
+            }
+            block = until;
+        }
+    }
+
+    /// Whether `block`'s bit is set (`crate::hotcensus`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn get(&self, block: usize) -> bool {
+        let word = block / 64;
+        self.piece(word).is_some_and(|piece| piece[word % BITS_WORDS].load(std::sync::atomic::Ordering::SeqCst) & (1u64 << (block % 64)) != 0)
+    }
+
+    /// Whether a bit of `[first, last)` is set (`crate::hotcensus`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn any(&self, first: usize, last: usize) -> bool {
+        let mut block = first;
+        // (Nothing past the address space has a bit.)
+        let last = last.min(BITS_PIECES * BITS_WORDS * 64);
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            match self.piece(word) {
+                Some(piece) => {
+                    if piece[word % BITS_WORDS].load(std::sync::atomic::Ordering::SeqCst) & mask != 0 {
+                        return true;
+                    }
+                    block = until;
+                }
+                // No piece: on to the next one's first block.
+                None => block = (word / BITS_WORDS + 1) * BITS_WORDS * 64,
+            }
+        }
+        false
+    }
+
+    /// Sets the bits of `[first, last)` (nothing past the address space; `crate::hotcensus`).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn set_range(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut block = first;
+        let last = last.min(BITS_PIECES * BITS_WORDS * 64);
+        while block < last {
+            let word = block / 64;
+            let until = ((word + 1) * 64).min(last);
+            let mask = (u64::MAX >> (64 - (until - block))) << (block % 64);
+            match self.piece(word) {
+                // (Looked at first: a range asked about before has its bits, and the word is not written.)
+                Some(piece) => {
+                    let at = &piece[word % BITS_WORDS];
+                    if at.load(SeqCst) & mask != mask {
+                        at.fetch_or(mask, SeqCst);
+                    }
+                }
+                // (Which makes the piece.)
+                None => (block..until).for_each(|block| self.set(block)),
             }
             block = until;
         }
@@ -2216,23 +2280,39 @@ fn protect_alias(g: &mut Guards, block: usize) {
         if view_known() {
             g.viewed.insert(block);
         }
+        #[cfg(feature = "diagnostics")]
+        if crate::hotcensus::on() {
+            crate::hotcensus::alias_guarded(block);
+        }
     }
 }
 
 /// [`protect`] for one range, without the other views of its pages.
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
+    // With `VICTORY_HOT_CENSUS` (diagnostics): the calls made here and their nanoseconds.
+    #[cfg(feature = "diagnostics")]
+    let counted = crate::hotcensus::on();
+    #[cfg(not(feature = "diagnostics"))]
+    let counted = false;
+    let (calls, ns) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
     let set = |from: usize, to: usize| {
+        let started = counted.then(std::time::Instant::now);
         let mut old = 0;
         // SAFETY: title view memory; only its protection changes.
-        unsafe {
+        let done = unsafe {
             VirtualProtect(
                 (from * BLOCK) as *const _,
                 (to - from) * BLOCK,
                 PAGE_READONLY,
                 &mut old,
             ) != 0
+        };
+        if let Some(started) = started {
+            calls.set(calls.get() + 1);
+            ns.set(ns.get() + started.elapsed().as_nanos() as u64);
         }
+        done
     };
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
@@ -2243,6 +2323,10 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
     };
     if set(from, to) {
         note(g, from, to);
+        #[cfg(feature = "diagnostics")]
+        if counted {
+            crate::hotcensus::rearmed(from, to, calls.get(), ns.get());
+        }
         return;
     }
     for block in from..to {
@@ -2266,6 +2350,10 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 }
             }
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if counted {
+        crate::hotcensus::rearmed(from, to, calls.get(), ns.get());
     }
 }
 
@@ -2637,6 +2725,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     let mut g = remap_timed(8, guards);
     let working = std::time::Instant::now();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
+    #[cfg(feature = "diagnostics")]
+    if crate::hotcensus::on() {
+        crate::hotcensus::remapped(range.start, range.end);
+    }
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
     for block in absent {
         g.absent.remove(&block);
@@ -2704,7 +2796,16 @@ fn install() {
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
+        // With `VICTORY_HOT_CENSUS`: whether the block was guarded together with other views of its pages, and
+        // how many blocks of such views had been opened before this fault.
+        #[cfg(feature = "diagnostics")]
+        let census = crate::hotcensus::on()
+            .then(|| (g.aliased.contains(&(at / BLOCK)), ALIASES[1].load(std::sync::atomic::Ordering::Relaxed)));
         if open(&mut g, at, at + 1) {
+            #[cfg(feature = "diagnostics")]
+            if let Some((many, before)) = census {
+                crate::hotcensus::fault(at / BLOCK, many, ALIASES[1].load(std::sync::atomic::Ordering::Relaxed) - before);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
@@ -2722,6 +2823,9 @@ fn install() {
     light_kept();
     // (So is `VICTORY_GUARD_OPEN`: the handler opens blocks, and their bits go with them.)
     guard_open_mode();
+    // (And `VICTORY_HOT_CENSUS`, which the handler counts for.)
+    #[cfg(feature = "diagnostics")]
+    crate::hotcensus::on();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
@@ -3995,5 +4099,71 @@ mod guard_open_tests {
         // (Page numbers are of each run's own view: the runs are held against what they should find above.)
         assert_eq!(answers.len(), 3);
         TEST_GUARD_OPEN.set(None);
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod hot_census_tests {
+    use super::{BLOCK, Bits, PAGE, guard, title_memory_remapped};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    };
+
+    /// The bits' looks the census needs: one bit, any of a range, a range set over words and pieces.
+    #[test]
+    fn bits_of_ranges_are_set_and_found() {
+        let bits = Box::new(Bits::new());
+        assert!(!bits.any(0, 1 << 20));
+        bits.set_range(60, 200);
+        assert!(!bits.get(59) && bits.get(60) && bits.get(199) && !bits.get(200));
+        assert!(bits.any(0, 61) && !bits.any(0, 60) && bits.any(199, 4000) && !bits.any(200, 4000));
+        assert!(bits.all(60, 200) && !bits.all(59, 200) && !bits.all(60, 201));
+        // Across two pieces (65,536 blocks each), and a piece that was never made between two looks.
+        bits.set_range(65_530, 65_540);
+        assert!(bits.all(65_530, 65_540) && !bits.get(65_529) && !bits.get(65_540));
+        assert!(bits.any(200, 10 * 65_536) && !bits.any(65_540, 10 * 65_536));
+        // Past the address space: nothing is set, and the look ends.
+        bits.set_range(usize::MAX / BLOCK - 4, usize::MAX / BLOCK);
+        assert!(!bits.any(1 << 31, usize::MAX));
+    }
+
+    /// `VICTORY_HOT_CENSUS`: a write that faults on a guarded block is counted for that block, with why the
+    /// block is open, and the guards answer as without the census.
+    #[test]
+    fn a_fault_on_a_guarded_block_is_counted_for_it() {
+        const BLOCKS: usize = 4;
+        crate::hotcensus::TEST.set(Some(true));
+        // SAFETY: a pagefile section of four blocks, mapped read-write once.
+        let view = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, (BLOCKS * BLOCK) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCKS * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        let block = |i: usize| view / BLOCK + i;
+        let pages = |blocks: &[usize]| Some(blocks.iter().map(|&i| (view + i * BLOCK) / PAGE).collect::<Vec<_>>());
+        assert_eq!(guard(view, view + BLOCKS * BLOCK), pages(&[0, 1, 2, 3]));
+        // Made read-only, so known to the census; no fault yet.
+        assert_eq!(crate::hotcensus::known(block(1)), Some((0, 0, 2)));
+        // SAFETY: bytes of our view.
+        let write = |i: usize| unsafe { ((view + i * BLOCK + 7) as *mut u8).write_volatile(1) };
+        write(1);
+        write(1);
+        write(3);
+        // One fault a block: the second write found the block open. (Bit 0: the frame of the fault.)
+        assert_eq!(crate::hotcensus::known(block(1)), Some((1, 1, 1)));
+        assert_eq!(crate::hotcensus::known(block(3)), Some((1, 1, 1)));
+        assert_eq!(crate::hotcensus::known(block(0)), Some((0, 0, 2)));
+        assert_eq!(guard(view, view + BLOCKS * BLOCK), pages(&[1, 3]), "the guards answer as ever");
+        // Read-only again; written again in the same frame: a second fault of that frame.
+        assert_eq!(crate::hotcensus::known(block(1)), Some((1, 1, 2)));
+        write(1);
+        assert_eq!(crate::hotcensus::known(block(1)), Some((1, 2, 1)));
+        assert_eq!(guard(view, view + BLOCKS * BLOCK), pages(&[1]));
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        title_memory_remapped(view, BLOCKS * BLOCK);
+        assert_eq!(crate::hotcensus::known(block(1)), Some((1, 2, 0)), "what the block shows is new");
+        crate::hotcensus::TEST.set(None);
     }
 }

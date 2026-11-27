@@ -5033,6 +5033,8 @@ fn late_line(frames: f64) {
     crate::watch::guard_open_line(frames);
     #[cfg(feature = "diagnostics")]
     crate::shadow::census_line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::hotcensus::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \

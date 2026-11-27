@@ -1353,9 +1353,14 @@ impl Staging {
             // planes of a movie), through a view of its own.
             let desc = &self.layout.desc;
             let film = desc.swizzle.0 == 0 && desc.mips == 1;
+            // (`VICTORY_HOT_CENSUS`: a texture with a block left open under it would be hashed at every check.)
+            #[cfg(feature = "diagnostics")]
+            crate::hotcensus::asked(crate::hotcensus::TEXTURE, start, start + size, true, 0);
             if unwritten && !turn && !film && frame >= last.unguarded {
                 return 0;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::hotcensus::took(crate::hotcensus::TEXTURE, start, start + size, true);
             unseen = unwritten;
         }
         // From here on the texture's memory may be read in place. Held until

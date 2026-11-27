@@ -3629,6 +3629,8 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
+            #[cfg(feature = "diagnostics")]
+            crate::hotcensus::asked(crate::hotcensus::UNDER, a, e, false, 0);
             let Some((now, written)) = crate::watch::writes(a, e, true) else {
                 MERGE_GAVE_UP[1].fetch_add(1, Ordering::Relaxed);
                 return true;
@@ -3712,6 +3714,8 @@ impl Shadow {
                     }
                     let n = hi - lo;
                     let title = &mut title[..n];
+                    #[cfg(feature = "diagnostics")]
+                    crate::hotcensus::took(crate::hotcensus::UNDER, lo, hi, false);
                     // A page that is not there is left as it is, and looked at
                     // again next time.
                     if !crate::host::read_into(lo as *const u8, title) {
@@ -3920,6 +3924,10 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            // (`VICTORY_HOT_CENSUS`: what of the range lies in blocks a rule would leave open is brought in at
+            // every refresh, this one too.)
+            #[cfg(feature = "diagnostics")]
+            crate::hotcensus::asked(crate::hotcensus::COPY, from, to, false, self.id);
             // The light refresh (`VICTORY_LIGHT_REFRESH`): nothing of the
             // range was written that the copy does not hold, and the
             // journal says so with nothing asked.
@@ -4400,6 +4408,8 @@ impl Shadow {
         let (from, to) = (from.max(start), to.min(end));
         #[cfg(feature = "diagnostics")]
         census_add(self.id, 2, to.saturating_sub(from) as u64);
+        #[cfg(feature = "diagnostics")]
+        crate::hotcensus::took(crate::hotcensus::COPY, from, to, false);
         if self.card.is_some() && from < to && copy_changed() && self.copy_changed(from, to) {
             return to - from;
         }
