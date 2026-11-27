@@ -1608,17 +1608,17 @@ mod tests {
             };
             // SAFETY: open command list, live resources and views.
             unsafe {
-                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
-                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
-                list.list.OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
-                list.list.RSSetViewports(&[vp]);
-                list.list.RSSetScissorRects(&[rect]);
-                list.list.SetGraphicsRootSignature(&root);
-                list.list.SetPipelineState(&pso);
-                list.list
+                list.list().ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.list().ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None);
+                list.list().OMSetRenderTargets(1, Some(&rtv), false, Some(&dsv));
+                list.list().RSSetViewports(&[vp]);
+                list.list().RSSetScissorRects(&[rect]);
+                list.list().SetGraphicsRootSignature(&root);
+                list.list().SetPipelineState(&pso);
+                list.list()
                     .IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                list.list.DrawInstanced(3, 1, 0, 0);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list().DrawInstanced(3, 1, 0, 0);
+                list.barrier(&[crate::host::transition(
                     &color,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1644,8 +1644,8 @@ mod tests {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
-                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-                list.list.ResourceBarrier(&[crate::host::transition(
+                list.list().CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.barrier(&[crate::host::transition(
                     &color,
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_RENDER_TARGET,

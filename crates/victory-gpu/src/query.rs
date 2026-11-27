@@ -158,7 +158,7 @@ pub(crate) fn begin(list: &crate::host::HostList, this: This, kind: u32, index: 
     let Some((heap, host)) = host_heap(this) else { return };
     let Some(state) = heap.states.get().and_then(|s| s.get(index as usize)) else { return };
     // SAFETY: an open list and our query heap; the index is inside it.
-    unsafe { list.list.BeginQuery(&host, host_type(kind), index) };
+    unsafe { list.list().BeginQuery(&host, host_type(kind), index) };
     state.store((list as *const _ as usize) << 2 | 1, std::sync::atomic::Ordering::Relaxed);
     list.query_opened(host, kind, index, this as usize);
 }
@@ -177,7 +177,7 @@ pub(crate) fn end(list: &crate::host::HostList, this: This, kind: u32, index: u3
     let now = state.load(Relaxed);
     if now == mine {
         // SAFETY: an open list and our query heap; the query was begun in this list.
-        unsafe { list.list.EndQuery(&host, host_type(kind), index) };
+        unsafe { list.list().EndQuery(&host, host_type(kind), index) };
         state.store(2, Relaxed);
         list.query_closed(this as usize, index);
         COUNTS[5].fetch_add(1, Relaxed);
@@ -192,7 +192,7 @@ pub(crate) fn end(list: &crate::host::HostList, this: This, kind: u32, index: u3
 pub(crate) fn close_open(open: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap, u32, u32, usize)>, list: &crate::host::HostList) {
     for (host, kind, index, console) in open {
         // SAFETY: an open list and our query heap; the query was begun in this list.
-        unsafe { list.list.EndQuery(&host, host_type(kind), index) };
+        unsafe { list.list().EndQuery(&host, host_type(kind), index) };
         if let Some((heap, _)) = host_heap(console as This)
             && let Some(state) = heap.states.get().and_then(|s| s.get(index as usize))
         {
@@ -251,7 +251,7 @@ pub(crate) fn resolve(list: &crate::host::HostList, this: This, kind: u32, first
     }
     let Some(back) = back else { return false };
     // SAFETY: an open list, our query heap (every query of the range ended), a read-back buffer of their size.
-    unsafe { list.list.ResolveQueryData(&host, host_type(kind), first, count, &back, 0) };
+    unsafe { list.list().ResolveQueryData(&host, host_type(kind), first, count, &back, 0) };
     let visible = if kind == 1 { 1 } else { 1 << 20 };
     let mut results = RESULTS.lock().unwrap_or_else(|e| e.into_inner());
     let results = results.get_or_insert_with(Default::default);

@@ -5507,12 +5507,12 @@ void BY_FLOATS_OR_NOT(uint3 id : SV_DispatchThreadID) {
                     second,
                 );
                 let list = host.new_list().expect("a host list");
-                list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                list.list.SetComputeRootSignature(&root);
-                list.list.SetPipelineState(&pso);
-                list.list
+                list.list().SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.list().SetComputeRootSignature(&root);
+                list.list().SetPipelineState(&pso);
+                list.list()
                     .SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
-                list.list.Dispatch(ELEMENTS as u32 / 64, 1, 1);
+                list.list().Dispatch(ELEMENTS as u32 / 64, 1, 1);
                 list.close();
                 host.execute(&[&list]);
                 assert!(

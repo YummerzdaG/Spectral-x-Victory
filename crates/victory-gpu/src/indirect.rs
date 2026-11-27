@@ -441,7 +441,7 @@ fn clamp_into(
     how: u32,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, how);
+    let recorded = record_clamp_as(c, &list.list(), (dst, before), budget, src, count, spec, how);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -1159,7 +1159,7 @@ pub(crate) fn check_hit(
     // (common before and after every check).
     let common = D3D12_RESOURCE_STATE_COMMON;
     let spec = (kind, step, 1);
-    if !record_clamp_as(c, &list.list, (&check.args, common), budget, src, None, spec, AHEAD) {
+    if !record_clamp_as(c, &list.list(), (&check.args, common), budget, src, None, spec, AHEAD) {
         return false;
     }
     let args = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
@@ -1169,19 +1169,19 @@ pub(crate) fn check_hit(
     // the scratch buffer is readable as arguments (and stays so), the
     // check's buffer was left so by the clamp above.
     unsafe {
-        list.list.ResourceBarrier(&[
+        list.barrier(&[
             transition(scratch, args, D3D12_RESOURCE_STATES(args.0 | read.0)),
             transition(&check.args, args, read),
         ]);
-        list.list.SetComputeRootSignature(&cmp.root);
-        list.list.SetPipelineState(&cmp.pso);
-        list.list.SetComputeRoot32BitConstants(0, 1, (&raw const words).cast(), 0);
-        list.list.SetComputeRootShaderResourceView(1, window);
-        list.list.SetComputeRootShaderResourceView(2, fresh);
-        list.list.SetComputeRootUnorderedAccessView(3, results);
-        list.list.SetComputeRootUnorderedAccessView(4, budget);
-        list.list.Dispatch(1, 1, 1);
-        list.list.ResourceBarrier(&[
+        list.list().SetComputeRootSignature(&cmp.root);
+        list.list().SetPipelineState(&cmp.pso);
+        list.list().SetComputeRoot32BitConstants(0, 1, (&raw const words).cast(), 0);
+        list.list().SetComputeRootShaderResourceView(1, window);
+        list.list().SetComputeRootShaderResourceView(2, fresh);
+        list.list().SetComputeRootUnorderedAccessView(3, results);
+        list.list().SetComputeRootUnorderedAccessView(4, budget);
+        list.list().Dispatch(1, 1, 1);
+        list.barrier(&[
             transition(scratch, D3D12_RESOURCE_STATES(args.0 | read.0), args),
             transition(&check.args, read, common),
         ]);
@@ -2615,10 +2615,10 @@ void main() {
             // SAFETY: an open list; the worker's root signature and
             // pipeline; buffers the test holds until the list has run.
             unsafe {
-                list.list.SetComputeRootSignature(&worker.root);
-                list.list.SetPipelineState(&worker.pso);
-                list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
-                list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+                list.list().SetComputeRootSignature(&worker.root);
+                list.list().SetPipelineState(&worker.pso);
+                list.list().SetComputeRootUnorderedAccessView(0, hits_gpu);
+                list.list().ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
             }
             list.close();
             assert_eq!(host.log_messages(), None, "the debug layer found an error");
@@ -2635,10 +2635,10 @@ void main() {
         let scratch = bound(&list, (&small, 0), None, (KIND_DISPATCH, STRIDE, 1)).unwrap();
         // SAFETY: as above.
         unsafe {
-            list.list.SetComputeRootSignature(&worker.root);
-            list.list.SetPipelineState(&worker.pso);
-            list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
-            list.list.ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
+            list.list().SetComputeRootSignature(&worker.root);
+            list.list().SetPipelineState(&worker.pso);
+            list.list().SetComputeRootUnorderedAccessView(0, hits_gpu);
+            list.list().ExecuteIndirect(&signature, 1, &scratch, 0, None, 0);
         }
         list.close();
         assert_eq!(host.log_messages(), None, "the debug layer found an error");
@@ -2692,9 +2692,9 @@ void main() {
         // SAFETY: an open list; `src` was read by the clamp (promoted to a
         // shader read), `patch` is common; both live until the list has run.
         unsafe {
-            list.list.ResourceBarrier(&[transition(&src, read, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.list.CopyBufferRegion(&src, u64::from(STEP), &patch, 0, 12);
-            list.list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
+            list.barrier(&[transition(&src, read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            list.list().CopyBufferRegion(&src, u64::from(STEP), &patch, 0, 12);
+            list.barrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, read)]);
         }
         let at = u64::from(STEP);
         assert!(check_hit(&list, (&src, at), (KIND_DISPATCH, STEP), &scratch, at));
@@ -2863,12 +2863,12 @@ void main() {
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {
-                    list.list.SetComputeRootSignature(&worker.root);
-                    list.list.SetPipelineState(&worker.pso);
-                    list.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    list.list().SetComputeRootSignature(&worker.root);
+                    list.list().SetPipelineState(&worker.pso);
+                    list.list().SetComputeRootUnorderedAccessView(0, hits_gpu);
                     for i in 0..groups.len() as u64 {
                         let at = i * u64::from(STEP);
-                        list.list.ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
+                        list.list().ExecuteIndirect(&signature, 1, &scratch, at, None, 0);
                     }
                 }
             }

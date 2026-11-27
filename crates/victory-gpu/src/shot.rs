@@ -396,7 +396,7 @@ pub(crate) fn stamp(list: &crate::host::HostList) {
     let (base, used, of) = *block;
     let end = |slot: u32| {
         // SAFETY: an open list and a place of our heap.
-        unsafe { list.list.EndQuery(&clock.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot) };
+        unsafe { list.list().EndQuery(&clock.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot) };
     };
     let slot = if used == 0 || of != id {
         let Some(base) = take_block() else { return };
@@ -405,7 +405,7 @@ pub(crate) fn stamp(list: &crate::host::HostList) {
     } else if used == BLOCK - 1 {
         // The block's last place ends it; the command opens the next.
         end(base + used);
-        resolve(&list.list, clock, id, base, BLOCK);
+        resolve(&list.list(), clock, id, base, BLOCK);
         let Some(next) = take_block() else {
             *block = (0, 0, 0);
             return;
@@ -433,8 +433,8 @@ pub(crate) fn close(list: &crate::host::HostList) {
     };
     // SAFETY: an open list and a place of our heap (a block always keeps
     // its last place for this).
-    unsafe { list.list.EndQuery(&clock.heap, D3D12_QUERY_TYPE_TIMESTAMP, base + used) };
-    resolve(&list.list, clock, of, base, used + 1);
+    unsafe { list.list().EndQuery(&clock.heap, D3D12_QUERY_TYPE_TIMESTAMP, base + used) };
+    resolve(&list.list(), clock, of, base, used + 1);
 }
 
 /// A list of the layer's own (the one that runs before a title list, the

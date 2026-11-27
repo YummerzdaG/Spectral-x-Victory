@@ -571,7 +571,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             D3D12_RESOURCE_STATES(state as i32),
         );
         // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        unsafe { list.barrier(&[barrier]) };
         before
     });
     if !new_source && before.is_none() {
@@ -605,19 +605,19 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
+            list.list()
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
+            list.list()
                 .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
+        list.list()
             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
     list.keep(&through.buffer);
@@ -1166,7 +1166,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
         // the layer sets none for the title).
         unsafe {
             data.cast::<u64>().write_unaligned(0);
-            list.list.SetPredication(buffer, *at, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
+            list.list().SetPredication(buffer, *at, D3D12_PREDICATION_OP_NOT_EQUAL_ZERO);
         }
     }
     if matches!(after_copy, 1 | 2) {
@@ -1265,11 +1265,11 @@ pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resou
             },
         };
         // SAFETY: an open list; both locations name live resources.
-        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
     if word.is_some() {
         // SAFETY: an open list; what follows is the title's own again.
-        unsafe { list.list.SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
+        unsafe { list.list().SetPredication(None::<&ID3D12Resource>, 0, D3D12_PREDICATION_OP_EQUAL_ZERO) };
     }
     // When the list is submitted, its copy takes what the staging buffer
     // holds by then: noted before the check below, which sets `dirty`
@@ -1364,7 +1364,7 @@ pub(crate) fn upload_once_more(list: &HostList, resource: This, texture: &ID3D12
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
     };
     // SAFETY: an open list; both locations name live resources.
-    unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+    unsafe { list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     AFTER_COPY[3].fetch_add(1, Relaxed);
     list.defer_texture(staging);
 }
@@ -1456,7 +1456,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.list().CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
     // A new level without its zeros gets no tiles from this list: the
