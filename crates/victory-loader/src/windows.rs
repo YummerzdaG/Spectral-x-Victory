@@ -86,7 +86,14 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // The title's own executable only (its DLLs are other builds).
         // SAFETY: just mapped, and no title code has run.
         for what in unsafe { crate::hooks::apply_asked(loaded.base(), &prepared.original_hash) } {
-            tracing::warn!(what, "title code patched ({} / {})", crate::hooks::SERIES_S_QUALITY_ENV, crate::hooks::OWN_UPSCALER_ENV);
+            tracing::warn!(
+                what,
+                "title code patched (an opt-in switch: {} / {} / {} / {})",
+                crate::hooks::SERIES_S_QUALITY_ENV,
+                crate::hooks::OWN_UPSCALER_ENV,
+                crate::hooks::RENDER_SCALE_ENV,
+                crate::hooks::OUTPUT_ENV
+            );
         }
     }
     tracing::info!(
