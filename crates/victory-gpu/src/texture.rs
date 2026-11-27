@@ -428,6 +428,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 ///
 /// What changes for the picture: a texture that arrives while the runtime
 /// is remapping may show a frame later. It never shows partly read.
+/// `VICTORY_DETILE_PARTIAL=1` (off by default): fx #1392's fallback in
+/// [`refresh_unlocked_with`]. A never-filled texture whose memory is
+/// partly mapped when a no-wait refresh misses has its mapped pages detiled
+/// and the rest zeroed, instead of being looked at again at its next
+/// refresh. Off since c36's boat run drew a whole face as coloured blocks
+/// (c36boaton f1600 / f1900): pages mapped but never filled, detiled, look
+/// like that; not proven, kept apart until it is.
+fn detile_partial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DETILE_PARTIAL").is_some_and(|v| v == "1"))
+}
+
 fn no_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_NO_WAIT").is_some_and(|v| v == "1"))
@@ -1311,7 +1323,7 @@ impl Staging {
     /// of staying all zeros; otherwise nothing is taken and the texture is
     /// looked at again at its next refresh. Returns the bytes read.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
-        refresh_unlocked_with(self.memory, last, size, |bytes| self.detile(bytes))
+        refresh_unlocked_with(self.memory, last, size, detile_partial(), |bytes| self.detile(bytes))
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
@@ -1718,6 +1730,7 @@ fn refresh_unlocked_with(
     memory: *const u8,
     last: &mut Last,
     size: usize,
+    partial: bool,
     detile: impl FnOnce(&[u8]),
 ) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1733,7 +1746,7 @@ fn refresh_unlocked_with(
         // If the staging buffer was never filled, a partly mapped streamed
         // texture would otherwise stay all zeros forever when `no_wait()`
         // misses the remap lock. Read mapped pages via `copy_mapped` instead.
-        if last.hash.is_none() {
+        if partial && last.hash.is_none() {
             crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
             if read.iter().any(|&b| b != 0) {
                 last.hash = Some(blake3::hash(read));
@@ -1809,7 +1822,7 @@ mod title_memory_tests {
 
             let mut last = super::Last { asked: 7, ..Default::default() };
             let mut detiled = Vec::new();
-            let read = super::refresh_unlocked_with(base, &mut last, SIZE, |bytes| {
+            let read = super::refresh_unlocked_with(base, &mut last, SIZE, true, |bytes| {
                 detiled = bytes.to_vec();
             });
             assert_eq!(read, SIZE);
@@ -1821,7 +1834,7 @@ mod title_memory_tests {
 
             // Once filled, a failed `read_into` does not overwrite the staging buffer.
             let mut detiled_again = false;
-            let read2 = super::refresh_unlocked_with(base, &mut last, SIZE, |_| {
+            let read2 = super::refresh_unlocked_with(base, &mut last, SIZE, true, |_| {
                 detiled_again = true;
             });
             assert_eq!(read2, 0);
