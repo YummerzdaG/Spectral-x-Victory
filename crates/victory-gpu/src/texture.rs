@@ -1436,6 +1436,8 @@ impl Staging {
             return with_read(size, |read| {
                 // SAFETY: as below; only the copy happens under `_mapped`.
                 unsafe { std::ptr::copy_nonoverlapping(self.memory, read.as_mut_ptr(), size) };
+                // (`VICTORY_SOFT_VIEWS=verify`: what of it would have come from the books is compared with them.)
+                crate::watch::soft_verify(start, size);
                 drop(_mapped);
                 let hash = digest(read);
                 #[cfg(feature = "diagnostics")]
@@ -1456,6 +1458,9 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        // (`VICTORY_SOFT_VIEWS=verify`: this read in place is the one `copies` takes from the books, for a
+        // texture in the card's views of the pool; what the books would have read is compared with it.)
+        crate::watch::soft_verify(start, size);
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
