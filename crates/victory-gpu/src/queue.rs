@@ -500,10 +500,37 @@ pub(crate) fn behind() -> bool {
 #[cfg(windows)]
 static WORK: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
+/// [`wake`]s so far, and the count [`worker`] took for the last pass it finished. While they differ, our thread has
+/// parts free to run that it has not sent yet: the waits for table slots count them as slots coming back
+/// ([`sends_coming`]).
+#[cfg(windows)]
+static WOKEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static LOOKED: AtomicU64 = AtomicU64::new(0);
+/// [`worker`] runs: without it nothing looks at what is woken.
+#[cfg(windows)]
+static WORKER_ON: AtomicBool = AtomicBool::new(false);
+
 #[cfg(windows)]
 fn wake() {
+    WOKEN.fetch_add(1, Ordering::Release);
     *lock(&WORK.0) = true;
     WORK.1.notify_one();
+}
+
+/// Whether our thread ([`behind`]) is about to send parts: it was woken and has not finished the pass that looked.
+/// Parts it looked at and left in a line, behind a wait not met, are not counted: that wait may be for a fence the
+/// very list asking for slots would signal (`face\DESIGN_table_room.md` 10.3).
+#[cfg(windows)]
+pub(crate) fn sends_coming() -> bool {
+    WORKER_ON.load(Ordering::Acquire) && WOKEN.load(Ordering::Acquire) != LOOKED.load(Ordering::Acquire)
+}
+
+/// Whether this thread is sending what queues hold ([`release_held_now`]): it must not wait for slots that only
+/// what it sends would give back.
+#[cfg(windows)]
+pub(crate) fn sending_here() -> bool {
+    RELEASING_HERE.get()
 }
 
 /// The thread of [`behind`]: runs what queues hold as far as it is free
@@ -511,14 +538,17 @@ fn wake() {
 #[cfg(windows)]
 fn worker() {
     crate::framelog::keep_on_fast_cores("victory-submit");
+    WORKER_ON.store(true, Ordering::Release);
     loop {
-        {
+        // The wakes this pass answers: taken with the flag, so that a wake after it is another pass's.
+        let woken = {
             let mut work = lock(&WORK.0);
             while !*work {
                 work = WORK.1.wait(work).unwrap_or_else(|e| e.into_inner());
             }
             *work = false;
-        }
+            WOKEN.load(Ordering::Acquire)
+        };
         let started = std::time::Instant::now();
         let (user, kernel) = crate::framelog::thread_times();
         if crate::framelog::on() {
@@ -528,6 +558,7 @@ fn worker() {
             }
         }
         release_held_now(false);
+        LOOKED.store(woken, Ordering::Release);
         let (user_now, kernel_now) = crate::framelog::thread_times();
         crate::framelog::add(crate::framelog::T::WorkerUs, started.elapsed().as_micros() as u64);
         crate::framelog::add(crate::framelog::T::WorkerUserUs, user_now.saturating_sub(user));
@@ -1601,6 +1632,16 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn woken_parts_count_as_coming_only_with_a_worker_to_send_them() {
+        // No worker thread in a test (`VICTORY_ASYNC_SUBMIT` unset): whatever was woken, nothing is coming, so a
+        // wait for table slots never stands on it.
+        wake();
+        assert!(!sends_coming());
+        assert!(!sending_here());
+    }
 
     #[cfg(windows)]
     #[test]
