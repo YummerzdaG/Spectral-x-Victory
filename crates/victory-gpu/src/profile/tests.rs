@@ -451,6 +451,7 @@ fn the_walk_in_the_copy_is_the_systems_walk() {
     let (got, _) = sampler.capture(0).expect("the thread is looked at");
     let (frames, whole, used) = sampler.walk(0, got);
     assert!(used > 64 && used <= got, "{used} of {got} bytes");
+    assert_eq!(sampler.refused, 0, "a frame of a real stack did not fit");
     let walked: Vec<u64> = sampler.frames[..frames].to_vec();
     go.send(()).unwrap();
     running.join().unwrap();
@@ -469,6 +470,653 @@ fn the_walk_in_the_copy_is_the_systems_walk() {
         &callers[..],
         "ours {walked:x?}, the system's {own:x?}"
     );
+}
+
+/// A word that is no address. Given back by the unwinder as a return
+/// address it says which word of the copy that was (its low bits), and
+/// anything read through one faults.
+const TAG: u64 = 0x5a5a_0000_0000_0000;
+/// A register that points nowhere.
+const NOWHERE: u64 = 0x6b6b_0000_dead_0000;
+
+/// Unwind data of the pretended functions, by where it lies in their
+/// ground: a frame of 40 bytes; the same with `rbp` as the frame register,
+/// set 8 bytes into the function; the same, set 240 bytes in; no frame at
+/// all; a frame that begins with a push of the stack pointer; a frame of 40
+/// bytes with `rbp` saved 3 MiB above it.
+const FRAME_40: u32 = 0x100;
+const FRAME_RBP: u32 = 0x110;
+const FRAME_RBP_LATE: u32 = 0x120;
+const NO_FRAME: u32 = 0x130;
+const PUSHES_RSP: u32 = 0x140;
+const SAVES_FAR: u32 = 0x150;
+
+fn put(at: u64, bytes: &[u8]) {
+    // SAFETY: the callers' ground.
+    unsafe { (at as *mut u8).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
+}
+
+/// Ground for pretended functions: a page with their unwind data, `pages`
+/// pages for their code after it, and then a page that cannot be read.
+fn ground(pages: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+    // SAFETY: fresh address space, kept for the process's life, and all
+    // but its last page committed.
+    let ground = unsafe {
+        let all = VirtualAlloc(null(), (pages + 2) << 12, MEM_RESERVE, PAGE_NOACCESS);
+        assert!(!all.is_null());
+        VirtualAlloc(all, (pages + 1) << 12, MEM_COMMIT, PAGE_READWRITE) as u64
+    };
+    assert!(ground != 0);
+    let data = |at: u32, bytes: &[u8]| put(ground + u64::from(at), bytes);
+    data(FRAME_40, &[0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00]);
+    data(FRAME_RBP, &[0x01, 0x08, 0x02, 0x05, 0x08, 0x03, 0x04, 0x42]);
+    data(
+        FRAME_RBP_LATE,
+        &[0x01, 0xf0, 0x02, 0x05, 0xf0, 0x03, 0x04, 0x42],
+    );
+    data(NO_FRAME, &[0x01, 0x00, 0x00, 0x00]);
+    data(
+        PUSHES_RSP,
+        &[0x01, 0x01, 0x01, 0x00, 0x01, 0x40, 0x00, 0x00],
+    );
+    data(
+        SAVES_FAR,
+        &[
+            0x01, 0x04, 0x04, 0x00, 0x04, 0x55, 0x00, 0x00, 0x30, 0x00, 0x04, 0x42,
+        ],
+    );
+    ground
+}
+
+/// Fills the first `got` bytes of the sampler's copy with [`TAG`]s, as the
+/// copy of a stack whose stack pointer is a multiple of 16: where that
+/// stack begins and ends in the copy, and where the zeroes after it end.
+fn tagged(sampler: &mut Sampler, got: usize) -> (usize, usize, usize) {
+    for word in 0..got / 8 {
+        // SAFETY: inside the copy.
+        unsafe {
+            sampler
+                .copy
+                .cast::<u64>()
+                .add(word)
+                .write(TAG + word as u64)
+        };
+    }
+    sampler.dirty = sampler.dirty.max(got);
+    let start = sampler.copy as usize;
+    (start, start + got, start + sampler.room)
+}
+
+/// Every general register but the stack pointer.
+fn registers(context: &mut CONTEXT) -> [&mut u64; 15] {
+    [
+        &mut context.Rax,
+        &mut context.Rcx,
+        &mut context.Rdx,
+        &mut context.Rbx,
+        &mut context.Rbp,
+        &mut context.Rsi,
+        &mut context.Rdi,
+        &mut context.R8,
+        &mut context.R9,
+        &mut context.R10,
+        &mut context.R11,
+        &mut context.R12,
+        &mut context.R13,
+        &mut context.R14,
+        &mut context.R15,
+    ]
+}
+
+/// A thread standing `lead` bytes into a pretended function of `ground`
+/// with the unwind data `info`. The function goes on with `code`, of which
+/// `own` bytes are the function's: the rest lies after its end.
+#[derive(Clone, Copy)]
+struct Stand<'a> {
+    ground: u64,
+    info: u32,
+    lead: usize,
+    code: &'a [u8],
+    own: usize,
+    rsp: usize,
+    rbp: u64,
+}
+
+impl Stand<'_> {
+    /// Writes the function and the thread's registers: the function's
+    /// entry. Every register but the stack pointer and `rbp` points
+    /// nowhere.
+    fn set(&self, context: &mut CONTEXT) -> [u32; 3] {
+        let at = self.ground + 0x1000;
+        // SAFETY: the ground's code.
+        unsafe { (at as *mut u8).write_bytes(0x90, self.lead) };
+        put(at + self.lead as u64, self.code);
+        for (n, register) in registers(context).into_iter().enumerate() {
+            *register = NOWHERE + n as u64;
+        }
+        context.Rsp = self.rsp as u64;
+        context.Rbp = self.rbp;
+        context.Rip = at + self.lead as u64;
+        [0x1000, 0x1000 + (self.lead + self.own) as u32, self.info]
+    }
+
+    /// Whether the walk takes the step.
+    fn fits(&self, context: &mut CONTEXT, (start, end, limit): (usize, usize, usize)) -> bool {
+        let entry = self.set(context);
+        // SAFETY: the pretended function's entry, in its ground.
+        unsafe { frame_fits(self.ground, &entry, context, start, end, limit) }
+    }
+}
+
+/// What the walk lets the unwinder do where a thread stands at a
+/// function's last instructions, which the unwinder runs itself.
+///
+/// First the cases by name: the one that was caught (in rpcrt4, the second
+/// byte of a `pop r12` reads as `pop rsp`, and the `ret` behind the `pop`s
+/// has a function entry of its own: the walk took the bytes past its entry
+/// for nothing, the unwinder read them) and its kin. Then the unwinder as
+/// the judge: function ends of every shape, and whatever step the walk
+/// takes is run and must have taken its return address from the copy. A
+/// step that reads elsewhere ends the test with an access violation: the
+/// copy's words are no addresses, and nothing can be read for two
+/// gigabytes around it.
+#[test]
+fn a_function_end_is_stepped_through_only_inside_the_copy() {
+    let (image, wide) = (ground(1), ground(2));
+    let mut sampler = Sampler::new(config(1000));
+    let got = 0x1000;
+    let bounds @ (start, end, limit) = tagged(&mut sampler, got);
+    let (mid, inside) = (start + 0x200, (start + 0x400) as u64);
+    // SAFETY: a zeroed CONTEXT is valid.
+    let mut context = Box::new(Aligned(unsafe { std::mem::zeroed() }));
+    let context = &mut context.0;
+    let plain = Stand {
+        ground: image,
+        info: FRAME_40,
+        lead: 16,
+        code: &[],
+        own: 0,
+        rsp: mid,
+        rbp: inside,
+    };
+    let mut many = vec![0x5b; 65];
+    many.push(0xc3);
+    let cases = [
+        (
+            "pop rsp; pop rdi; pop rbx, and the ret after the function's entry",
+            false,
+            Stand {
+                code: &[0x5c, 0x5f, 0x5b, 0xc3],
+                own: 3,
+                ..plain
+            },
+        ),
+        (
+            "the same inside one entry",
+            false,
+            Stand {
+                code: &[0x5c, 0x5f, 0x5b, 0xc3],
+                own: 4,
+                ..plain
+            },
+        ),
+        (
+            "pop r12; pop rdi; pop rbx, and the ret after the function's entry",
+            true,
+            Stand {
+                code: &[0x41, 0x5c, 0x5f, 0x5b, 0xc3],
+                own: 4,
+                ..plain
+            },
+        ),
+        (
+            "add rsp, 1 GiB, and the ret after the function's entry",
+            false,
+            Stand {
+                code: &[0x48, 0x81, 0xc4, 0, 0, 0, 0x40, 0xc3],
+                own: 7,
+                ..plain
+            },
+        ),
+        (
+            "add rsp, -128 at the copy's first word; pop rbx; a return behind a prefix",
+            false,
+            Stand {
+                code: &[0x48, 0x83, 0xc4, 0x80, 0x5b, 0xf2, 0xc3, 0xcc],
+                own: 7,
+                rsp: start,
+                ..plain
+            },
+        ),
+        (
+            "pop rsp; a return behind a prefix",
+            false,
+            Stand {
+                code: &[0x5c, 0xf2, 0xc3, 0xcc],
+                own: 3,
+                ..plain
+            },
+        ),
+        (
+            "lea rsp, [rbp + 16] with rbp nowhere and not yet the frame register; ret after the entry",
+            false,
+            Stand {
+                info: FRAME_RBP_LATE,
+                code: &[0x48, 0x8d, 0x65, 0x10, 0xc3],
+                own: 4,
+                rbp: NOWHERE,
+                ..plain
+            },
+        ),
+        (
+            "lea rsp, [rbp] with rbp eight bytes below the end of all addresses; ret",
+            false,
+            Stand {
+                info: FRAME_RBP_LATE,
+                code: &[0x48, 0x8d, 0x65, 0x00, 0xc3, 0xcc],
+                own: 5,
+                rbp: u64::MAX - 7,
+                ..plain
+            },
+        ),
+        (
+            "add rsp, 8; pop rbx; ret, in the middle of the copy",
+            true,
+            Stand {
+                code: &[0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3],
+                own: 6,
+                ..plain
+            },
+        ),
+        (
+            "the same at the copy's last word",
+            false,
+            Stand {
+                code: &[0x48, 0x83, 0xc4, 0x08, 0x5b, 0xc3],
+                own: 6,
+                rsp: end - 8,
+                ..plain
+            },
+        ),
+        (
+            "65 pops; ret",
+            false,
+            Stand {
+                code: &many,
+                own: 66,
+                ..plain
+            },
+        ),
+        (
+            "pop rbx; ret as the last bytes before a page that cannot be read",
+            false,
+            Stand {
+                lead: 0x1000 - 2,
+                code: &[0x5b, 0xc3],
+                own: 2,
+                ..plain
+            },
+        ),
+        (
+            "pop rbx as a page's last byte, the ret on the next page, which can be read",
+            true,
+            Stand {
+                ground: wide,
+                lead: 0x1000 - 1,
+                code: &[0x5b, 0xc3, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc],
+                own: 1,
+                ..plain
+            },
+        ),
+        (
+            "unwind data that pushes the stack pointer",
+            false,
+            Stand {
+                info: PUSHES_RSP,
+                code: &[0x90, 0x90, 0xcc],
+                own: 2,
+                ..plain
+            },
+        ),
+        (
+            "unwind data that saves a register 3 MiB above the frame",
+            false,
+            Stand {
+                info: SAVES_FAR,
+                code: &[0x90, 0x90, 0xcc],
+                own: 2,
+                ..plain
+            },
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, expect, stand) in &cases {
+        // A sum that leaves the address space panics in a test build.
+        let fits =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stand.fits(context, bounds)));
+        if fits.as_ref().ok() != Some(expect) {
+            wrong.push(format!("{what}: {fits:?}, should be {expect}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+
+    // The unwinder as the judge.
+    let step = |stand: &Stand, context: &mut CONTEXT| -> Option<u64> {
+        let entry = stand.set(context);
+        // SAFETY: the pretended function's entry, in its ground.
+        if !unsafe { frame_fits(stand.ground, &entry, context, start, end, limit) } {
+            return None;
+        }
+        let (mut data, mut frame) = (null_mut(), 0);
+        // SAFETY: the entry and its unwind data are the ground's, the
+        // context is aligned, and what the step reads is in the copy: if
+        // not, this is where the test ends.
+        unsafe {
+            RtlVirtualUnwind(
+                UNW_FLAG_NHANDLER,
+                stand.ground,
+                context.Rip,
+                entry.as_ptr().cast(),
+                context,
+                &mut data,
+                &mut frame,
+                null_mut(),
+            )
+        };
+        let from = context.Rip;
+        // From a word of the copy, or from the zeroes after it.
+        assert!(
+            from == 0 || from & !0xffff == TAG && from - TAG < (got / 8) as u64,
+            "{:02x?} ({} bytes the function's) with unwind data {:#x}, rsp at +{:#x}, rbp {:#x}: \
+             the return address came from {from:#x}",
+            stand.code,
+            stand.own,
+            stand.info,
+            stand.rsp - start,
+            stand.rbp
+        );
+        Some(from)
+    };
+    // Across the page: the unwinder reads the `ret` on the next page, pops
+    // one word and returns through the next.
+    let across = cases
+        .iter()
+        .find(|c| c.2.ground == wide)
+        .expect("the case across a page");
+    assert_eq!(step(&across.2, context), Some(TAG + 0x200 / 8 + 1));
+    let adjusts: [&[u8]; 13] = [
+        &[],
+        &[0x48, 0x83, 0xc4, 0x08],
+        &[0x48, 0x83, 0xc4, 0x80],
+        &[0x48, 0x83, 0xc4, 0x78],
+        &[0x48, 0x81, 0xc4, 0x00, 0x01, 0x00, 0x00],
+        &[0x48, 0x81, 0xc4, 0x00, 0x00, 0x00, 0x40],
+        &[0x48, 0x81, 0xc4, 0x00, 0xf0, 0xff, 0xff],
+        &[0x48, 0x8d, 0x65, 0x10],
+        &[0x48, 0x8d, 0x65, 0xf0],
+        &[0x48, 0x8d, 0xa5, 0x00, 0x01, 0x00, 0x00],
+        &[0x48, 0x8d, 0xa5, 0x00, 0x00, 0x00, 0x40],
+        &[0x49, 0x8d, 0x65, 0x10],
+        &[0x48, 0x8d, 0x66, 0x10],
+    ];
+    let pops: [&[u8]; 8] = [
+        &[],
+        &[0x5b],
+        &[0x5d, 0x5b],
+        &[0x41, 0x5c],
+        &[0x5c],
+        &[0x41, 0x5c, 0x5c],
+        &[0x44, 0x5c],
+        &[0x5f, 0x5c, 0x5b],
+    ];
+    let leaves: [&[u8]; 10] = [
+        &[0xc3],
+        &[0xc2, 0x08, 0x00],
+        &[0xf3, 0xc3],
+        &[0xf2, 0xc3],
+        &[0xeb, 0x40],
+        &[0xe9, 0x00, 0x10, 0x00, 0x00],
+        &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00],
+        &[0x48, 0xff, 0xe0],
+        &[0x90],
+        &[0xcc],
+    ];
+    let (mut taken, mut refused) = (0u64, 0u64);
+    let mut code = Vec::new();
+    for info in [FRAME_40, FRAME_RBP, FRAME_RBP_LATE] {
+        for (adjust, pop, leave) in adjusts
+            .iter()
+            .flat_map(|a| pops.iter().map(move |p| (a, p)))
+            .flat_map(|(a, p)| leaves.iter().map(move |l| (a, p, l)))
+        {
+            code.clear();
+            code.extend_from_slice(adjust);
+            code.extend_from_slice(pop);
+            let before = code.len();
+            code.extend_from_slice(leave);
+            let whole = code.len();
+            code.extend_from_slice(&[0xcc; 8]);
+            // The function ends after the leaving instruction, before it,
+            // or one byte in.
+            for own in [whole, before, 1] {
+                if own == 0 {
+                    continue;
+                }
+                for rsp in [start, mid, end - 8] {
+                    for rbp in [inside, NOWHERE, end as u64] {
+                        let stand = Stand {
+                            ground: image,
+                            info,
+                            lead: 16,
+                            code: &code,
+                            own,
+                            rsp,
+                            rbp,
+                        };
+                        match step(&stand, context) {
+                            Some(_) => taken += 1,
+                            None => refused += 1,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("{taken} function ends stepped through by the unwinder, {refused} refused");
+    assert!(taken > 10_000 && refused > 10_000, "{taken} {refused}");
+}
+
+/// The game's shape of it. A thread stands in code without unwind data (the
+/// title's is such): the walk takes the first word of its stack for its
+/// return address, and that word is none. Here it points into the last
+/// instructions of a function whose `ret` has an entry of its own (the
+/// system's modules and the graphics driver have such functions), one
+/// byte into a `pop r12`: the walk ends there, counted, and the unwinder is
+/// not let at the stack.
+#[test]
+fn a_guessed_return_address_at_a_function_end_ends_the_walk() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RtlAddFunctionTable, RtlDeleteFunctionTable,
+    };
+    let image = ground(1);
+    // Sixteen bytes of nothing, then pop r12; pop rdi; pop rbx | ret.
+    put(image + 0x1000, &[0x90; 16]);
+    put(image + 0x1010, &[0x41, 0x5c, 0x5f, 0x5b, 0xc3]);
+    let table = (image + 0x800) as *mut [u32; 3];
+    // SAFETY: two entries' room in the ground's first page; the system is
+    // told of them, and they stay until it is told otherwise below.
+    unsafe {
+        table.write([0x1000, 0x1014, FRAME_40]);
+        table.add(1).write([0x1014, 0x1015, NO_FRAME]);
+        assert!(RtlAddFunctionTable(table.cast(), 2, image));
+    }
+    let mut sampler = Sampler::new(config(1000));
+    // SAFETY: a plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    // A thread entry is all the walk needs; this one is never suspended.
+    sampler.follow(me, Role::Busy, null_mut(), None);
+    let got = 1024;
+    let (start, end, limit) = tagged(&mut sampler, got);
+    // A pretended stack, and code the system knows no function for.
+    let (lo, title) = (0x7000_1234_5000u64, image + 0x1800);
+    let stands = |sampler: &mut Sampler, guessed: u64| {
+        // SAFETY: the copy's first word.
+        unsafe { sampler.copy.cast::<u64>().write(guessed) };
+        let context = &mut sampler.context.0;
+        for (n, register) in registers(context).into_iter().enumerate() {
+            *register = NOWHERE + n as u64;
+        }
+        context.Rsp = lo;
+        context.Rip = title;
+    };
+    // What the walk asks before it lets the unwinder step, by itself first:
+    // where the check says yes to this frame, the unwinder pops the stack
+    // pointer from a word of the stack and reads through it.
+    stands(&mut sampler, image + 0x1011);
+    let mut second = Aligned(sampler.context.0);
+    second.0.Rip = image + 0x1011;
+    second.0.Rsp = (start + 8) as u64;
+    // SAFETY: the function's entry, as the system would look it up.
+    let fits = unsafe { frame_fits(image, table, &second.0, start, end, limit) };
+    assert!(
+        !fits,
+        "a pop of the stack pointer before a ret after the function's entry"
+    );
+    let (frames, whole, _) = sampler.walk(0, got);
+    assert_eq!((frames, whole, sampler.refused), (2, false, 1));
+    assert_eq!(sampler.frames[..2], [title, image + 0x1010]);
+    // The instruction's first byte is a function end like any other: three
+    // words popped, and the return address behind them (none: the stack's
+    // last frame).
+    stands(&mut sampler, image + 0x1010);
+    // SAFETY: the copy's fifth word.
+    unsafe { sampler.copy.cast::<u64>().add(4).write(0) };
+    let (frames, whole, used) = sampler.walk(0, got);
+    assert_eq!(
+        (frames, whole, sampler.refused),
+        (2, true, 1),
+        "{used} bytes"
+    );
+    // SAFETY: the table registered above.
+    unsafe { RtlDeleteFunctionTable(table.cast()) };
+}
+
+/// The function table of the module loaded at `base`: (start, end, unwind
+/// data) of each of its functions, as offsets from `base`.
+fn functions_of(base: u64) -> &'static [[u32; 3]] {
+    // SAFETY: the headers of a module that is loaded, and the table of
+    // functions they name.
+    unsafe {
+        let pe = base + u64::from(((base + 0x3c) as *const u32).read_unaligned());
+        let (kind, tables) = (
+            ((pe + 0x18) as *const u16).read_unaligned(),
+            ((pe + 0x84) as *const u32).read_unaligned(),
+        );
+        if kind != 0x20b || tables < 4 {
+            return &[];
+        }
+        let [at, size] = ((pe + 0x88 + 3 * 8) as *const [u32; 2]).read_unaligned();
+        if at == 0 || !at.is_multiple_of(4) {
+            return &[];
+        }
+        std::slice::from_raw_parts(
+            (base + u64::from(at)) as *const [u32; 3],
+            size as usize / 12,
+        )
+    }
+}
+
+/// The walk from each of the last bytes of the loaded modules' functions,
+/// where the unwinder runs the instructions it finds: at every function
+/// whose end is followed by what the unwinder takes for the end of one (a
+/// return, a jump, a prefix of one; the case that was caught is a `ret`
+/// with a function entry of its own), and at every 97th of the others
+/// (`VICTORY_PROFILE_TEST_ENDS=all`: at all of them). The stack's words
+/// are no addresses, the registers point nowhere, into the stack or at its
+/// last word: a step that reads through any of them ends the test with an
+/// access violation.
+#[test]
+fn the_loaded_modules_function_ends_are_walked_without_a_fault() {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW,
+    };
+    let mut symbols = Symbols::new(false);
+    symbols.refresh();
+    let modules: Vec<u64> = symbols.modules.iter().map(|m| m.base).collect();
+    assert!(modules.len() > 3);
+    let mut sampler = Sampler::new(config(1000));
+    // SAFETY: a plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    // A thread entry is all the walk needs; this one is never suspended.
+    sampler.follow(me, Role::Busy, null_mut(), None);
+    let got = 2048;
+    tagged(&mut sampler, got);
+    let lo = 0x7000_1234_5000u64;
+    let all = std::env::var("VICTORY_PROFILE_TEST_ENDS").is_ok_and(|v| v == "all");
+    let (mut walks, mut ends, mut returns, mut held) = (0u64, 0u64, 0u64, 0u64);
+    for &base in &modules {
+        // Held while its code is read: its last user may be letting go of it.
+        let mut module = null_mut();
+        // SAFETY: asks for the module at an address; the handle is ours
+        // to give back.
+        let found = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                base as *const u16,
+                &mut module,
+            )
+        };
+        if found == 0 {
+            continue;
+        }
+        held += 1;
+        for (n, &[begin, end, _]) in functions_of(base).iter().enumerate() {
+            let after = base + u64::from(end);
+            if end <= begin
+                || (after - 1) >> 12 != (after + 3) >> 12
+                    && !(executable(after) && executable(after + 3))
+            {
+                continue;
+            }
+            // SAFETY: code of a module held loaded, on the page of the
+            // function's last byte or on one just asked about.
+            let next = unsafe { (after as *const [u8; 2]).read_unaligned() };
+            let leaves = matches!(next[0], 0xc3 | 0xc2 | 0xf2 | 0xf3 | 0xeb | 0xe9 | 0xff)
+                || next[0] & 0xf0 == 0x40 && next[1] == 0xff;
+            if !(all || leaves || n.is_multiple_of(97)) || !executable(after - 1) {
+                continue;
+            }
+            ends += 1;
+            returns += u64::from(matches!(next[0], 0xc3 | 0xc2));
+            for back in 1..=u64::from((end - begin).min(16)) {
+                for kind in 0..3u64 {
+                    let context = &mut sampler.context.0;
+                    for (r, register) in registers(context).into_iter().enumerate() {
+                        *register = match kind {
+                            0 => NOWHERE + r as u64,
+                            1 => lo + 0x100 + 8 * r as u64,
+                            _ => lo + got as u64 - 8,
+                        };
+                    }
+                    context.Rsp = lo;
+                    context.Rip = after - back;
+                    let (_, _, used) = sampler.walk(0, got);
+                    assert!(used <= got + 8, "{used} of {got}");
+                    walks += 1;
+                }
+            }
+        }
+        // SAFETY: the handle taken above.
+        unsafe { FreeLibrary(module) };
+    }
+    println!(
+        "{walks} walks from the last bytes of {ends} functions of {held} modules ({returns} of \
+         them end before a return that is not theirs); {} ended at a frame that did not fit",
+        sampler.refused
+    );
+    assert!(walks > 10_000 && returns > 0, "{walks} walks, {returns}");
 }
 
 #[test]
