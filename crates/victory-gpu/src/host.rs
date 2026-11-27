@@ -262,6 +262,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::trim_library();
+    crate::list::let_go_idle_lists();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
@@ -10836,6 +10837,7 @@ impl Meter {
         crate::backreads::line(frames);
         crate::shadow::placed_line();
         crate::lazy::line();
+        crate::list::pool_line();
         if let Some(host) = host() {
             host.drain_messages();
         }
