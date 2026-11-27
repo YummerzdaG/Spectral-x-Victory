@@ -659,9 +659,11 @@ impl State {
 /// for that slot and record in this frame and the slot still shows the record. The memo is emptied when the
 /// buffer tables change (`crate::shadow::tables_count`), a released resource takes views with it
 /// (`crate::descriptor::views_forgotten`), the table of targets changes (`crate::resource::targets_changed`: an
-/// alias may appear) or the frame count moves on. Never remembered, always made ready whole: an entry written
+/// alias may appear) or the frame count moves on, and every hit looks at those counts again (another thread
+/// changes them at any moment). Never remembered, always made ready whole: an entry written
 /// through (its declaration is a step and ends the open segment of gathered records every time), a texture view
-/// with an alias source, an entry without a view, a texture without a host copy.
+/// with an alias source, an entry without a view, a texture without a host copy, and a texture the title fills
+/// whose staging buffer this list does not hold (one another list made goes when that list is reset).
 ///
 /// What a remembered entry's whole path would still do is note a use (`Shadow::used`, the texture's `used`):
 /// those notes are then from its first use in the list, which holds what it uses until its reset.
@@ -857,8 +859,8 @@ pub(crate) fn ready_differed() -> [u64; 6] {
     READY_DIFFERED.get()
 }
 
-/// Tests: what a memo of entries made ready stands on beside its list, now ([`Ready::world`]).
-#[cfg(test)]
+/// What a memo of entries made ready stands on beside its list, now ([`Ready::world`]): the buffer tables'
+/// count, the views forgotten, the targets' count, the frame.
 pub(crate) fn ready_world() -> [u64; 4] {
     [
         crate::shadow::tables_count(),
@@ -4381,12 +4383,7 @@ impl State {
     /// With [`ready_once`], at the start of [`State::tables`]: the memo is emptied if what it stands on beside
     /// the list is not what it was ([`Ready::world`]).
     fn ready_begin(&mut self) {
-        let world = [
-            crate::shadow::tables_count(),
-            crate::descriptor::views_forgotten(),
-            crate::resource::targets_changed(),
-            crate::frame::current(),
-        ];
+        let world = ready_world();
         if self.ready.world != world {
             if !(self.ready.views.is_empty() && self.ready.slots.is_empty()) {
                 ready_count(7);
@@ -4435,7 +4432,14 @@ impl State {
         let key = (record, code, tested);
         ready_count(0);
         let found = self.ready.views.get(&key).copied();
-        let hit = found.filter(|made| made.stamp == if made.texture { list.moved() } else { list.written() });
+        // The list's count as it was, and the world as it was when this call began: another thread makes a
+        // window of title memory at any moment, and the same ask then finds another host copy (the check found
+        // it in the game: a remembered buffer view whose whole path queued a refresh, five times in four
+        // minutes). The counts are looked at again at every hit, as a thread's remembered lookups are
+        // (`crate::shadow` `lookup`).
+        let hit = found
+            .filter(|made| made.stamp == if made.texture { list.moved() } else { list.written() })
+            .filter(|_| ready_world() == self.ready.world);
         match (found, hit) {
             (_, Some(_)) => ready_count(1),
             (None, None) => ready_count(2),
@@ -4532,7 +4536,7 @@ impl State {
         let slot = (handle, record);
         let done = self.ready.slots.get(&slot).is_some_and(|&texture| {
             host.made_from(index, record) && (!texture || host.tabled_read_in(index, crate::frame::current()))
-        });
+        }) && ready_world() == self.ready.world;
         if done {
             ready_count(6);
             if mode == 1 {
@@ -5684,11 +5688,24 @@ fn readable_as(list: &HostList, kind: ResourceType, view: &View) -> Readied {
                     (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
                     _ => 0,
                 };
+                // (With [`ready_once`]) Whether the upload below is the list's first of this texture: it then
+                // leaves the list holding the texture's staging buffer, which cannot go while the list does.
+                let asks = did.remember && ready_once() != 0;
+                let first_here = asks && !list.used_before(*resource);
                 crate::texture::upload_from(list, *resource as This, t, first);
-                // (Remembered only once its upload is settled for the list: a texture whose staging buffer
-                // could not be made yet is asked for again by the next draw.)
-                if did.remember && ready_once() != 0 && !crate::texture::upload_settled(*resource as This, first) {
-                    did.remember = false;
+                // Remembered only once its upload is settled for THIS list: the host wrote the texture, or the
+                // list holds its staging buffer. A staging buffer another list made goes when that list is
+                // reset, and the next draw here must stage the texture again (the check found it in the game:
+                // a remembered texture whose whole path found no staging buffer and could make none); one that
+                // could not be made yet is asked for again by the next draw.
+                if asks {
+                    let held = crate::texture::host_wrote(*resource)
+                        || ((first_here || list.staging_held(*resource))
+                            && crate::texture::upload_settled(*resource as This, first));
+                    if held && first_here {
+                        list.hold_staging(*resource);
+                    }
+                    did.remember = held;
                 }
             }
             // A depth texture shaders also write: what they wrote, first.
