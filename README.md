@@ -27,15 +27,15 @@ proves nothing.
 |---|---|---|---|
 | 2026-11-24 | fxceless/victory-fork a803c87c (our starting point) | first room | 505-525 ms (about 2 fps) |
 | 2026-11-25 | 833a19a3: relay first stage, card memory windows | first room, lit | 255-271 ms (3.7-3.9 fps) |
-| 2026-11-25 | d846151e: fxceless's "run 253" speed set | the cell, world | 111.6 ms (about 9 fps) |
-| 2026-11-26 | 2fe18884: small buffers on the card (fx #1227) | first room | 109.5 -> 92.5 ms |
-| 2026-11-26 | 2547aab9: heap locks (KNOWN_HOLES, HEAP_SYNC_BLOCKS) | first room | 85 -> 67 ms |
-| 2026-11-26 | 6f0e0b35: LOOKUP_CACHE, HEAP_LOCKS, CARD_HASH_WIDE | first room | 65.5 -> 55.8 ms |
-| 2026-11-27 | 98eaeefe (c39): the c39 speed stack | cell / boat | 1.3-4.7 ms faster; long frames ~6 % -> under 1 % |
+| 2026-11-25 | 6612b073: fxceless's "run 253" speed set | the cell, world | 111.6 ms (about 9 fps) |
+| 2026-11-26 | fe289c13: small buffers on the card (fx #1227) | first room | 109.5 -> 92.5 ms |
+| 2026-11-26 | bf26bf1a: heap locks (KNOWN_HOLES, HEAP_SYNC_BLOCKS) | first room | 85 -> 67 ms |
+| 2026-11-26 | 1d9e1401: LOOKUP_CACHE, HEAP_LOCKS, CARD_HASH_WIDE | first room | 65.5 -> 55.8 ms |
+| 2026-11-27 | d7c316ad (c39): the c39 speed stack | cell / boat | 1.3-4.7 ms faster; long frames ~6 % -> under 1 % |
 | 2026-11-27 | GATHER_SEGMENTS, TABLE_ROOM + TABLE_WAIT | cell / house | cell 46.0-46.8 ms, house 58.0 -> 55.3 ms |
-| 2026-11-28 | **a26c225a (this branch)**: the c39e card stack | the opening, in play | 57.0 -> 53.5 ms and 53.2 -> 46.3 ms |
+| 2026-11-28 | **f4526c86 (this branch)**: the c39e card stack | the opening, in play | 57.0 -> 53.5 ms and 53.2 -> 46.3 ms |
 
-Where it stands now (a26c225a with [docs/port/launcher.cmd](docs/port/launcher.cmd)): about **46-47 ms a frame in the cell (about
+Where it stands now (f4526c86 with [docs/port/launcher.cmd](docs/port/launcher.cmd)): about **46-47 ms a frame in the cell (about
 21-22 fps)**, **46-54 ms in the opening's play** and **about 55 ms in the house**. There were no GPU crashes in the
 gate runs. Memory use is about 26-27 GB of private memory in play and 15 GB or more of card memory. The open world is
 heavier: 8,000-11,000 draws a frame and frames of 70-350 ms in its busiest places.
@@ -89,7 +89,7 @@ while it has focus, and Alt-Tab or Esc frees it. Saves, settings and `crashes.lo
 
 ## What still doesn't work
 
-As of 2026-11-28, on a26c225a with the launcher's settings:
+As of 2026-11-28, on f4526c86 with the launcher's settings:
 
 - **Speed.** About 21 fps in play on an RTX 5090 + 9950X3D, below the 25 fps goal. The open world's busiest places
   stutter (70-350 ms frames). The worst frames are the submit thread copying 125-160 MB.

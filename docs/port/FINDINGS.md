@@ -103,7 +103,7 @@ day get no bounced light (too dark, windows over-bright, heavy bloom), and refle
 design where the driver builds the structures on the card and the trace programs use inline ray queries is
 written but not built.
 
-## Known bugs (2026-11-28, a26c225a + the launcher)
+## Known bugs (2026-11-28, f4526c86 + the launcher)
 
 From our runs and the first open-world play sessions:
 

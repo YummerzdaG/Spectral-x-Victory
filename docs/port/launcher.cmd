@@ -1,6 +1,6 @@
 @echo off
 rem ===========================================================================================================
-rem  Launcher template for this fork (the settings it was measured with, 2026-11-28, code commit a26c225a).
+rem  Launcher template for this fork (the settings it was measured with, 2026-11-28, code commit f4526c86).
 rem
 rem  You need your own copy of the game. Nothing of the game is in this repository, and this file does not
 rem  tell you where to get it.
