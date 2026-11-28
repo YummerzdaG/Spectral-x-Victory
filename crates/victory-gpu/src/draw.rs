@@ -355,6 +355,65 @@ pub(crate) fn window_line(frames: f64) {
     );
 }
 
+/// Whether indirect executions of one record (no count buffer) are clamped in batches
+/// (`crate::indirect::batch`; `VICTORY_INDIRECT_BATCH=1` or `2`; off by default, as before:
+/// each on its own, or in windows ([`windows`])).
+///
+/// Ported by hand from codec-d/cool_fox (GPL-3.0), draw.rs `batches` / `State::batched` at
+/// f4b48ad7 (037596241a), in avatarmanz's VIctory-7900XTX line; credit to both. Their notes: a
+/// frame of gameplay has some 4,800 indirect executions and, with the windows, still 2,355
+/// clamps, each a dispatch between two full waits; the replayed frame went 86.1 -> 77.7 ms
+/// with batches, 84.6 -> 75.3 ms with `=2`.
+///
+/// A batch is opened by the first execution after a point where arguments may have changed,
+/// and all executions up to the next such point read theirs from it, each exactly the record it
+/// asks for. Arguments in buffers change by dispatches and by draws whose shaders store to
+/// buffers; those end the batch, so the record an execution reads is clamped after all that was
+/// recorded before it. (Copies into title buffers are done at submission here, before the list
+/// runs, so they end nothing.)
+///
+/// `=2`: a dispatch does not end the batch before the title waits for it (a barrier, a pipeline
+/// sync, a barrier of groups) or draws: what a dispatch writes is not there for a later command
+/// without a wait.
+fn batches() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("VICTORY_INDIRECT_BATCH").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("2") => 2,
+            _ => 0,
+        };
+        if on > 0 {
+            tracing::info!(on, "indirect records clamped in batches (VICTORY_INDIRECT_BATCH, after codec-d/cool_fox)");
+        }
+        on
+    })
+}
+
+/// The records clamped by the pass opened last ([`batches`]).
+struct Batch {
+    table: crate::indirect::batch::Table,
+    scratch: ID3D12Resource,
+    /// Dispatches since, which may have written arguments (`VICTORY_INDIRECT_BATCH=2`).
+    wrote: bool,
+}
+
+/// The host copies arguments were read from last: what a batch opens with, as the executions
+/// after the first may read theirs from another one.
+static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
+
+/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
+fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
+    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+    let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
+    *copies = std::iter::once(first)
+        .chain(&live)
+        .take(crate::indirect::batch::SOURCES)
+        .map(std::sync::Arc::downgrade)
+        .collect();
+    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -388,6 +447,9 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// The records clamped in a batch, if later executions may still read them
+    /// ([`batches`], `VICTORY_INDIRECT_BATCH`).
+    batch: Option<Batch>,
     /// With [`jump_windows`]: the argument buffer (its copy's number), kind
     /// and stride of the last window of several records that a draw read
     /// from, and that window's step.
@@ -415,9 +477,9 @@ pub(crate) struct State {
     /// With `VICTORY_LIST_VIEWS=1`: this recording of the list, numbered on its first table
     /// (0: none yet), for the views it makes once (`crate::descriptor::host::ListViews`).
     recording: u64,
-    /// The dynamic slots the list holds: title heap, first, count; given
+    /// The dynamic slots the list holds: title heap, host heap id, first, count; given
     /// back when the list has run, is reset or released.
-    dynamic: Vec<(usize, u32, u32)>,
+    dynamic: Vec<(usize, u64, u32, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -431,8 +493,8 @@ pub(crate) struct State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        for &(heap, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for &(heap, id, first, n) in &self.dynamic {
+            crate::descriptor::release_dynamic(heap, id, first, n);
         }
     }
 }
@@ -453,8 +515,8 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        for (heap, id, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
         self.root_srv_slots.clear();
@@ -1528,7 +1590,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((key.0, host.id(), index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -1599,7 +1661,7 @@ impl State {
                 let Some(index) = host.dynamic(1) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                self.dynamic.push((key.0, host.id(), index, 1));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -2425,6 +2487,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
         self.window = None;
+        self.buffers_written();
         list.gather_close();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -2754,6 +2817,7 @@ impl State {
         self.window = None;
         if self.may_store() {
             list.gather_close();
+            self.batch = None;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -3018,7 +3082,7 @@ impl State {
             };
             self.fresh_tables.insert(key, first);
             self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3180,6 +3244,7 @@ impl State {
         self.window = None;
         if self.may_store() {
             list.gather_close();
+            self.batch = None;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -3288,6 +3353,7 @@ impl State {
         self.window = None;
         if self.may_store() {
             list.gather_close();
+            self.batch = None;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -3317,6 +3383,59 @@ impl State {
 }
 
 impl State {
+    /// Shaders that can write buffers were recorded: arguments may be others from here on
+    /// (`VICTORY_INDIRECT_BATCH`).
+    fn buffers_written(&mut self) {
+        match &mut self.batch {
+            Some(batch) if batches() == 2 => batch.wrote = true,
+            batch => *batch = None,
+        }
+    }
+
+    /// The title waits for earlier work (a barrier, a pipeline sync): with
+    /// `VICTORY_INDIRECT_BATCH=2` a batch dispatches have written past ends here.
+    pub(crate) fn synced(&mut self) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+            self.batch = None;
+        }
+    }
+
+    /// Where the clamped record of `kind` at `arguments` of the copy `args` is, from the open
+    /// batch or a new one ([`batches`]). `None` if it cannot be clamped in one.
+    fn batched(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        kind: u32,
+    ) -> Option<(ID3D12Resource, u64)> {
+        const BATCH_USE: usize = usize::MAX - 0x78;
+        const DISPATCH: u32 = 2;
+        // Another host list, or this one after its reset.
+        if list.first_use(BATCH_USE) {
+            self.batch = None;
+        }
+        // A draw after dispatches waits for them.
+        if kind != DISPATCH {
+            self.synced();
+        }
+        let (id, offset) = (args.id(), args.offset(arguments));
+        if let Some(b) = &mut self.batch
+            && let Some(at) = b.table.place(id, offset, kind)
+        {
+            crate::indirect::BATCHED.fetch_add(1, Ordering::Relaxed);
+            return Some((b.scratch.clone(), at));
+        }
+        self.batch = None;
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = table.place(id, offset, kind)?;
+        crate::indirect::BATCHED.fetch_add(1, Ordering::Relaxed);
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        Some((scratch, at))
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -3428,7 +3547,15 @@ impl State {
         } else {
             None
         };
-        let windowed = windows()
+        // One record without a count, not in parts: clamped in a batch (`batches`).
+        let batch = if batches() > 0 && max == 1 && count.is_none() && parts.is_none() {
+            args.refresh(list, arguments, len);
+            self.batched(list, &args, arguments, kind)
+        } else {
+            None
+        };
+        let windowed = batch.is_none()
+            && windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()
@@ -3484,6 +3611,7 @@ impl State {
             None
         };
         let (bounded, at) = match (hit, gathered) {
+            _ if batch.is_some() => batch.clone().unwrap_or_else(|| unreachable!()),
             (Some((scratch, at, step)), _) => {
                 // Diagnostics of windows: the record clamped again and
                 // compared (`crate::indirect::window_check`).
@@ -3672,6 +3800,12 @@ impl State {
         };
         if kind == MESH {
             self.mesh_scissor(list, false);
+        }
+        // What it wrote ends the batch (`VICTORY_INDIRECT_BATCH`).
+        if kind == DISPATCH {
+            self.buffers_written();
+        } else if p.stages.iter().any(|stage| stage.translated().stores) {
+            self.batch = None;
         }
         // The scratch buffer stays readable as arguments: the next draw of
         // the window reads it with no barrier, and the next clamp moves it

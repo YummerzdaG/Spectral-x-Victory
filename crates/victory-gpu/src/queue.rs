@@ -605,9 +605,12 @@ fn join_parts() -> bool {
     /// 0 off, 1 on, 2 in turn.
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     let mode = *MODE.get_or_init(|| {
-        let mode = match std::env::var("VICTORY_JOIN_PARTS").as_deref() {
+        let mode = match std::env::var("VICTORY_JOIN_PARTS").as_deref().map(str::trim) {
             Ok("1") => 1,
             Ok("alt") => 2,
+            // A number of parts (codec-d/cool_fox's `VICTORY_JOIN_PARTS=<n>`, its launcher 8):
+            // on, at most that many joined ([`join_most`]).
+            Ok(n) if n.parse::<usize>().is_ok_and(|n| n > 1) => 1,
             _ => 0,
         };
         if mode != 0 {
@@ -634,11 +637,14 @@ fn join_parts() -> bool {
     }
 }
 
-/// The most parts joined into one host submission (`VICTORY_JOIN_MOST`, 4).
+/// The most parts joined into one host submission (`VICTORY_JOIN_MOST`, 4; or
+/// `VICTORY_JOIN_PARTS=<n>` above 1, as codec-d/cool_fox reads it, when `VICTORY_JOIN_MOST`
+/// is unset).
 #[cfg(windows)]
 fn join_most() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("VICTORY_JOIN_MOST").ok().and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or(4))
+    let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
+    *N.get_or_init(|| of("VICTORY_JOIN_MOST").filter(|&n| n >= 1).or(of("VICTORY_JOIN_PARTS").filter(|&n| n > 1)).unwrap_or(4))
 }
 
 /// The most host lists joined into one host submission (`VICTORY_JOIN_LISTS`, 48).
@@ -750,6 +756,13 @@ fn send_joined(joined: &mut Joined) {
             lock(&WAITING).retain(|&w| w != q);
         }
     }
+}
+
+/// This thread never runs the lines from [`before_sync`] (a thread of `crate::list::thin`,
+/// which the line's thread may be waiting for). After codec-d/cool_fox `no_drain_here`.
+#[cfg(windows)]
+pub(crate) fn no_drain_here() {
+    RELEASING_HERE.set(true);
 }
 
 /// Before a submission of ours that is waited for, with [`behind`]: what

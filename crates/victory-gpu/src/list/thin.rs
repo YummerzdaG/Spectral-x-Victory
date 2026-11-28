@@ -322,6 +322,8 @@ fn start() {
     for i in 0..threads {
         let worker = move || {
             crate::framelog::keep_on_fast_cores("victory-list");
+            // (cool_fox f4b48ad7) Never runs the lines: the line's thread may wait for this one.
+            crate::queue::no_drain_here();
             loop {
                 let recording = {
                     let mut ready = held(&READY);

@@ -1011,6 +1011,9 @@ mod tests {
     }
 }
 
+/// The batches of clamped records in one scratch buffer ([`HostList::batch_place`]).
+const BATCHES: u32 = 8;
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
@@ -1046,6 +1049,9 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Scratch buffers of the batched clamps (`crate::indirect::batch`,
+    /// `VICTORY_INDIRECT_BATCH`), and how many batches of this recording have a place in them.
+    batch_args: Mutex<(Vec<ID3D12Resource>, u32)>,
     /// The buffers of `crate::indirect::window_check`, made at its first use.
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
     /// Buffers of constants copied on the card in this list
@@ -2394,6 +2400,15 @@ pub(crate) fn declare_once() -> bool {
 fn recording_line(frames: f64) {
     if frames <= 0.0 {
         return;
+    }
+    // (`VICTORY_INDIRECT_BATCH`, after codec-d/cool_fox.)
+    let (passes, batched) = crate::indirect::batches_said();
+    if batched > 0 {
+        tracing::info!(
+            "indirect records clamped in batches per frame (VICTORY_INDIRECT_BATCH): {:.0} executions read theirs from {:.0} passes",
+            batched as f64 / frames,
+            passes as f64 / frames
+        );
     }
     let once = declare_once();
     let views = crate::descriptor::host::list_views();
@@ -4418,6 +4433,7 @@ impl Host {
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                batch_args: Mutex::default(),
                 window_check: OnceLock::new(),
                 const_chunks: Mutex::default(),
                 _alive: Counted::new(),
@@ -6667,6 +6683,7 @@ impl HostList {
         if let Some((scratch, _)) = scratch {
             self.indirect_common(&scratch);
         }
+        self.batches_common();
         self.card_budget_out();
         // The scratch buffers its prelude fills and leaves readable as
         // arguments: common again behind the list, as every scratch buffer.
@@ -7699,6 +7716,41 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// Where the next batch of clamped records goes (`VICTORY_INDIRECT_BATCH`): a device-local
+    /// buffer the list keeps from recording to recording, the batch's place in it and the state
+    /// the buffer is in. Every batch of a recording has a place of its own: the executions
+    /// before it may still read theirs. After codec-d/cool_fox 037596241a (avatarmanz's tree).
+    pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
+        use crate::indirect::batch::{JOBS, SLOT};
+        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
+        if buffer == args.0.len() {
+            let size = u64::from(BATCHES * JOBS * SLOT);
+            let made = host()?.uav_buffer(size)?;
+            name(&made, || format!("indirect batches {size:#x}"));
+            args.0.push(made);
+        }
+        args.1 += 1;
+        // (Its first batch finds it as the recording before left it: `batches_common`.)
+        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+    }
+
+    /// Before the list closes: the scratch buffers of the batched clamps go back to the common
+    /// state, where the next recording expects them.
+    fn batches_common(&self) {
+        let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
+        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
+            .iter()
+            .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: an open list and live buffers this recording left in `INDIRECT_ARGUMENT`.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
     }
 
     /// Moves `scratch` back to the common state if a clamp left it readable
