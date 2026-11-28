@@ -2374,6 +2374,15 @@ mod tests {
         } as usize;
         assert_ne!(p, 0);
         let (start, end) = (p, p + 4 * PAGE);
+        // The journal outlives freed memory: an earlier test's pages at these addresses
+        // (a placed heap of `records_copied_as_bytes_are_made_at_the_next_sync`, run in
+        // one thread) are forgotten first.
+        {
+            let mut j = JOURNAL.lock().unwrap_or_else(|e| e.into_inner());
+            let pages = start / PAGE..end / PAGE;
+            j.written.retain(|page, _| !pages.contains(page));
+            j.parts.retain(|page, _| !pages.contains(page));
+        }
         let (_, before) = writes(start, end, false).expect("watched");
         assert!(before.is_empty());
         // SAFETY: committed pages of ours.
@@ -2539,6 +2548,11 @@ mod tests {
             guard(view, view + 2 * BLOCK),
             Some((view / PAGE..view / PAGE + 1).collect())
         );
+        // The guards forget the view BEFORE it goes: told after, a test mapping a view at the
+        // freed address in between had its guard entries dropped, unprotected, and its next
+        // write faulted with nobody to open it (rare 0xc0000005 of the parallel suite; found by
+        // hub A's read of the cpu-rec diff, 11-26).
+        title_memory_remapped(view, 2 * BLOCK);
         // SAFETY: our view.
         unsafe {
             UnmapViewOfFile(
@@ -2547,7 +2561,6 @@ mod tests {
                 },
             )
         };
-        title_memory_remapped(view, 2 * BLOCK);
     }
 
     #[test]
@@ -2688,6 +2701,8 @@ mod tests {
         let mut local = [0u8; 16];
         let at = local.as_mut_ptr() as usize;
         assert!(!is_view(at, at + local.len()));
+        // The guards forget the blocks before they go (as `kernel_reads_into_guarded_blocks_after_opening`).
+        title_memory_remapped(p, 3 * BLOCK);
         // SAFETY: our views and placeholder.
         unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
@@ -2697,7 +2712,6 @@ mod tests {
             }
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
-        title_memory_remapped(p, 3 * BLOCK);
     }
 
     /// Blocks of a placeholder between views are reported once, then not
@@ -2772,6 +2786,8 @@ mod tests {
         title_memory_remapped(p + BLOCK, BLOCK);
         assert_eq!(guard(p, p + 3 * BLOCK), Some(pages(1).collect()));
         assert_eq!(guard(p, p + 3 * BLOCK), Some(Vec::new()));
+        // The guards forget the blocks before they go (as `kernel_reads_into_guarded_blocks_after_opening`).
+        title_memory_remapped(p, 3 * BLOCK);
         // SAFETY: our views and placeholder.
         unsafe {
             UnmapViewOfFile2(GetCurrentProcess(), first, MEM_PRESERVE_PLACEHOLDER);
@@ -2781,7 +2797,6 @@ mod tests {
             }
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
-        title_memory_remapped(p, 3 * BLOCK);
     }
 
     /// A pagefile section mapped twice: two views of the same physical
