@@ -647,6 +647,11 @@ What did it, on top of the list below:
     `VICTORY_BACK_OWN_VIEW=1` (picture to be checked),
     `VICTORY_ASYNC_PRESENT=1` (the present goes behind the queue's line;
     no gain while the card is the limit).
+    `VICTORY_PRESENT_WAIT_PREV=1` (with it: a present that finds the one
+    before it still in the line waits for it to be shown, or until nobody
+    runs the lines, instead of running the old way; `=check` counts what
+    that would spare; off; timed once, in play, when the card was the
+    limit: no gain).
   - Tried and refused: `VICTORY_BVH_HOLD=1` holds back the 64 programs
     that walk ray-tracing structures nothing has built; the picture loses
     its indirect light with it, so it stays off.
