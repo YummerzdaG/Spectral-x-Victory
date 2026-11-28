@@ -32,6 +32,7 @@
 // since the pass has the whole frame instead of a slice of it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::descriptor::Heap;
@@ -69,9 +70,12 @@ pub(crate) fn on() -> bool {
 /// pass (`VICTORY_HEAP_WORKER_DUE`, default 1024 slots due, the pass's own
 /// test for a backlog; not skewed by the pass's budget or by captures),
 /// the worker takes it;
-/// back on the recording thread once the mean has stayed under
-/// `VICTORY_HEAP_WORKER_OFF_MS` (default 3) for
-/// `VICTORY_HEAP_WORKER_OFF_FRAMES` frames in a row (default 90).
+/// back on the recording thread once the last
+/// `VICTORY_HEAP_WORKER_OFF_FRAMES` frames (default 90) averaged under
+/// `VICTORY_HEAP_WORKER_OFF_MS` (default 3) with no backlog. The way back
+/// is judged on that window's average, not the running mean, which a slow
+/// frame lifts over the mark for a while: in ha1r / ha1br play averaged
+/// 1.5-2.3 ms a frame on the worker and it never gave the pass back.
 struct Auto {
     on_us: u64,
     off_us: u64,
@@ -114,13 +118,15 @@ struct AutoState {
     us: u64,
     /// The running mean (an eighth of each new frame), in microseconds.
     mean: f64,
-    /// Frames in a row with the mean under the low mark.
-    calm: u64,
+    /// On the worker: the pass's microseconds in each of the last frames
+    /// (at most `off_frames`), and their sum.
+    window: VecDeque<u64>,
+    sum: u64,
 }
 
 impl AutoState {
     const fn new() -> Self {
-        AutoState { worker: false, frame: 0, us: 0, mean: 0.0, calm: 0 }
+        AutoState { worker: false, frame: 0, us: 0, mean: 0.0, window: VecDeque::new(), sum: 0 }
     }
 
     /// Closes the frames before `frame` (those with no pass count as 0) and
@@ -145,18 +151,32 @@ impl AutoState {
         if !self.worker {
             if first >= a.on_us || self.mean >= a.on_us as f64 / 2.0 || backlog {
                 self.worker = true;
-                self.calm = 0;
+                self.window.clear();
+                self.sum = 0;
                 switch = Some(true);
             }
-        } else if self.mean < a.off_us as f64 && !backlog {
-            self.calm += gap;
-            if self.calm >= a.off_frames {
+        } else if backlog {
+            self.window.clear();
+            self.sum = 0;
+        } else {
+            let frames = a.off_frames.max(1) as usize;
+            for i in 0..gap {
+                let us = if i == 0 { first } else { 0 };
+                self.window.push_back(us);
+                self.sum += us;
+                if self.window.len() > frames {
+                    self.sum -= self.window.pop_front().unwrap_or(0);
+                }
+            }
+            if self.window.len() >= frames && self.sum < a.off_us * frames as u64 {
                 self.worker = false;
-                self.calm = 0;
+                // The running mean starts from the calm window, so the
+                // next frame does not send the pass straight back.
+                self.mean = self.sum as f64 / frames as f64;
+                self.window.clear();
+                self.sum = 0;
                 switch = Some(false);
             }
-        } else {
-            self.calm = 0;
         }
         (gap, had, switch)
     }
@@ -231,10 +251,28 @@ mod tests {
         assert_eq!(s.advance(&A, f, 0).2, Some(true));
         // The montage: heavy frames stay on the worker.
         assert_eq!(run(&mut s, 20_000, 300), 300);
-        // Calm again: the mean has to fall under 3 ms, then 90 frames.
+        // Calm again: back once the last 90 frames average under 3 ms.
         let back = run(&mut s, 500, 400);
         assert!(!s.worker);
-        assert!((90..140).contains(&back), "frames on the worker after the burst: {back}");
+        assert!((70..100).contains(&back), "frames on the worker after the burst: {back}");
+    }
+
+    #[test]
+    fn play_with_a_slow_frame_now_and_then_comes_back() {
+        // ha1r / ha1br: about 2 ms a frame in play with a slow one every
+        // second or so; the running mean crossed 3 ms on each and the
+        // worker kept the pass. The window's average (2.6 ms) brings it back.
+        let mut s = AutoState::new();
+        s.worker = true;
+        let mut back = None;
+        for f in 1..2_000 {
+            s.us = if f % 30 == 0 { 20_000 } else { 2_000 };
+            if s.advance(&A, f, 0).2 == Some(false) {
+                back = Some(f);
+                break;
+            }
+        }
+        assert!(back.is_some_and(|f| f < 200), "back at {back:?}");
     }
 
     #[test]
