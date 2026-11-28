@@ -66,7 +66,7 @@ repository is no longer reachable.
 
 Besides Marvisak's and upstream's contributors: fxceless, myokex, ALFREDOHDEZ, cccw, armin, Bruno Magalhães
 (brunofgmag), spk, sedzz, pgm1207, oddiums, cxccxc, bawhen, ZazaJr24, Pablo Barros, Noname0202, Martin Hartfelder,
-Kamiloj9, Geckomacabre, Carver, C-GDev, AscilCH, and our own commits as claude-PORT. Reviewers and testers on our
+Kamiloj9, Geckomacabre, Carver, C-GDev, AscilCH, and our own commits as YummerzdaG. Reviewers and testers on our
 pull requests: adamdotpy, DenRakEiw, mercuryVM, MichaelSmithAI, Vaximous.
 
 The work in this branch was AI-assisted.

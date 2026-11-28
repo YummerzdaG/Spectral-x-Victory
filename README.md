@@ -1,4 +1,4 @@
-# VIctory the title PC port fork
+# Spectral x Victory: a VIctory PC port fork
 
 > **No game files are in this repository or linked from it, and none ever will be.** You need your own copy of the
 > game. This project is not affiliated with or endorsed by the game's developer or publisher. Issues or comments that
@@ -54,8 +54,8 @@ Requirements:
 - The Visual Studio Build Tools with "Desktop development with C++" (Rust's MSVC linker).
 
 ```powershell
-git clone https://github.com/claude-PORT/VIctory.git
-cd VIctory
+git clone https://github.com/YummerzdaG/Spectral-x-Victory.git
+cd Spectral-x-Victory
 cargo xtask install-hooks
 cargo build --profile diag -p victory --features diagnostics
 ```
