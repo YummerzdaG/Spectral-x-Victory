@@ -532,9 +532,23 @@ pub extern "system" fn ReadFile(
     overlapped: *mut c_void,
 ) -> i32 {
     victory_gpu::kernel_will_write(buffer as usize, len as usize);
-    host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+    let done = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
-    )
+    );
+    if done == 0 {
+        // An access error is a read into memory left read-only under it (counted by the GPU side's write sites
+        // census, which must cause none). Asking leaves the thread's last error as it is.
+        const ERROR_NOACCESS: u32 = 998;
+        const ERROR_INVALID_USER_BUFFER: u32 = 1784;
+        // SAFETY: reads this thread's last error.
+        let error = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if matches!(error, ERROR_NOACCESS | ERROR_INVALID_USER_BUFFER) {
+            victory_gpu::kernel_write_refused(buffer as usize, len as usize);
+            // SAFETY: gives the title the error its read failed with, whatever the count did meanwhile.
+            unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
+        }
+    }
+    done
 }
 
 /// The host CRT reads large requests straight into the caller's buffer

@@ -11851,6 +11851,8 @@ impl Meter {
         crate::draw::heap_pass_ring_line(frames);
         crate::heap_aside::line(frames);
         late_line(frames);
+        #[cfg(feature = "diagnostics")]
+        crate::sites::line(frames);
         let busy = card_clock_line(frames, ms);
         crate::queue2::line(frames);
         crate::plaincopy::line(frames);

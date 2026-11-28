@@ -82,6 +82,8 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod shadow;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod sites;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -104,5 +106,5 @@ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_view}
 pub use watch::{
     remap_part, remap_timed, title_memory_committed, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_written,
-    writing as kernel_will_write,
+    write_refused as kernel_write_refused, writing as kernel_will_write,
 };

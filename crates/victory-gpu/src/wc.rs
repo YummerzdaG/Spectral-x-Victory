@@ -42,6 +42,9 @@ pub(crate) static ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// at an address of its choice) with the title's own `protect`. Kept only
 /// with a switch on.
 pub fn title_memory_reserved(at: usize, len: usize, protect: u32) {
+    // The write sites census keeps the title's reservations for its tables.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::sites::reserved(at, len, protect);
     if !skip_back() || at == 0 || len == 0 {
         return;
     }

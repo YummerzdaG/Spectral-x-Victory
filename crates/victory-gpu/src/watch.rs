@@ -325,6 +325,11 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
+    // The write sites census: what it opened here is armed again before the asking, and joined after it.
+    #[cfg(feature = "diagnostics")]
+    crate::sites::before_reset(first, last);
+    #[cfg(feature = "diagnostics")]
+    let started = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
     let failed = unsafe {
         GetWriteWatch(
@@ -340,6 +345,8 @@ pub(crate) fn ask_fine(start: usize, end: usize) -> Option<(u64, u64, Vec<usize>
     if failed {
         return None;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::sites::after_reset(first, last, &j.found[..count], started.elapsed().as_micros() as u64);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Watches, 1);
     j.asked += 1;
@@ -440,6 +447,9 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
     j.found.resize(count.max(j.found.len()), 0);
     let mut granularity = 0;
+    // The write sites census: what it opened here is armed again before the asking, and joined after it.
+    #[cfg(feature = "diagnostics")]
+    crate::sites::before_reset(first, last);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
@@ -453,6 +463,8 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
             &mut granularity,
         )
     } != 0;
+    #[cfg(feature = "diagnostics")]
+    let call_us = started.elapsed().as_micros() as u64;
     j.resets += 1;
     if failed {
         return false;
@@ -463,6 +475,7 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         add(C::Watches, 1);
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
+        crate::sites::after_reset(first, last, &j.found[..count], call_us);
     }
     let now = j.ahead_asked;
     for k in 0..count {
@@ -961,6 +974,13 @@ fn asking_in(j: &mut Journal, first: usize, last: usize, guarded: bool, light: u
     // kernel asking would only fail. Copies of it are flushed many times a
     // frame, each time paying that failed call before the guards answer.
     let known_view = guarded && known_view(first * PAGE);
+    // The write sites census: what it opened here is armed again before the asking, and joined after it.
+    #[cfg(feature = "diagnostics")]
+    if !known_view {
+        crate::sites::before_reset(first, last);
+    }
+    #[cfg(feature = "diagnostics")]
+    let calling = std::time::Instant::now();
     // SAFETY: the answer buffer holds `count` entries.
     let failed = known_view
         || unsafe {
@@ -973,6 +993,8 @@ fn asking_in(j: &mut Journal, first: usize, last: usize, guarded: bool, light: u
                 &mut granularity,
             )
         } != 0;
+    #[cfg(feature = "diagnostics")]
+    let call_us = calling.elapsed().as_micros() as u64;
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         if known_view {
@@ -1016,6 +1038,10 @@ fn asking_in(j: &mut Journal, first: usize, last: usize, guarded: bool, light: u
                 started.elapsed().as_micros() as u64,
             );
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if !failed {
+        crate::sites::after_reset(first, last, &j.found[..count], call_us);
     }
     j.asked += 1;
     let now = j.asked;
@@ -2366,9 +2392,35 @@ fn open_here(g: &mut Guards, start: usize, end: usize) -> bool {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
-    open(&mut guards(), at, at.saturating_add(len));
+    let end = at.saturating_add(len);
+    #[cfg(feature = "diagnostics")]
+    {
+        // The write sites census: the guarded blocks opened here, and its own armed pages, are the announcement's.
+        let views = {
+            let mut g = guards();
+            let views = if crate::sites::mode() == crate::sites::OFF {
+                0
+            } else {
+                g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count()
+            };
+            open(&mut g, at, end);
+            views
+        };
+        crate::sites::announced(at, end, views, true);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    open(&mut guards(), at, end);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// A kernel read into title memory `[at, at + len)` was refused (the runtime's `ReadFile` failed with an access
+/// error, as a read into a guarded block does): counted by the write sites census (diagnostics), which must not be
+/// the cause of one.
+pub fn write_refused(at: usize, len: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::sites::refused(at, len);
+    let _ = (at, len);
 }
 
 /// What `VICTORY_PAGE_WRITES` asks to be done with a write the guards do
@@ -2454,7 +2506,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    {
+    let _guarded = {
         let mut g = guards();
         let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
         if pages {
@@ -2463,6 +2515,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         if mode & 1 != 0 && guarded != 0 {
             open(&mut g, at, end);
         }
+        guarded
+    };
+    // The write sites census: DirectStorage's write through a view of the runtime's own is the runtime's.
+    #[cfg(feature = "diagnostics")]
+    if pages {
+        crate::sites::announced(at, end, _guarded as usize, false);
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
@@ -2623,6 +2681,9 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// this and [`title_memory_remapped`] are the only ways a block noted
 /// uncommitted is asked about again.
 pub fn title_memory_committed(at: usize, len: usize) {
+    // The write sites census: what it armed there is new memory now.
+    #[cfg(feature = "diagnostics")]
+    crate::sites::committed(at, len);
     if len == 0 || absent_mode() == 0 {
         return;
     }
@@ -2643,6 +2704,9 @@ pub fn title_memory_committed(at: usize, len: usize) {
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
     let whole = std::time::Instant::now();
+    // The write sites census: view memory or a hole now, none of its write-watched pages.
+    #[cfg(feature = "diagnostics")]
+    crate::sites::forget(at, len);
     // Stored pages followed there end (`VICTORY_BACK_READS`): counted only.
     #[cfg(feature = "diagnostics")]
     crate::backreads::remapped(at, len);
@@ -2702,8 +2766,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
-/// of the crash reporter's.
-fn install() {
+/// of the crash reporter's (and the write sites census's armed pages).
+pub(crate) fn install() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
@@ -2720,6 +2784,9 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
+        // The write sites census times the guards' part of a view fault.
+        #[cfg(feature = "diagnostics")]
+        let entered = (crate::sites::mode() != crate::sites::OFF).then(std::time::Instant::now);
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
@@ -2728,6 +2795,19 @@ fn install() {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
             crate::framelog::add(crate::framelog::T::GuardFaults, 1);
+            #[cfg(feature = "diagnostics")]
+            if let Some(entered) = entered {
+                let ns = entered.elapsed().as_nanos() as u64;
+                drop(g);
+                // SAFETY: the system's context of the faulting thread, this one, in its handler.
+                unsafe { crate::sites::view_fault(at, (*info).ContextRecord, ns) };
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // A write-watched page the census armed (the guards' lock is held: no block is guarded meanwhile).
+        #[cfg(feature = "diagnostics")]
+        // SAFETY: as above.
+        if unsafe { crate::sites::kernel_fault(at, (*info).ContextRecord) } {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
@@ -2742,6 +2822,9 @@ fn install() {
     light_kept();
     // (So is `VICTORY_GUARD_OPEN`: the handler opens blocks, and their bits go with them.)
     guard_open_mode();
+    // (And `VICTORY_WRITE_SITES`, which the handler asks.)
+    #[cfg(feature = "diagnostics")]
+    crate::sites::mode();
     // SAFETY: the handler only touches our guard state and protections.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
@@ -2928,6 +3011,43 @@ mod tests {
             )
         };
         title_memory_remapped(view, 2 * BLOCK);
+    }
+
+    /// The write sites census (`=views`) names the writer of a guarded view block from the fault's stack, and the
+    /// guards find the block written as ever.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_write_to_a_guarded_view_block_is_named_by_the_write_sites_census() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        crate::sites::TEST.set(Some(crate::sites::VIEWS));
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
+        let writer = crate::sites::tests::writer_a as fn(usize) as usize;
+        let before = crate::sites::tests::view_blocks_of(writer);
+        crate::sites::tests::writer_a(view + BLOCK + 8);
+        let after = crate::sites::tests::view_blocks_of(writer);
+        assert_eq!(after.0 - before.0, 1, "one block opened, by the writer");
+        assert!(after.1 > before.1, "with the handler's time");
+        assert_eq!(guard(view, view + 2 * BLOCK), Some(vec![view / PAGE + 1]), "the guards find it written as ever");
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        title_memory_remapped(view, 2 * BLOCK);
+        crate::sites::TEST.set(None);
     }
 
     #[test]

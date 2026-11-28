@@ -1227,7 +1227,7 @@ impl Sampler {
 ///
 /// # Safety
 /// `entry` is the function table entry of `image` for `context.Rip`.
-unsafe fn frame_fits(
+pub(crate) unsafe fn frame_fits(
     image: u64,
     entry: *const [u32; 3],
     context: &CONTEXT,
@@ -1996,7 +1996,7 @@ impl DbgHelp {
 /// The start of the function `address` is in, by its image's unwind data
 /// (the first part's, for a function in several); `None` for code that
 /// has none.
-fn function_start(address: u64) -> Option<u64> {
+pub(crate) fn function_start(address: u64) -> Option<u64> {
     let mut image = 0;
     // SAFETY: looks up the unwind data covering `address`, if any, and
     // reads it in its loaded image: a part of a function names the entry
