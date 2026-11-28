@@ -20,6 +20,7 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+use super::audio::voices::{self, Count};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -59,6 +60,7 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    kind: u32,
     frames: u32,
     channels: u32,
     status: Box<Status>,
@@ -144,10 +146,13 @@ pub extern "system" fn XDspActivate(
     }
     // SAFETY: checked non-null; the title passes its description.
     let desc = unsafe { &*desc };
+    let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     if !valid(desc) {
+        voices::lost(Count::DspRefused, || {
+            format!("DSP stream kind {kind}, options {options:#x}, {frames} frames, {channels} channels")
+        });
         return E_INVALIDARG;
     }
-    let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     tracing::debug!(
         kind,
         options,
@@ -166,6 +171,7 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -206,6 +212,18 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
+    if voices::on() && !command.input.is_null() {
+        // SAFETY: the title's input buffer holds at least one channel of a
+        // block of the stream.
+        let input = unsafe { std::slice::from_raw_parts(command.input, stream.frames as usize) };
+        if input.iter().any(|&s| s != 0.0) {
+            let count = match stream.kind {
+                CONVOLUTION => Count::DspConvolutionSound,
+                _ => Count::DspTransformSound,
+            };
+            voices::add(count, 1);
+        }
+    }
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
         // SAFETY: the title's output buffer holds one block of the stream.
@@ -246,6 +264,7 @@ mod tests {
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
+        let counted = [Count::DspConvolutionSound, Count::DspRefused].map(voices::total);
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -310,5 +329,9 @@ mod tests {
         );
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
+        // The block of sound returned as silence and the refused stereo
+        // activation were counted. Other tests only add.
+        let now = [Count::DspConvolutionSound, Count::DspRefused].map(voices::total);
+        assert!(now.iter().zip(counted).all(|(&n, c)| n > c), "{now:?} after {counted:?}");
     }
 }

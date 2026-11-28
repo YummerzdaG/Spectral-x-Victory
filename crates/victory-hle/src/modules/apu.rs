@@ -17,6 +17,7 @@ use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
+use super::audio::voices::{self, Count};
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -132,6 +133,8 @@ pub struct Connection {
 
 struct State {
     streams: Vec<Option<OpusDecoder>>,
+    /// What each stream decoded since it was activated.
+    traces: Vec<Trace>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -141,6 +144,86 @@ struct State {
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
     c.state.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A stream's packets and loudest sample, for the `audio voices` line.
+#[derive(Clone, Copy, Default)]
+struct Trace {
+    channels: u32,
+    packets: u32,
+    peak: f32,
+}
+
+/// Packets (20 ms each) a stream decodes before all-zero output counts as a
+/// lost voice.
+const SILENT_PACKETS: u32 = 25;
+
+impl Trace {
+    fn silent(&self) -> bool {
+        self.packets >= SILENT_PACKETS && self.peak == 0.0
+    }
+}
+
+/// Feeds the `audio voices` line with one command and its result: `asked`
+/// is an activation's channel count, `packet` a process command's packet
+/// (bytes and the first one), `peak` the loudest sample of a decoded one.
+fn count(
+    trace: &mut Trace,
+    stream: usize,
+    kind: u32,
+    asked: u32,
+    packet: Option<(u32, Option<u8>)>,
+    result: &ApuResult,
+    peak: Option<f32>,
+) {
+    let error = result.error;
+    match kind {
+        ACTIVATE if error == S_OK => {
+            *trace = Trace {
+                channels: asked,
+                ..Trace::default()
+            };
+            voices::add(Count::OpusStreams, 1);
+        }
+        ACTIVATE => voices::lost(Count::OpusRefused, || {
+            format!("Opus stream {stream}, {asked} channels asked, error {error:#010x}")
+        }),
+        DEACTIVATE => {
+            let t = std::mem::take(trace);
+            if t.silent() {
+                voices::lost(Count::OpusSilent, || {
+                    format!(
+                        "Opus stream {stream}, {} channels, {} packets decoded, every sample 0",
+                        t.channels, t.packets
+                    )
+                });
+            }
+        }
+        PROCESS => match peak {
+            Some(peak) => {
+                trace.packets += 1;
+                trace.peak = trace.peak.max(peak);
+                voices::add(Count::OpusPackets, 1);
+            }
+            None => {
+                let (bytes, first) = packet.unwrap_or((0, None));
+                let why = match error {
+                    BAD_PACKET => "a packet the decoder refused",
+                    INVALID_STREAM => "a packet for a stream not active",
+                    _ => "a packet without bytes or room for its output",
+                };
+                let t = *trace;
+                voices::lost(Count::OpusBad, || {
+                    format!(
+                        "Opus stream {stream}, {} channels: {why} (error {error:#010x}), {bytes} bytes, \
+                         first byte {first:02x?}, after {} good packets",
+                        t.channels, t.packets
+                    )
+                });
+            }
+        },
+        _ => {}
+    }
 }
 
 pub extern "system" fn XApuConnect(
@@ -200,6 +283,7 @@ pub extern "system" fn XApuConnect(
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
             streams: (0..streams).map(|_| None).collect(),
+            traces: vec![Trace::default(); streams],
             queued: vec![0; streams],
             results: VecDeque::new(),
             commands: 0,
@@ -243,8 +327,12 @@ pub extern "system" fn XApuEnqueueCommand(
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
     let mut state = lock(connection);
-    let stream = id.stream as usize;
+    let (stream, kind) = (id.stream as usize, id.kind);
     if stream >= state.streams.len() {
+        let connected = state.streams.len();
+        voices::lost(Count::OpusBad, || {
+            format!("Opus command kind {kind} for stream {stream}, past the {connected} connected")
+        });
         return INVALID_STREAM;
     }
     if state.queued[stream] >= connection.per_stream {
@@ -263,12 +351,16 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
+    // For the `audio voices` line: the channels an activation asks for, a
+    // packet that failed (bytes, first byte), a decoded one's loudest sample.
+    let (mut asked, mut packet, mut peak) = (0, None, None);
     let decoder = &mut state.streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
             let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
             tracing::debug!(stream, channels, "Opus stream activated");
+            asked = channels;
             result.error = if decoder.is_some() {
                 ALREADY_ACTIVE
             } else {
@@ -292,11 +384,23 @@ pub extern "system" fn XApuEnqueueCommand(
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
-                None => result.error = INVALID_STREAM,
+                Some(d) => match process(d, connection.options, &command, &mut result) {
+                    Ok(loudest) => peak = Some(loudest),
+                    Err(first) => packet = Some((command.input_length, first)),
+                },
+                None => {
+                    result.error = INVALID_STREAM;
+                    packet = Some((command.input_length, None));
+                }
             }
         }
-        _ => return INVALID_COMMAND,
+        _ => {
+            voices::lost(Count::OpusBad, || format!("Opus command kind {kind} not known, stream {stream}"));
+            return INVALID_COMMAND;
+        }
+    }
+    if voices::on() {
+        count(&mut state.traces[stream], stream, id.kind, asked, packet, &result, peak);
     }
     state.queued[stream] += 1;
     state.commands = state.commands.wrapping_add(1);
@@ -313,8 +417,14 @@ pub extern "system" fn XApuEnqueueCommand(
 }
 
 /// Decodes one packet into the command's output buffer, keeping the frames
-/// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {
+/// from `first_frame` on, at most `frame_count` of them. Gives the loudest
+/// sample kept, or on failure the packet's first byte if it had one.
+fn process(
+    decoder: &mut OpusDecoder,
+    options: u32,
+    command: &Process,
+    result: &mut ApuResult,
+) -> Result<f32, Option<u8>> {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -323,7 +433,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     result.output = output;
     if input.is_null() || output.is_null() || input_length == 0 {
         result.error = E_INVALIDARG;
-        return;
+        return Err(None);
     }
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
@@ -332,7 +442,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         Ok(n) => n,
         Err(_) => {
             result.error = BAD_PACKET;
-            return;
+            return Err(packet.first().copied());
         }
     };
     let first = (command.first_frame as usize).min(decoded);
@@ -340,6 +450,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
         .min(command.frame_count as usize)
         .min(output_length as usize / (4 * channels));
     let kept = &pcm[first * channels..(first + frames) * channels];
+    let loudest = kept.iter().fold(0f32, |m, s| m.max(s.abs()));
     // SAFETY: the title's output buffer holds `output_length` bytes.
     let out = unsafe { std::slice::from_raw_parts_mut(output.cast::<f32>(), frames * channels) };
     if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
@@ -351,6 +462,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     }
     result.frames = frames as u32;
     result.output_length = (frames * channels * 4) as u32;
+    Ok(loudest)
 }
 
 pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuResult) -> HRESULT {
@@ -414,6 +526,7 @@ mod tests {
 
     #[test]
     fn decodes_opus_as_the_title_drives_it() {
+        let counted = [Count::OpusStreams, Count::OpusPackets, Count::OpusBad].map(voices::total);
         assert_eq!(size_of::<ApuResult>(), 0x50);
         // 256 mono/stereo streams, two commands each, as the title connects.
         let input = ConnectInput {
@@ -520,5 +633,45 @@ mod tests {
         let error = unsafe { result.assume_init() }.error;
         assert_eq!(error, INVALID_STREAM);
         assert_eq!(XApuDisconnect(handle), S_OK);
+        // The line counted the stream, its packet, and the stray packet as
+        // lost. Other tests only add.
+        let now = [Count::OpusStreams, Count::OpusPackets, Count::OpusBad].map(voices::total);
+        assert!(now.iter().zip(counted).all(|(&n, c)| n > c), "{now:?} after {counted:?}");
+    }
+
+    #[test]
+    fn opus_streams_are_judged_when_they_end() {
+        let result = |error| ApuResult {
+            id: id(DEACTIVATE, 9),
+            state: 0,
+            state_data: 0,
+            usec: 0,
+            error,
+            frames: 0,
+            output_length: 0,
+            output: std::ptr::null_mut(),
+            pitch: 1.0,
+            input_length: 0,
+            input: std::ptr::null(),
+        };
+        let silent = voices::total(Count::OpusSilent);
+        let mut trace = Trace {
+            channels: 1,
+            packets: SILENT_PACKETS,
+            peak: 0.0,
+        };
+        count(&mut trace, 9, DEACTIVATE, 0, None, &result(S_OK), None);
+        assert!(voices::total(Count::OpusSilent) > silent);
+        assert_eq!(trace.packets, 0, "a deactivated stream starts over");
+        // A stream with sound, or one too short to judge, is not lost.
+        for t in [
+            Trace { channels: 1, packets: 400, peak: 0.25 },
+            Trace { channels: 2, packets: SILENT_PACKETS - 1, peak: 0.0 },
+        ] {
+            assert!(!t.silent());
+        }
+        let refused = voices::total(Count::OpusRefused);
+        count(&mut trace, 9, ACTIVATE, 6, None, &result(E_INVALIDARG), None);
+        assert!(voices::total(Count::OpusRefused) > refused);
     }
 }
