@@ -5,7 +5,7 @@ rem
 rem  You need your own copy of the game. Nothing of the game is in this repository, and this file does not
 rem  tell you where to get it.
 rem
-rem  1. Fill in the four lines under "Your paths" below.
+rem  1. Fill in the five lines under "Your paths" below.
 rem  2. Double-click this file. The console window stays empty while the game runs; the log goes to %LOG_DIR%.
 rem
 rem  Every VICTORY_* line below was measured on one PC (Windows 11, NVIDIA RTX 5090, AMD Ryzen 9 9950X3D,
