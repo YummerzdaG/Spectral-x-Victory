@@ -858,6 +858,23 @@ fn log_memory() {
             crate::resource::MADE_AFTER_NO_ROOM.load(Relaxed),
         );
     }
+    {
+        let small: Vec<u64> = crate::resource::SMALL_TEXTURES.iter().map(|c| c.load(Relaxed)).collect();
+        let kinds: Vec<u64> = crate::resource::SMALL_KINDS.iter().map(|c| c.load(Relaxed)).collect();
+        tracing::info!(
+            "small host textures (committed, a 4 KiB placement would hold them): {} alive ({} 1D, {} 2D, {} 3D),              committed {:.0} MB, at 4 KiB placements {:.1} MB, wasted {:.0} MB; since the start {} made, committed              {:.0} MB, at 4 KiB {:.1} MB",
+            small[0],
+            kinds[0],
+            kinds[1],
+            kinds[2],
+            mb(small[1]),
+            mb(small[2]),
+            mb(small[1].saturating_sub(small[2])),
+            small[4],
+            mb(small[5]),
+            mb(small[6]),
+        );
+    }
     let targets = crate::resource::targets_census();
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",

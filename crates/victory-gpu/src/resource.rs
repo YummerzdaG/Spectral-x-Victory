@@ -1136,7 +1136,68 @@ pub(crate) struct HostTexture {
     /// levels have been given. Its `bytes` are 0: what it holds of the card
     /// is counted there.
     pub(crate) tiled: Option<crate::tiles::Tiled>,
+    /// Counted in [`SMALL_TEXTURES`] (diagnostics builds): the bytes a 4 KiB
+    /// placement would give it, 0 when it cannot have one.
+    small: u64,
 }
+
+/// Committed host textures a 4 KiB placement could hold (the driver says
+/// so for a description asked with that alignment), alive now: count, the
+/// bytes committed for them, the bytes a 4 KiB placement would take, and of
+/// them how many are 1D, 2D and 3D. A committed resource takes 64 KiB at
+/// least (xcl 24fdb7b92, GPL-3.0-or-later, measured 8,361 such textures,
+/// 523 MiB, on the title; this counts ours before anything is built).
+/// Then the same four since the start.
+#[cfg(windows)]
+pub(crate) static SMALL_TEXTURES: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// [`HostTexture::small`] of a committed texture of `bytes` (diagnostics
+/// builds; 0 otherwise or when the driver gives it 64 KiB anyway).
+#[cfg(windows)]
+fn small_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !cfg!(feature = "diagnostics") || bytes == 0 {
+        return 0;
+    }
+    let Some(host) = crate::host::host() else {
+        return 0;
+    };
+    // SAFETY: plain queries on a live resource and device.
+    let (desc, info) = unsafe {
+        let mut desc = texture.GetDesc();
+        if (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0
+            || desc.SampleDesc.Count > 1
+        {
+            return 0;
+        }
+        desc.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        (desc, host.device.GetResourceAllocationInfo(0, &[desc]))
+    };
+    if info.Alignment != u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) || info.SizeInBytes >= bytes {
+        return 0;
+    }
+    let small = info.SizeInBytes.max(1);
+    let kind = match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => 0,
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => 2,
+        _ => 1,
+    };
+    SMALL_TEXTURES[0].fetch_add(1, Relaxed);
+    SMALL_TEXTURES[1].fetch_add(bytes, Relaxed);
+    SMALL_TEXTURES[2].fetch_add(small, Relaxed);
+    SMALL_TEXTURES[4].fetch_add(1, Relaxed);
+    SMALL_TEXTURES[5].fetch_add(bytes, Relaxed);
+    SMALL_TEXTURES[6].fetch_add(small, Relaxed);
+    SMALL_KINDS[kind].fetch_add(1, Relaxed);
+    small
+}
+
+/// Of [`SMALL_TEXTURES`] alive now: 1D, 2D, 3D.
+#[cfg(windows)]
+pub(crate) static SMALL_KINDS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
@@ -2122,12 +2183,14 @@ impl HostTexture {
         let bytes = host_bytes(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        let small = small_bytes(&texture, bytes);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
             tiled: None,
+            small,
         }
     }
 
@@ -2145,6 +2208,7 @@ impl HostTexture {
             bytes: 0,
             filled: false,
             tiled: Some(tiled),
+            small: 0,
         }
     }
 }
@@ -2155,6 +2219,19 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+        if self.small > 0 {
+            SMALL_TEXTURES[0].fetch_sub(1, Relaxed);
+            SMALL_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
+            SMALL_TEXTURES[2].fetch_sub(self.small, Relaxed);
+            // SAFETY: a plain query on a live resource.
+            let dimension = unsafe { self.texture.GetDesc() }.Dimension;
+            let kind = match dimension {
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE1D => 0,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D => 2,
+                _ => 1,
+            };
+            SMALL_KINDS[kind].fetch_sub(1, Relaxed);
+        }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
