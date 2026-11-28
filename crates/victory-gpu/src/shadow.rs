@@ -77,6 +77,8 @@ pub(crate) struct Shadow {
     /// Asks for the copy that gave no length (root views: they read from
     /// their address to the copy's end, whatever lies there).
     unsized_asks: AtomicU64,
+    /// Whether shaders were ever declared to write it (`VICTORY_COPIES_IN_PLACE`).
+    written: std::sync::atomic::AtomicBool,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -2957,6 +2959,7 @@ impl Shadow {
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
+            written: std::sync::atomic::AtomicBool::new(false),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -2997,8 +3000,44 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether shaders were ever declared to write it (`VICTORY_COPIES_IN_PLACE`).
+    pub(crate) fn written(&self) -> bool {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// Whether it is no copy at all but the title's own memory (`crate::inplace`).
+    pub(crate) fn in_place(&self) -> bool {
+        self.place.is_some()
+    }
+
+    /// (`VICTORY_COPIES_IN_PLACE`, after codec-d/cool_fox 350f7f492b) `bytes` were put into
+    /// title memory at `address`, and the submission being prepared copies the same into this
+    /// copy at that copy's place in its list: the reference of the merge (the snapshot, or the
+    /// CPU's side of a copy in the card's memory) takes them, and nothing is sent up. What the
+    /// card makes of them afterwards is what differs from them when the submission has run.
+    /// Under the snapshot's lock, which the merges take.
+    pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
+        let (from, to) = self.inside(address, bytes.len());
+        if from >= to || self.place.is_some() {
+            return;
+        }
+        let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        if self.card.is_some() {
+            // SAFETY: inside the mapping of the CPU's side; the lock keeps the relay's merge out,
+            // and only the submitting thread (this one) writes it otherwise.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
+        } else if let Some(snapshot) = snapshot.as_mut() {
+            // SAFETY: the snapshot's allocation holds the copy's length (`writing`).
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
+        }
+        drop(snapshot);
+        self.changed(from, to);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -5374,6 +5413,13 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
+}
+
+/// The copy [`find`] gives for a range inside a title buffer, if it was made (none is made
+/// here). After codec-d/cool_fox 350f7f492b.
+pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    buffers().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
