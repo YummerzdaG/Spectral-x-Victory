@@ -36,9 +36,9 @@ set "GAME_EXE=%GAME_DIR%\%GAME_EXE_NAME%"
 
 set VICTORY_CACHE_DIR=%CACHE_DIR%
 rem Keyboard and mouse settings (mouse sensitivity and so on) are read from this file. Copy the [controls] part
-rem   of victory.example.toml next to this launcher as victory.launcher.toml, or remove the line to use the
-rem   defaults.
-set VICTORY_CONFIG=%~dp0victory.launcher.toml
+rem   of victory.example.toml next to this launcher as victory.launcher.toml, without it the
+rem   defaults are used.
+if exist "%~dp0victory.launcher.toml" set "VICTORY_CONFIG=%~dp0victory.launcher.toml"
 
 rem ---- Frame submission ---------------------------------------------------------------------------------------
 rem Frames are handed to the card ahead of time ("relay"), first stage only. 9-16 % faster at the same view, no GPU
