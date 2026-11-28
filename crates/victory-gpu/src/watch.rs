@@ -3050,6 +3050,68 @@ mod tests {
         crate::sites::TEST.set(None);
     }
 
+    /// With `=1` the census makes a view block read-only again within its guard period (its slicer), so the later
+    /// writers of the period are named too and the period is counted with all of them; the guards see the block
+    /// written once, as ever; an announcement opens such a block for the kernel's write.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn the_write_sites_census_names_the_later_writers_of_a_view_blocks_guard_period() {
+        use crate::sites::tests as s;
+        use std::io::{Read, Seek, Write};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        crate::sites::TEST.set(Some(crate::sites::ALL));
+        // SAFETY: a pagefile section of two blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        assert!(guard(view, view + 2 * BLOCK).is_some()); // now read-only
+        let (a, b) = (s::writer_a as fn(usize) as usize, s::writer_b as fn(usize) as usize);
+        s::close_views();
+        let (alone, both, later) = (s::periods_with(b'G', &[a]), s::periods_with(b'G', &[a, b]), s::view_later_of(b));
+        // The guards' fault: the period's first writer. The slicer makes the block read-only again: a later writer.
+        s::writer_a(view + BLOCK + 8);
+        s::slice_now();
+        s::writer_b(view + BLOCK + 16);
+        assert_eq!(s::view_later_of(b) - later, 1, "the later writer's fault");
+        assert_eq!(guard(view, view + 2 * BLOCK), Some(vec![view / PAGE + 1]), "the guards find it written as ever");
+        // The next period has the first writer alone.
+        s::writer_a(view + BLOCK + 24);
+        s::close_views();
+        assert_eq!(s::periods_with(b'G', &[a, b]) - both, 1, "the first period, with both writers");
+        assert_eq!(s::periods_with(b'G', &[a]) - alone, 1, "the second, with the first alone");
+        // A block the census holds read-only refuses a kernel read, until an announcement opens it.
+        assert_eq!(guard(view, view + 2 * BLOCK), Some(vec![view / PAGE + 1]));
+        s::writer_a(view + BLOCK + 32);
+        s::slice_now();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"from the disk").unwrap();
+        let read = |file: &mut std::fs::File| {
+            file.rewind().unwrap();
+            // SAFETY: 13 bytes of our view, nothing else refers to them.
+            let into = unsafe { std::slice::from_raw_parts_mut((view + BLOCK + 100) as *mut u8, 13) };
+            file.read(into).is_ok_and(|n| n == 13)
+        };
+        assert!(!read(&mut file), "held read-only by the census");
+        writing(view + BLOCK + 100, 13);
+        assert!(read(&mut file), "opened by the announcement");
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        title_memory_remapped(view, 2 * BLOCK);
+        crate::sites::TEST.set(None);
+    }
+
     #[test]
     fn writes_in_partly_committed_view_blocks_are_reported() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};

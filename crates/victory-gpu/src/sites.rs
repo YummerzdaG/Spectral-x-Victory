@@ -9,7 +9,11 @@
 //!
 //! - View memory (`=views` and up): the fault that opens a guarded block happens on the writing thread, and the
 //!   handler now also walks that thread's stack ([`frames_from`]): the instruction that wrote and the return
-//!   addresses above it (a copy routine alone names nothing). One record a block opened; nothing else changes.
+//!   addresses above it (a copy routine alone names nothing). One record a block opened: the first writer of
+//!   its guard period; with `=views` nothing else changes. With `=1` the census makes such a block read-only
+//!   again at its slicer's rounds while the guards hold it open, so the period's later writers are named too: a
+//!   fault is spared by a list of writers that report themselves only if ALL of its period's writers are on it,
+//!   and the census counts the periods by their writer sets ([`Census::sets`]).
 //! - Write-watched memory (`=asked`, `=1`): a range a reader asked about is made read-only, page by page, once an
 //!   asking of it has gone through ("armed"); the first write to a page faults into the same handler, is recorded,
 //!   and the page is made writable again before the write is retried. The retried write sets the kernel's dirty
@@ -189,13 +193,19 @@ enum C {
     CommitArmed,
     NotArmable,
     Forgot,
+    /// With `=1`: view blocks the slicer made read-only again within a guard period, and the later writers' faults
+    /// on them; block periods closed (their writer sets counted, [`Census::sets`]).
+    ViewArmed,
+    ViewLater,
+    ViewPeriods,
 }
-const COUNTERS: usize = C::Forgot as usize + 1;
+const COUNTERS: usize = C::ViewPeriods as usize + 1;
 const NAMES: [&str; COUNTERS] = [
     "faults_w", "faults_g", "announced", "again", "more", "dropped", "resets", "found", "found_pieces", "named",
     "named_pieces", "first", "first_pieces", "window", "window_pieces", "skipped", "skipped_pieces", "grace",
     "grace_pieces", "raced", "raced_pieces", "lost", "lost_pieces", "unconfirmed", "arm_calls", "arm_ns",
     "fault_ns", "slices", "refused", "refused_elsewhere", "recommitted", "commit_armed", "not_armable", "forgot",
+    "view_armed", "view_later", "view_periods",
 ];
 
 /// A writer: the frames of its stack and what kind of write it was.
@@ -216,6 +226,8 @@ const ANY_PIECES: usize = 3;
 const BLOCKS: usize = 4;
 const HANDLER_NS: usize = 5;
 const RECORDS: usize = 6;
+const LATER: usize = 7;
+const SITE_COUNTS: usize = 8;
 
 struct Site {
     key: Key,
@@ -224,16 +236,44 @@ struct Site {
     /// Its `S` record is written.
     told: bool,
     /// Write-watched: pages found written with this site their first writer, their 4 KiB pages; pages found
-    /// written with it among their writers, their 4 KiB pages. View memory: blocks it opened, nanoseconds of the
-    /// handler for them (its lock and protection change, not the walk). Both: records made.
-    n: [u64; 7],
+    /// written with it among their writers, their 4 KiB pages. View memory: blocks it opened (a guard period's
+    /// first writer), nanoseconds of the handler for them (its lock and protection change, not the walk); with
+    /// `=1`, faults as a later writer within a period. Both: records made.
+    n: [u64; SITE_COUNTS],
 }
 
-/// The writers of a page since its last asking, in order.
+/// The writers of a page since its last asking (of a view block in its guard period), in order; `more`: past
+/// [`WRITERS`].
 #[derive(Clone, Copy, Default)]
 struct Writers {
     sites: [u32; WRITERS],
     n: u8,
+    more: bool,
+}
+
+/// Adds `site` to `w`: `Some(C::Again)` if it was there already, `Some(C::More)` if `w` was full (noted in it).
+fn add_writer(w: &mut Writers, site: u32) -> Option<C> {
+    let n = usize::from(w.n);
+    if w.sites[..n].contains(&site) {
+        Some(C::Again)
+    } else if n < WRITERS {
+        w.sites[n] = site;
+        w.n += 1;
+        None
+    } else {
+        w.more = true;
+        Some(C::More)
+    }
+}
+
+impl Writers {
+    /// The set, for [`Census::sets`]: the writers in order of their ids, the unused slots `u32::MAX`.
+    fn set(&self) -> (u8, bool, [u32; WRITERS]) {
+        let mut sites = [u32::MAX; WRITERS];
+        sites[..usize::from(self.n)].copy_from_slice(&self.sites[..usize::from(self.n)]);
+        sites.sort_unstable();
+        (self.n, self.more, sites)
+    }
 }
 
 /// The writers of a block (a 64 KiB page) over a snapshot's period.
@@ -293,6 +333,17 @@ struct Census {
     blocks: BTreeMap<usize, Block>,
     asked: BTreeMap<(usize, usize), Asked>,
     reserved: Vec<(usize, usize, u32)>,
+    /// With `=1`, view memory: blocks a write opened in their guard period, to be made read-only again by the
+    /// slicer; blocks the census made read-only itself (the guards hold them open); the writers of each block's
+    /// current guard period.
+    vopen: BTreeSet<usize>,
+    varmed: BTreeSet<usize>,
+    vwriters: BTreeMap<usize, Writers>,
+    /// Over a snapshot's period, by kind (`b'W'` a page between two askings, `b'G'` a view block's guard period):
+    /// how many had exactly this writer set (count, past three, the ids in order; count 0 is a page found written
+    /// that no record names). What a fault, or an asking, saved by a list of writers that report themselves is
+    /// read from this: only a period whose writers are ALL on the list is spared.
+    sets: BTreeMap<(u8, (u8, bool, [u32; WRITERS])), u64>,
     n: [u64; COUNTERS],
 }
 
@@ -310,6 +361,10 @@ static CENSUS: Mutex<Census> = Mutex::new(Census {
     blocks: BTreeMap::new(),
     asked: BTreeMap::new(),
     reserved: Vec::new(),
+    vopen: BTreeSet::new(),
+    varmed: BTreeSet::new(),
+    vwriters: BTreeMap::new(),
+    sets: BTreeMap::new(),
     n: [0; COUNTERS],
 });
 
@@ -435,6 +490,20 @@ impl Census {
         for page in inside {
             self.grace.remove(&page);
         }
+        // View blocks the census held read-only there are read-write again too (the range is new).
+        let held: Vec<usize> = self.varmed.range(first..last).copied().collect();
+        for block in held {
+            self.varmed.remove(&block);
+            protect(self, block, 1, PAGE_READWRITE);
+        }
+        let inside: Vec<usize> = self.vopen.range(first..last).copied().collect();
+        for block in inside {
+            self.vopen.remove(&block);
+        }
+        let inside: Vec<usize> = self.vwriters.range(first..last).map(|(&b, _)| b).collect();
+        for block in inside {
+            self.close_view(block);
+        }
         gone
     }
 
@@ -523,7 +592,7 @@ impl Census {
             return None;
         }
         let id = self.sites.len() as u32;
-        self.sites.push(Site { key, depth, told: false, n: [0; 7] });
+        self.sites.push(Site { key, depth, told: false, n: [0; SITE_COUNTS] });
         self.keys.insert(key, id);
         Some(id)
     }
@@ -532,18 +601,23 @@ impl Census {
     fn record(&mut self, page: usize, site: u32) {
         self.sites[site as usize].n[RECORDS] += 1;
         let w = self.writers.entry(page).or_default();
-        let n = usize::from(w.n);
-        let counted = if w.sites[..n].contains(&site) {
-            Some(C::Again)
-        } else if n < WRITERS {
-            w.sites[n] = site;
-            w.n += 1;
-            None
-        } else {
-            Some(C::More)
-        };
+        let counted = add_writer(w, site);
         if let Some(counted) = counted {
             self.add(counted, 1);
+        }
+    }
+
+    /// One more period with the writer set of `w` ([`Census::sets`]).
+    fn tally(&mut self, kind: u8, w: &Writers) {
+        *self.sets.entry((kind, w.set())).or_default() += 1;
+    }
+
+    /// The guard period of view block `block` is over (a new one began, or a snapshot is taken): its writer set is
+    /// counted.
+    fn close_view(&mut self, block: usize) {
+        if let Some(w) = self.vwriters.remove(&block) {
+            self.tally(b'G', &w);
+            self.add(C::ViewPeriods, 1);
         }
     }
 
@@ -616,6 +690,7 @@ pub(crate) fn after_reset(first: usize, last: usize, found: &[usize], us: u64) {
         if let Some(w) = c.writers.remove(&page) {
             c.add(C::Named, 1);
             c.add(C::NamedPieces, pieces);
+            c.tally(b'W', &w);
             for (k, &site) in w.sites[..usize::from(w.n)].iter().enumerate() {
                 let n = &mut c.sites[site as usize].n;
                 n[ANY_PAGES] += 1;
@@ -642,6 +717,7 @@ pub(crate) fn after_reset(first: usize, last: usize, found: &[usize], us: u64) {
         };
         c.add(why.0, 1);
         c.add(why.1, pieces);
+        c.tally(b'W', &Writers::default());
         c.block(page, b'W').unnamed = true;
         asked.writers.unnamed = true;
     }
@@ -759,18 +835,25 @@ unsafe fn frames_from(context: &CONTEXT, skip: &[u64]) -> ([u64; FRAMES], u8) {
 }
 
 /// The write fault at `at` opened a guarded view block (`crate::watch`'s handler, after the guards' lock is let
-/// go): its writer is recorded. `ns`: the handler's time until the block was open.
+/// go): a guard period of the block begins, with this writer its first (the period before is counted). With `=1`
+/// the block is made read-only again at the slicer's next round, so its later writers in the period are seen too
+/// ([`kernel_fault`]). `ns`: the handler's time until the block was open.
 ///
 /// # Safety
 /// `context` is the faulting thread's context, and this is that thread, in the fault's handler.
 pub(crate) unsafe fn view_fault(at: usize, context: *const CONTEXT, ns: u64) {
-    if mode() == OFF {
+    let mode = mode();
+    if mode == OFF {
         return;
     }
     // SAFETY: the caller's context of this thread, in its handler.
     let (frames, depth) = unsafe { frames_from(&*context, &[]) };
+    let block = at / PAGE;
     let mut c = census();
     c.add(C::FaultsG, 1);
+    c.close_view(block);
+    // Guarded by the guards, so none of the census's own any more.
+    c.varmed.remove(&block);
     let Some(site) = c.site(Key { frames, kind: b'F', class: b'G' }, depth) else {
         return;
     };
@@ -778,7 +861,11 @@ pub(crate) unsafe fn view_fault(at: usize, context: *const CONTEXT, ns: u64) {
     n[BLOCKS] += 1;
     n[HANDLER_NS] += ns;
     n[RECORDS] += 1;
-    c.block(at / PAGE, b'G').add(site);
+    c.block(block, b'G').add(site);
+    c.vwriters.insert(block, Writers { sites: [site, 0, 0], n: 1, more: false });
+    if mode >= ALL {
+        c.vopen.insert(block);
+    }
 }
 
 /// The write fault at `at` was not on a guarded view block (`crate::watch`'s handler, under the guards' lock):
@@ -794,6 +881,29 @@ pub(crate) unsafe fn kernel_fault(at: usize, context: *const CONTEXT) -> bool {
     let started = Instant::now();
     let page = at / PAGE;
     let mut c = census();
+    if c.varmed.contains(&page) {
+        // A view block the census made read-only within its guard period (`=1`): a later writer of the period.
+        // SAFETY: the caller's context of this thread, in its handler.
+        let (frames, depth) = unsafe { frames_from(&*context, &[]) };
+        if let Some(site) = c.site(Key { frames, kind: b'F', class: b'G' }, depth) {
+            let n = &mut c.sites[site as usize].n;
+            n[LATER] += 1;
+            n[RECORDS] += 1;
+            c.block(page, b'G').add(site);
+            let counted = add_writer(c.vwriters.entry(page).or_default(), site);
+            if let Some(counted) = counted {
+                c.add(counted, 1);
+            }
+        }
+        c.varmed.remove(&page);
+        if !protect(&mut c, page, 1, PAGE_READWRITE) {
+            return writable_now(at);
+        }
+        c.vopen.insert(page);
+        c.add(C::ViewLater, 1);
+        c.add(C::FaultNs, started.elapsed().as_nanos() as u64);
+        return true;
+    }
     if !c.covered(page) || c.skipped.contains(&page) {
         return false;
     }
@@ -870,6 +980,19 @@ pub(crate) fn announced(at: usize, end: usize, views: usize, kernel: bool) {
     let now = now_ms();
     let mut c = census();
     c.add(C::Announced, 1);
+    // `=1`: view blocks the census holds read-only within their guard period are opened too (the guards opened
+    // theirs), and kept open while the kernel writes.
+    let mut views = views;
+    if mode >= ALL {
+        let held: Vec<usize> = c.varmed.range(at / PAGE..end.div_ceil(PAGE)).copied().collect();
+        for block in held {
+            c.varmed.remove(&block);
+            if protect(&mut c, block, 1, PAGE_READWRITE) {
+                c.grace.insert(block, now + grace_ms());
+                views += 1;
+            }
+        }
+    }
     if views > 0
         && let Some(site) = c.site(Key { frames, kind: b'A', class: b'G' }, depth)
     {
@@ -916,7 +1039,8 @@ pub(crate) fn refused(at: usize, len: usize) {
     }
     let mut c = census();
     let ours = (at / PAGE..at.saturating_add(len).div_ceil(PAGE)).any(|page| {
-        c.covered(page) && !c.open.contains(&page) && !c.skipped.contains(&page) && !c.grace.contains_key(&page)
+        c.varmed.contains(&page)
+            || (c.covered(page) && !c.open.contains(&page) && !c.skipped.contains(&page) && !c.grace.contains_key(&page))
     });
     if ours {
         c.add(C::Refused, 1);
@@ -989,6 +1113,20 @@ fn slice() {
     if let Some((first, last)) = open {
         c.arm_open(first, last + 1, now);
     }
+    // `=1`, view memory: the blocks written in their guard period are made read-only again (by the census, not the
+    // guards, which hold them open): the next write in the period faults into `kernel_fault`. A block read-only
+    // already is the guards' again (guarded at an asking) and left to them.
+    let blocks: Vec<usize> = std::mem::take(&mut c.vopen).into_iter().collect();
+    for block in blocks {
+        if c.grace.get(&block).is_some_and(|&until| now < until) {
+            c.vopen.insert(block);
+            continue;
+        }
+        if writable_now(block * PAGE) && protect(&mut c, block, 1, PAGE_READONLY) {
+            c.varmed.insert(block);
+            c.add(C::ViewArmed, 1);
+        }
+    }
 }
 
 /// Starts the slicer's thread once (not in tests: they call [`slice`]).
@@ -1011,10 +1149,11 @@ fn slicer() {
 /// What a snapshot takes of the census under its lock.
 struct Taken {
     new_sites: Vec<(u32, Key, u8)>,
-    sites: Vec<(u32, [u64; 7])>,
+    sites: Vec<(u32, [u64; SITE_COUNTS])>,
     blocks: Vec<(usize, Block)>,
     asked: Vec<((usize, usize), Asked)>,
     reserved: Vec<(usize, usize, u32)>,
+    sets: Vec<((u8, (u8, bool, [u32; WRITERS])), u64)>,
     n: [u64; COUNTERS],
     held: [usize; 5],
 }
@@ -1022,6 +1161,12 @@ struct Taken {
 fn take() -> Taken {
     let mut c = census();
     let c = &mut *c;
+    // The view blocks' guard periods still open are counted with this period (a guard period lasts until the
+    // block's next asking, a frame or so: one cut at a snapshot every ten seconds).
+    let open: Vec<usize> = c.vwriters.keys().copied().collect();
+    for block in open {
+        c.close_view(block);
+    }
     let new_sites = c
         .sites
         .iter_mut()
@@ -1040,6 +1185,7 @@ fn take() -> Taken {
         blocks: std::mem::take(&mut c.blocks).into_iter().collect(),
         asked: std::mem::take(&mut c.asked).into_iter().collect(),
         reserved: std::mem::take(&mut c.reserved),
+        sets: std::mem::take(&mut c.sets).into_iter().collect(),
         n: c.n,
         held: [covered, c.open.len(), c.skipped.len(), c.writers.len(), c.sites.len()],
     }
@@ -1141,8 +1287,9 @@ pub(crate) fn line(frames: f64) {
 
 /// Appends a snapshot: `T` seconds since the first frame-rate line and frames since; `M` modules (when they
 /// change); `R` reservations made since; `S` sites new since (id, kind, class, depth, addresses, names); `P` every
-/// site's counts so far ([`Site::n`]); `B` blocks written in the period with their writers; `A` ranges asked in the
-/// period; `C` the counts so far ([`NAMES`]). And a line in the log, with the must-be-0 counts.
+/// site's counts so far ([`Site::n`]); `I` the period's writer sets (kind, count, past three, ids, how many pages'
+/// intervals or blocks' guard periods had it); `B` blocks written in the period with their writers; `A` ranges asked
+/// in the period; `C` the counts so far ([`NAMES`]). And a line in the log, with the must-be-0 counts.
 fn snapshot(out: &mut Out, secs: f64) {
     if out.failed {
         return;
@@ -1186,7 +1333,11 @@ fn snapshot(out: &mut Out, secs: f64) {
         );
     }
     for (id, n) in &t.sites {
-        let _ = writeln!(text, "P\t{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6]);
+        let _ = writeln!(text, "P\t{id}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
+    }
+    for ((kind, (n, more, sites)), count) in &t.sets {
+        let ids: Vec<String> = sites[..usize::from(*n)].iter().map(|s| s.to_string()).collect();
+        let _ = writeln!(text, "I\t{}\t{n}\t{}\t{}\t{count}", *kind as char, u8::from(*more), ids.join(","));
     }
     let list = |b: &Block| b.sites[..usize::from(b.n)].iter().map(|s| s.to_string()).collect::<Vec<_>>().join(",");
     for (page, b) in &t.blocks {
@@ -1269,7 +1420,7 @@ pub(crate) mod tests {
     }
 
     #[inline(never)]
-    fn writer_b(at: usize) {
+    pub(crate) fn writer_b(at: usize) {
         let mut room = [0u8; 64];
         std::hint::black_box(&mut room);
         // SAFETY: the caller's committed memory.
@@ -1287,10 +1438,10 @@ pub(crate) mod tests {
     }
 
     /// The counts of the sites of `class` whose first frame is in the function `f` (summed).
-    pub(crate) fn of_writer(f: usize, class: u8) -> [u64; 7] {
+    pub(crate) fn of_writer(f: usize, class: u8) -> [u64; SITE_COUNTS] {
         let start = crate::profile::function_start(body(f) as u64).expect("the writer has unwind data");
         let c = census();
-        let mut sum = [0u64; 7];
+        let mut sum = [0u64; SITE_COUNTS];
         for s in c.sites.iter().filter(|s| s.key.class == class && s.depth >= 1) {
             if crate::profile::function_start(s.key.frames[0]) == Some(start) {
                 for (a, b) in sum.iter_mut().zip(s.n) {
@@ -1305,6 +1456,43 @@ pub(crate) mod tests {
     pub(crate) fn view_blocks_of(f: usize) -> (u64, u64) {
         let n = of_writer(f, b'G');
         (n[BLOCKS], n[HANDLER_NS])
+    }
+
+    /// Faults of the writer in `f` as a later writer of a view block's guard period (`=1`).
+    pub(crate) fn view_later_of(f: usize) -> u64 {
+        of_writer(f, b'G')[LATER]
+    }
+
+    /// The periods of kind `kind` counted so far with exactly the writers in the functions `fs` (none: a period no
+    /// record names), and the view slicer's round ([`slice`]).
+    pub(crate) fn periods_with(kind: u8, fs: &[usize]) -> u64 {
+        let starts: Vec<Option<u64>> = fs.iter().map(|&f| crate::profile::function_start(body(f) as u64)).collect();
+        let c = census();
+        c.sets
+            .iter()
+            .filter(|((k, (n, more, ids)), _)| {
+                *k == kind
+                    && !more
+                    && usize::from(*n) == starts.len()
+                    && ids[..usize::from(*n)].iter().all(|&id| {
+                        starts.contains(&crate::profile::function_start(c.sites[id as usize].key.frames[0]))
+                    })
+            })
+            .map(|(_, &count)| count)
+            .sum()
+    }
+
+    pub(crate) fn slice_now() {
+        slice();
+    }
+
+    /// The view guard periods still open are counted now, as a snapshot would.
+    pub(crate) fn close_views() {
+        let mut c = census();
+        let open: Vec<usize> = c.vwriters.keys().copied().collect();
+        for block in open {
+            c.close_view(block);
+        }
     }
 
     /// The deepest stack recorded for a writer in `f`: whether its second frame is in the caller `g`.
@@ -1419,6 +1607,9 @@ pub(crate) mod tests {
         assert_eq!(delta(&after, &before, C::Again), 1, "the first writer again after the second slice");
         assert_eq!([a2[FIRST_PAGES] - a[FIRST_PAGES], a2[ANY_PAGES] - a[ANY_PAGES]], [1, 1]);
         assert_eq!([b2[FIRST_PAGES] - b[FIRST_PAGES], b2[ANY_PAGES] - b[ANY_PAGES]], [0, 1]);
+        // The page's interval is counted with both its writers: a list holding one of them would not spare it.
+        let both = [writer_a as fn(usize) as usize, writer_b as fn(usize) as usize];
+        assert!(periods_with(b'W', &both) >= 1);
     }
 
     #[test]
