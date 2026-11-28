@@ -1477,8 +1477,8 @@ void main(uint3 id : SV_DispatchThreadID) {\n\
 
     /// What shaders pay to read and to write `mb` MiB (a power of two) where it can live: title-like private memory
     /// opened in place, a host copy of today's kind in the PC's memory, and the card's own memory. Also checks that
-    /// what the shaders wrote in place is what the CPU reads there. For `PORTPort/face/DESIGN_memory_layer.md`,
-    /// stage 0: the 11-25 probe timed only copies out of such memory.
+    /// what the shaders wrote in place is what the CPU reads there. For the memory-layer
+    /// study, stage 0: the 11-25 probe timed only copies out of such memory.
     fn touch_costs(device: &ID3D12Device, mb: usize) -> Vec<String> {
         let bytes = mb << 20;
         let mut lines = Vec::new();

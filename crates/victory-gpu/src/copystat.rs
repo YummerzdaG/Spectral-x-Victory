@@ -192,7 +192,7 @@ pub(crate) fn add(c: C, n: u64) {
 /// the counting allocator ([`Counting`]), [`add`], [`range`],
 /// [`compared`], [`whole`], [`recorded`], [`card_waited`] and the
 /// submission times. Their lines then say 0. For measuring what they cost
-/// a frame (hub B 11-26: a build without diagnostics cannot be run to the
+/// a frame (11-26: a build without diagnostics cannot be run to the
 /// game by the test scripts, its keys being a diagnostics aid). The
 /// callers' clock reads stay. 0: not asked yet, 1 on, 2 off.
 static METERS: AtomicU8 = AtomicU8::new(0);

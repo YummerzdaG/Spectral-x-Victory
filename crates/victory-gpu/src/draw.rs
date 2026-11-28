@@ -784,7 +784,7 @@ impl State {
 /// (`VICTORY_READY_ONCE`: 0 unset, 1 on, 2 `check`). Off by default. After Yaekai's `VICTORY_TABLE_MEMO`
 /// (victory-scarlett-3070, scarlett-fox `draw.rs`, "Fox T", GPL-3.0-or-later): the idea, the list's count of its
 /// changes and the check are theirs; what is remembered and what it stands on are worked out for this tree
-/// (`PORTPort/face/DESIGN_recording_threads.md`).
+/// (see the recording-threads notes in `docs/port/FINDINGS.md`).
 ///
 /// Every draw and dispatch makes each table entry its programs read ready ([`State::tables`]): the entry's view
 /// is looked up, a buffer view's host copy found (two or three asks) and its refresh queued, which the list then

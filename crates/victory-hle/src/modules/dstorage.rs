@@ -274,7 +274,7 @@ struct File {
 /// taken and given back, 200,000 to 450,000 page-ins a second in a
 /// cutscene), beside its own mapping and unmapping of memory, which then
 /// took 0.1 to 3 ms a call against 3 to 10 us in a quiet process
-/// (lod-streaming 11-25).
+/// (measured 11-25).
 fn unbuffered() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_UNBUFFERED").is_some_and(|v| v == "1"))

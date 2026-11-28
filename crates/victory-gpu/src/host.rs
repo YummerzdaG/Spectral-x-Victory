@@ -1334,7 +1334,7 @@ pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
 /// go when the lists that copied from it are reset: 54,000 of them in the
 /// first 95 s of a run, 200 to 560 ms a frame of "lists reset" while the
 /// title streams, and each one a mapping made and taken away in the
-/// process beside the title's own (lod-streaming 11-25).
+/// process beside the title's own (measured 11-25).
 pub(crate) fn upload_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_some_and(|v| v == "1"))
@@ -3775,7 +3775,7 @@ fn seen(step: &Step) -> crate::heap_aside::Seen {
 /// A list's buffers for constants copied on the card
 /// (`HostList::card_constants`): the buffers with the states this list
 /// leaves them in, how many are in use since the reset, the bytes taken of
-/// the last of those. (fps-next's fx-fill shares the type of its hoisted
+/// the last of those. (An experimental fx-fill branch shares the type of its hoisted
 /// clamps' buffers, not in this tree.)
 #[derive(Default)]
 struct ConstChunks {
@@ -5344,7 +5344,7 @@ static RECYCLING: AtomicU32 = AtomicU32::new(0);
 /// `crate::queue::sends_coming`). For `crate::descriptor::host`'s room and
 /// table waits, whose threads hold only the room's lock or their list's
 /// state lock; this one takes the line's briefly
-/// (`face\DESIGN_table_room.md` sections 3 and 10.4).
+/// (the table-room design sections 3 and 10.4).
 pub(crate) fn tables_in_air() -> bool {
     if RECYCLING.load(Ordering::Relaxed) > 0 {
         return true;

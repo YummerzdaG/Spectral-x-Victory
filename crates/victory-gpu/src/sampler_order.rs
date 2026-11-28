@@ -1,5 +1,5 @@
 //! One order for the host's static sampler states, kept beside the pipeline
-//! library (`VICTORY_SAMPLER_ORDER=1`; lod-streaming, 11-26).
+//! library (`VICTORY_SAMPLER_ORDER=1`; 11-26).
 //!
 //! The NVIDIA D3D12 driver numbers each distinct static sampler state (filter,
 //! address modes, LOD range, border, comparison: not register, space or

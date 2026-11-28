@@ -5783,7 +5783,7 @@ fn innermost(map: &BTreeMap<(u64, usize), Entry>, address: u64, end: u64) -> Opt
 /// frame-rate lines ([`census_line`]): how often it is refreshed and for how much title memory, the bytes those
 /// refreshes bring in, the bytes sent to its card side, the shader writes declared on it and the pieces fetched
 /// back. To see which copies the cost of keeping copies in step with title memory is for, and how much of it is in
-/// copies shaders never write (`PORTPort/face/DESIGN_memory_layer.md`, stage 0). Counts only: nothing a refresh, a
+/// copies shaders never write (the memory-layer study, stage 0). Counts only: nothing a refresh, a
 /// send or a copy-back does changes; each count takes one lock of its own, so not for a timed run.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn census() -> bool {

@@ -1045,7 +1045,7 @@ fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
 /// is copied into this thread's read buffer while title memory is held
 /// still, and hashed and detiled after it is let go. Without it the hold
 /// lasts through the hash and the detiling, the runtime's remapping waits
-/// behind it and every other refresh behind the remapping (lod-streaming
+/// behind it and every other refresh behind the remapping (measured
 /// 11-25: 174 of 189 ms a frame of texture refreshes waited for title
 /// memory to hold still in the club cutscene).
 fn short_hold() -> bool {

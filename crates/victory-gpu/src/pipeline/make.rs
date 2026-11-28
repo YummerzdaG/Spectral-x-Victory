@@ -266,7 +266,7 @@ fn slow(p: &Pending) -> bool {
 /// `VICTORY_PIPELINE_SLOW_S=<graphics>,<compute>` (default 3,10): how long
 /// the driver may be at a pipeline before no frame waits for it. With a
 /// cold cache the driver makes hundreds at once and each takes longer than
-/// that (lod-streaming 11-25: 46 loading frames waited ~350 ms each while
+/// that (measured 11-25: 46 loading frames waited ~350 ms each while
 /// 606 were being made, and the passes that style the hair strands and
 /// build the face, which run while a character is made, were lost for the
 /// whole run). The per-frame and per-run bounds still hold.
@@ -518,7 +518,7 @@ fn shared_budget() -> bool {
 /// shared budget above, a thread that waits takes all that is left of the
 /// frame's budget until it is done, and every other thread that asks for a
 /// pipeline meanwhile finds nothing left and drops its draw or dispatch at
-/// once, though the frame was waiting anyway (lod-streaming 11-25: in a
+/// once, though the frame was waiting anyway (measured 11-25: in a
 /// cold start 46 loading frames waited ~350 ms each with 606 pipelines
 /// being made and 759 draws and dispatches dropped a frame, among them the
 /// passes that style a character's hair and build the face, which the title

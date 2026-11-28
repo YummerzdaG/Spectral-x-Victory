@@ -665,7 +665,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     // With VICTORY_TABLE_ROOM: room in the ring of table slots for what this
     // list took before, waited for here, before it records and with nothing
-    // of ours held (face\DESIGN_table_room.md, its section 3).
+    // of ours held (the table-room design, its section 3).
     #[cfg(windows)]
     let mut promise = {
         // SAFETY: the title passes one of our lists.

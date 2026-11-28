@@ -526,7 +526,7 @@ fn wake() {
 
 /// Whether our thread ([`behind`]) is about to send parts: it was woken and has not finished the pass that looked.
 /// Parts it looked at and left in a line, behind a wait not met, are not counted: that wait may be for a fence the
-/// very list asking for slots would signal (`face\DESIGN_table_room.md` 10.3).
+/// very list asking for slots would signal (the table-room design 10.3).
 #[cfg(windows)]
 pub(crate) fn sends_coming() -> bool {
     WORKER_ON.load(Ordering::Acquire) && WOKEN.load(Ordering::Acquire) != LOOKED.load(Ordering::Acquire)

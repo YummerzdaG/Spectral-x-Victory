@@ -430,7 +430,7 @@ pub fn emit(
 /// water drawn without its body colour, only its reflections). Off (0) otherwise: it changes
 /// how programs that translate today are made. Part of the translation: the shader cache keys
 /// on it. A test can choose for its own thread. From fxceless/victory-fork #854 (PiloteCode),
-/// as hand-ported by shader-speed (4497b605, 981dde74).
+/// as hand-ported in 4497b605 and 981dde74.
 pub(crate) fn pairs_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = TEST_PAIRS.get() {

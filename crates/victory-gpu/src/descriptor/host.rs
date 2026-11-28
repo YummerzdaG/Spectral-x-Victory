@@ -1337,7 +1337,7 @@ pub(crate) const DYNAMIC: u32 = 1 << 18;
 /// (580,059 tables in 30 minutes: shadow maps, the world's surfaces, trees, lighting passes). A frame there asks up
 /// to 219,869 slots with about 2.2 frames' tables alive, the cell 54,738 (`face\OWNER_BUGS_map.md` 2.1). Slots come
 /// back when a list's flight lands, so a wait for room must stand where slots are taken: before a list records, on
-/// its own thread, holding no lock of ours (`face\DESIGN_table_room.md`, the lock order in its section 3).
+/// its own thread, holding no lock of ours (the table-room design, the lock order in its section 3).
 ///
 /// What is the same: every command recorded and every table made; only when a list starts recording changes. A
 /// table still refused keeps the draw dropped as before, counted ([`ROOM_STATS`]`[7]`).
@@ -1397,7 +1397,7 @@ static PROMISED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::ne
 static RING_FREE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DYNAMIC - 1);
 
 /// Taken by [`room_wait`] alone, with nothing else of ours held. Its condvar is told when slots are given back,
-/// without any lock (`face\DESIGN_table_room.md` section 3).
+/// without any lock (the table-room design section 3).
 static ROOM: Mutex<()> = Mutex::new(());
 static ROOM_FREED: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -1620,10 +1620,10 @@ pub(crate) fn room_learn(taken: u32) {
 /// `1` waits ([`HostHeap::table_slots`]), `check` counts the tables that would have waited, neither (unset, as
 /// before). 0 off, 1 on, 2 check.
 ///
-/// Why: with `VICTORY_TABLE_ROOM=1` the ring cut to 98,304 slots still refused 664,248 tables in the cell (fps-next's
+/// Why: with `VICTORY_TABLE_ROOM=1` the ring cut to 98,304 slots still refused 664,248 tables in the cell (test run
 /// tr2, 11-27), 58 % of them with enough slots free but lying apart: room counted in slots cannot see runs. A table
 /// that waits until slots come back gets its run when the lists around its pieces land
-/// (`face\DESIGN_table_room.md` section 10). The idea, a refused table that waits for landings off the submission
+/// (the table-room design section 10). The idea, a refused table that waits for landings off the submission
 /// lock, is fxceless's (victory-fork a0767765, `VICTORY_DYNAMIC_WAIT`, GPL-3.0); written anew here for this tree,
 /// which drops such a draw at once: a cap with the ring then marked dry, a wait for slots given back rather than for
 /// flights marked landed, and the submit thread's parts counted as coming.
@@ -2043,7 +2043,7 @@ impl HostHeap {
     /// and asks again ([`HostHeap::wait_for_slots`]): not on the thread that sends submissions, not while the ring is
     /// dry, not when nothing could give slots back. A table given none is counted ([`ROOM_STATS`]`[7]`) and its draw
     /// dropped by the caller. Called under the asking list's state lock and nothing else of ours
-    /// (`face\DESIGN_table_room.md` 10.4).
+    /// (the table-room design 10.4).
     pub(crate) fn table_slots(&self, n: u32) -> Option<u32> {
         use std::sync::atomic::Ordering::Relaxed;
         // Read before the ask: what is given back after its search is asked for again.

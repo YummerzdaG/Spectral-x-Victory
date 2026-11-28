@@ -402,7 +402,7 @@ impl Drop for Section {
 /// run of pages (an unmapping flushes every core), beside the title's own
 /// 1,000 to 8,000 remappings a frame of the same sections, and each of
 /// these calls took 0.05 to 0.56 ms there against 0.003 to 0.01 ms in a
-/// quiet process (lod-streaming 11-25).
+/// quiet process (measured 11-25).
 fn standing_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STANDING_VIEWS").is_some_and(|v| v == "1"))
@@ -483,7 +483,7 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 /// locks of their own ([`PAGES`], [`SHOWN`]). The page table's own lock is
 /// held by the title's remapping across its system calls, 0.1 to 0.5 ms
 /// each and thousands a frame while it streams, and the workers stood
-/// behind it (lod-streaming 11-25: 12 workers "busy" with 0.2 reading; 0.62
+/// behind it (measured 11-25: 12 workers "busy" with 0.2 reading; 0.62
 /// workers a sample waiting in `runs` and `written`).
 fn lookup_apart() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -945,7 +945,7 @@ fn map_pages(physical: &mut Physical, address: *mut c_void, n: usize, pages: *co
 /// placeholder left is that page's, and the split call does nothing but
 /// cost a call). While the title streams it remaps 1,000 to 8,000 pages a
 /// frame, and each unmapping or mapping costs 0.05 to 0.56 ms in the system
-/// (lod-streaming 11-25: 400 to 2,100 ms a frame in the club cutscene).
+/// (measured 11-25: 400 to 2,100 ms a frame in the club cutscene).
 fn remap_lean() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_LEAN").is_some_and(|v| v == "1"))
@@ -997,7 +997,7 @@ fn touched(at: usize, size: usize) -> bool {
 /// `VICTORY_SCATTER_ONE_LOCK=1` (off by default): a scatter call takes the
 /// page table and the remapping lock once for all its pages, not once per
 /// page; texture refreshes read in place wait for each taking of the
-/// remapping lock (lod-streaming 11-25).
+/// remapping lock (measured 11-25).
 fn scatter_one_lock() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCATTER_ONE_LOCK").is_some_and(|v| v == "1"))
@@ -1356,7 +1356,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // Diagnostics of the Series S start (fps-next 11-25), off unless set:
+    // Diagnostics of the Series S start (11-25), off unless set:
     // `VICTORY_WS_USED_MB` reports that many MB as used instead of the
     // process's commit, `VICTORY_WS_GPU_OPTIMAL_MB` that GPU-optimal limit
     // (Series S gives 0 now).
