@@ -33,6 +33,17 @@ pub struct StaticSampler {
 // The floats come from fixed-point fields: never NaN.
 impl Eq for StaticSampler {}
 
+thread_local! {
+    /// Diagnostic census: the words of each immediate sampler decoded on this thread with a
+    /// border or half-border address mode (console modes 4-7).
+    static BORDERED: std::cell::RefCell<Vec<[u32; 4]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes the bordered immediate samplers decoded on this thread since the last call.
+pub fn take_bordered() -> Vec<[u32; 4]> {
+    BORDERED.with(|b| std::mem::take(&mut *b.borrow_mut()))
+}
+
 impl StaticSampler {
     /// Decodes the four sampler words.
     pub fn from_words(w: [u32; 4]) -> Self {
@@ -51,6 +62,15 @@ impl StaticSampler {
         } else {
             (min & 1) << 4 | (mag & 1) << 2 | u32::from(mip == 2) | reduction << 7
         };
+        let modes = [0, 3, 6].map(|at| bits(w[0], at, 3));
+        if modes.iter().any(|&m| m >= 4) {
+            BORDERED.with(|b| {
+                let mut b = b.borrow_mut();
+                if !b.contains(&w) {
+                    b.push(w);
+                }
+            });
+        }
         let lod = |v: u32| v as f32 / 256.0;
         // Without a mip filter the base level is sampled.
         let (min_lod, max_lod) = if mip == 0 {

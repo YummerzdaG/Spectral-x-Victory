@@ -93,7 +93,7 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod pops_tests;
 mod rect;
-mod sampler;
+pub mod sampler;
 mod shader;
 mod threading;
 #[cfg(windows)]

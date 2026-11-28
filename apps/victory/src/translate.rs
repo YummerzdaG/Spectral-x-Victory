@@ -630,7 +630,25 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    let _ = victory_shader::emit::sampler::take_bordered();
+                    let emitted = emit::emit(container, &p, &program, &s, &i, &r);
+                    for w in victory_shader::emit::sampler::take_bordered() {
+                        let bits = |word: u32, at: u32, n: u32| word >> at & ((1 << n) - 1);
+                        eprintln!(
+                            "BORDERED type={} modes={},{},{} ptr={:#x} words={:08x},{:08x},{:08x},{:08x} | {}",
+                            bits(w[3], 30, 2),
+                            bits(w[0], 0, 3),
+                            bits(w[0], 3, 3),
+                            bits(w[0], 6, 3),
+                            bits(w[3], 0, 12),
+                            w[0],
+                            w[1],
+                            w[2],
+                            w[3],
+                            label()
+                        );
+                    }
+                    match emitted {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
