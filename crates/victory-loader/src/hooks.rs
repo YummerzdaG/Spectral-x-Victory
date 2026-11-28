@@ -1,13 +1,17 @@
 //! Opt-in code patches for one known title build, all off by default:
 //! `VICTORY_SERIES_S_QUALITY=1`, `VICTORY_OWN_UPSCALER=1`,
-//! `VICTORY_RENDER_SCALE=<0.2..1.0>` and `VICTORY_OUTPUT=<width>x<height>`.
+//! `VICTORY_RENDER_SCALE=<0.2..1.0>`, `VICTORY_OUTPUT=<width>x<height>` and,
+//! with a smaller output, `VICTORY_UI_VIEWBOX=1`.
 //!
 //! Written in by hand after xeno756/vey-love-you-all 9967d6aaf6 and its
 //! `crates/victory-loader/src/hooks.rs` (author "fatal (PROJECT ONE)",
 //! 11-25), GPL-3.0-or-later as this tree. The render scale after
 //! trustno1-coder/VIctory-NVIDIA afd84de12f; the output size after
 //! Belobug/VIctory-Belobug-AMD e151e71f and 45cad4c5
-//! (`crates/victory-loader/src/resolution.rs`, 11-26, GPL-3.0). Only
+//! (`crates/victory-loader/src/resolution.rs`, 11-26, GPL-3.0); the
+//! interface fit after UwUCammie's avatarmanz/VIctory-7900XTX pull request
+//! 295 (4f0d1c9, `resolution/viewbox.rs`, 11-26, 720p only) and
+//! TaynanGT/Vice-Tay 9e2d88b (any size but 4K), both GPL-3.0. Only
 //! per-build offsets and short byte signatures live here, nothing of the
 //! title itself. Every patch checks the build's hash and the exact bytes it
 //! replaces, and does nothing otherwise.
@@ -41,6 +45,11 @@ pub(crate) const RENDER_SCALE_ENV: &str = "VICTORY_RENDER_SCALE";
 /// 1280x720 under 1920x1080), so the native 2560x1440 picture under a
 /// 2560x1440 output also needs `VICTORY_RENDER_SCALE=1`.
 pub(crate) const OUTPUT_ENV: &str = "VICTORY_OUTPUT";
+
+/// With `VICTORY_OUTPUT` at a size other than 3840x2160: the title's
+/// interface panels scaled to that size too (see [`VIEWBOX`]); off by
+/// default, and nothing without a smaller output.
+pub(crate) const UI_VIEWBOX_ENV: &str = "VICTORY_UI_VIEWBOX";
 
 /// One code patch: `rva` must hold exactly `expect` before `new` is written.
 struct Patch {
@@ -120,6 +129,65 @@ const POOL_CHECK: Patch = Patch {
     expect: &[0x48, 0x3D, 0xFF, 0xFF, 0x1F, 0x00, 0x76, 0x01],
     // cmp rax, 1FFFFFh ; jmp over the int3
     new: &[0x48, 0x3D, 0xFF, 0xFF, 0x1F, 0x00, 0xEB, 0x01],
+};
+
+/// The stretch modes the title's interface layouts name, in the table its
+/// layout reader looks them up in (0x630ff1c, read-only data): per mode the
+/// Jenkins one-at-a-time hash of the name (as written, case kept), its value
+/// (1 to 4) and seven bytes of flags (none set).
+const STRETCH_NAMES: [&[u8]; 4] =
+    [b"STRETCH_TYPE_FILL", b"STRETCH_TYPE_UNIFORM", b"STRETCH_TYPE_UNIFORM_TO_FILL", b"STRETCH_TYPE_DYNAMIC"];
+const STRETCH_AT: usize = 0x630ff1c;
+const STRETCH_ENTRY: usize = 12;
+/// The value of `STRETCH_TYPE_UNIFORM`.
+const STRETCH_UNIFORM: u8 = 2;
+
+const fn name_hash(name: &[u8]) -> u32 {
+    let mut hash = 0u32;
+    let mut i = 0;
+    while i < name.len() {
+        hash = hash.wrapping_add(name[i] as u32);
+        hash = hash.wrapping_add(hash << 10);
+        hash ^= hash >> 6;
+        i += 1;
+    }
+    hash = hash.wrapping_add(hash << 3);
+    hash ^= hash >> 11;
+    hash.wrapping_add(hash << 15)
+}
+
+/// The table with `dynamic` as the last mode's value.
+const fn stretch_table(dynamic: u8) -> [u8; STRETCH_ENTRY * 4] {
+    let mut table = [0; STRETCH_ENTRY * 4];
+    let mut i = 0;
+    while i < 4 {
+        let hash = name_hash(STRETCH_NAMES[i]).to_le_bytes();
+        let mut j = 0;
+        while j < 4 {
+            table[i * STRETCH_ENTRY + j] = hash[j];
+            j += 1;
+        }
+        table[i * STRETCH_ENTRY + 4] = if i == 3 { dynamic } else { i as u8 + 1 };
+        i += 1;
+    }
+    table
+}
+
+const STRETCH_EXPECT: [u8; STRETCH_ENTRY * 4] = stretch_table(4);
+const STRETCH_FITTED: [u8; STRETCH_ENTRY * 4] = stretch_table(STRETCH_UNIFORM);
+
+/// A panel in the DYNAMIC mode keeps the pixel size it has under a
+/// 3840x2160 output whatever the output is: at 2560x1440 the start screen's
+/// prompts take half as much of the screen again as they do at 4K
+/// (rres out1p, 11-27), and the pull request's 720p runs had oversized
+/// subtitles and prompts. Given UNIFORM's value, DYNAMIC panels scale with
+/// the output as UNIFORM ones do. The whole table is checked, the other
+/// three modes included.
+const VIEWBOX: Patch = Patch {
+    what: "interface: DYNAMIC panels scaled to the output (UNIFORM's value)",
+    rva: STRETCH_AT,
+    expect: &STRETCH_EXPECT,
+    new: &STRETCH_FITTED,
 };
 
 fn asked(name: &str) -> bool {
@@ -284,7 +352,7 @@ pub(crate) unsafe fn apply_asked(base: usize, hash: &blake3::Hash) -> Vec<&'stat
     if let Some(text) = output {
         match parse_output(&text) {
             // SAFETY: forwarded from this function's contract.
-            Some(size) => applied.extend(unsafe { apply_output(base, size) }),
+            Some(size) => applied.extend(unsafe { apply_output(base, size, asked(UI_VIEWBOX_ENV)) }),
             None => tracing::warn!(
                 text,
                 "{OUTPUT_ENV} wants one of the title's own modes: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160"
@@ -296,11 +364,12 @@ pub(crate) unsafe fn apply_asked(base: usize, hash: &blake3::Hash) -> Vec<&'stat
 
 /// Applies the output size: for any size but 3840x2160 the pool check
 /// first, and the settings' block only once that holds (a smaller output
-/// with the check in place stops the title).
+/// with the check in place stops the title); then, with `viewbox`, the
+/// interface fit, for a size other than 3840x2160 whose block applied.
 ///
 /// # Safety
 /// As [`apply_asked`].
-unsafe fn apply_output(base: usize, (width, height): (u32, u32)) -> Vec<&'static str> {
+unsafe fn apply_output(base: usize, (width, height): (u32, u32), viewbox: bool) -> Vec<&'static str> {
     let mut applied = Vec::new();
     if (width, height) != (3840, 2160) {
         // SAFETY: forwarded from this function's contract.
@@ -314,6 +383,10 @@ unsafe fn apply_output(base: usize, (width, height): (u32, u32)) -> Vec<&'static
     if unsafe { apply_bytes(base, OUTPUT_WHAT, OUTPUT_AT, &OUTPUT_EXPECT, &output_code(width, height)) } {
         tracing::info!(width, height, "{OUTPUT_ENV}: the title renders its output at this size");
         applied.push(OUTPUT_WHAT);
+        // SAFETY: forwarded from this function's contract.
+        if viewbox && (width, height) != (3840, 2160) && unsafe { apply(base, &VIEWBOX) } {
+            applied.push(VIEWBOX.what);
+        }
     }
     applied
 }
@@ -355,7 +428,7 @@ mod tests {
 
     #[test]
     fn patches_keep_their_length() {
-        for p in [&SERIES_S_QUALITY, &OWN_UPSCALER, &POOL_CHECK] {
+        for p in [&SERIES_S_QUALITY, &OWN_UPSCALER, &POOL_CHECK, &VIEWBOX] {
             assert_eq!(p.expect.len(), p.new.len(), "{}", p.what);
         }
     }
@@ -464,13 +537,62 @@ mod tests {
         code[0x247af25..0x247af2d].copy_from_slice(POOL_CHECK.expect);
         let base = code.as_mut_ptr() as usize;
         // SAFETY: the test's own buffer stands in for the image.
-        let applied = unsafe { apply_output(base, (2560, 1440)) };
+        let applied = unsafe { apply_output(base, (2560, 1440), false) };
         assert_eq!(applied, [POOL_CHECK.what, OUTPUT_WHAT]);
         assert_eq!(code[OUTPUT_AT..OUTPUT_AT + 61], output_code(2560, 1440)[..]);
         assert_eq!(code[0x247af2b], 0xEB);
         // Applied already: the bytes differ now and nothing is written again.
         // SAFETY: as above.
-        assert!(unsafe { apply_output(base, (1920, 1080)) }.is_empty());
+        assert!(unsafe { apply_output(base, (1920, 1080), false) }.is_empty());
         assert_eq!(code[OUTPUT_AT..OUTPUT_AT + 61], output_code(2560, 1440)[..]);
+    }
+
+    /// The table as build 1.0.2.1 has it at 0x630ff1c (read from its mapped
+    /// image, 11-27), and the fit changes the DYNAMIC value alone.
+    #[test]
+    fn the_stretch_table_is_the_titles() {
+        let title: [u8; 48] = [
+            0xFC, 0x6E, 0xCB, 0xBA, 1, 0, 0, 0, 0, 0, 0, 0, //
+            0x11, 0x19, 0x06, 0xAF, 2, 0, 0, 0, 0, 0, 0, 0, //
+            0xF3, 0x81, 0x8A, 0x76, 3, 0, 0, 0, 0, 0, 0, 0, //
+            0xDD, 0x03, 0x06, 0xFE, 4, 0, 0, 0, 0, 0, 0, 0, //
+        ];
+        assert_eq!(STRETCH_EXPECT, title);
+        let mut fitted = title;
+        fitted[3 * STRETCH_ENTRY + 4] = STRETCH_UNIFORM;
+        assert_eq!(STRETCH_FITTED, fitted);
+    }
+
+    /// The fit comes only with a smaller output whose block applied.
+    #[test]
+    fn the_interface_fit_needs_a_smaller_output() {
+        let mut code = vec![0u8; STRETCH_AT + 0x100];
+        let reset = |code: &mut [u8]| {
+            code[OUTPUT_AT..OUTPUT_AT + 61].copy_from_slice(&OUTPUT_EXPECT);
+            code[0x247af25..0x247af2d].copy_from_slice(POOL_CHECK.expect);
+            code[STRETCH_AT..STRETCH_AT + 48].copy_from_slice(&STRETCH_EXPECT);
+        };
+        reset(&mut code);
+        let base = code.as_mut_ptr() as usize;
+        // SAFETY: the test's own buffer stands in for the image.
+        assert_eq!(unsafe { apply_output(base, (3840, 2160), true) }, [OUTPUT_WHAT]);
+        assert_eq!(code[STRETCH_AT..STRETCH_AT + 48], STRETCH_EXPECT);
+        reset(&mut code);
+        let base = code.as_mut_ptr() as usize;
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_output(base, (2560, 1440), false) }, [POOL_CHECK.what, OUTPUT_WHAT]);
+        assert_eq!(code[STRETCH_AT..STRETCH_AT + 48], STRETCH_EXPECT);
+        reset(&mut code);
+        let base = code.as_mut_ptr() as usize;
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_output(base, (2560, 1440), true) }, [POOL_CHECK.what, OUTPUT_WHAT, VIEWBOX.what]);
+        assert_eq!(code[STRETCH_AT..STRETCH_AT + 48], STRETCH_FITTED);
+        // Another build's table (a mode's value differs): left alone.
+        reset(&mut code);
+        code[STRETCH_AT + STRETCH_ENTRY + 4] = 5;
+        let base = code.as_mut_ptr() as usize;
+        // SAFETY: as above.
+        assert_eq!(unsafe { apply_output(base, (2560, 1440), true) }, [POOL_CHECK.what, OUTPUT_WHAT]);
+        assert_eq!(code[STRETCH_AT + 3 * STRETCH_ENTRY + 4], 4);
     }
 }

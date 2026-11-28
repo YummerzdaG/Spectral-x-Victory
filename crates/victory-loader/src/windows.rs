@@ -88,11 +88,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         for what in unsafe { crate::hooks::apply_asked(loaded.base(), &prepared.original_hash) } {
             tracing::warn!(
                 what,
-                "title code patched (an opt-in switch: {} / {} / {} / {})",
+                "title code patched (an opt-in switch: {} / {} / {} / {} / {})",
                 crate::hooks::SERIES_S_QUALITY_ENV,
                 crate::hooks::OWN_UPSCALER_ENV,
                 crate::hooks::RENDER_SCALE_ENV,
-                crate::hooks::OUTPUT_ENV
+                crate::hooks::OUTPUT_ENV,
+                crate::hooks::UI_VIEWBOX_ENV
             );
         }
     }
