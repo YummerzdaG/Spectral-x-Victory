@@ -1,5 +1,7 @@
 # Credits and licences
 
+**Project lead and tester: Yummerz0038.**
+
 This branch is licensed **GPL-3.0-or-later** (`LICENSE` at the root, `license` in `Cargo.toml`), like the projects it
 is built on. Every commit by another author keeps that author in the history. Code we ported by hand names its source
 (repository, author, commit or pull request) in its commit message, and usually in a comment beside the code.

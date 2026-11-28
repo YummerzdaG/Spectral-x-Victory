@@ -18,7 +18,7 @@ rem Fill in each value after the "=" (or set the variable before starting this f
 rem The folder that holds your own copy of the game, and the name of the game's .exe inside it.
 if not defined GAME_DIR set "GAME_DIR="
 if not defined GAME_EXE_NAME set "GAME_EXE_NAME="
-rem victory.exe built from this repository (see docs\port\README.md, "Build").
+rem victory.exe built from this repository (see README.md, "Build").
 if not defined VICTORY_EXE set "VICTORY_EXE="
 rem A folder for translated shaders and saved pipelines. It fills up on the first runs (a few GB) and makes
 rem   later starts and new places stutter much less. Give each build its own folder: a new build translates

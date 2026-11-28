@@ -133,7 +133,7 @@ the tiles were as clean.
 |---|---|---|---|
 | `VICTORY_EARLY_DEPTH` | `1` | Depth is tested before glass programs run, as the console does (ported from myokex/victory-amd). | Glass in front of a character no longer smears over the hair; no speed cost. Needs its own cache. |
 | `VICTORY_SAMPLER_ORDER` | `1` | Static samplers are numbered the same way in every run, so a saved pipeline no longer reads a texture through the wrong sampler. | With the next line: the white haze with black speckles indoors is gone and the sun is the right colour; about 1.7 ms slower at the house while the new pipeline file fills. |
-| `VICTORY_BVH_NO_HIT` | `1` | Ray-traced passes no longer read unbuilt memory; rays see an empty scene. | See above. Interiors get no bounced light (see "What still doesn't work" in the README). |
+| `VICTORY_BVH_NO_HIT` | `1` | Ray-traced passes no longer read unbuilt memory; rays see an empty scene. | See above. Interiors get no bounced light (see "What still doesn't work" in the top-level README). |
 | `VICTORY_GATHER_SEGMENTS` | `1` | The card's culling and shadow passes gather their segments into one pass each. | Card time at the house 46 -> 29-31 ms; picture the same; no crash in 5 runs. |
 | `VICTORY_TABLE_ROOM` | `1` | A list waits for room in the ring of descriptor-table slots before it records. | With `TABLE_WAIT`: 0 tables dropped in play (before: 1,000-2,000 a second when squeezed); cell 46.0 vs 46.8 ms, house 58.0 -> 55.3 ms. |
 | `VICTORY_TABLE_WAIT` | `1` | A table that finds no slots waits for slots to come back instead of dropping its draw. | See above (shadows, surfaces, lighting passes and lens flares had gone missing). |
